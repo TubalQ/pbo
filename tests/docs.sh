@@ -33,7 +33,7 @@ export PBO_NO_NOTIFY=1   # tests must never reach a real ntfy server
 #
 # Nothing runs for real: every form gets the global --dry-run, restic is a
 # fake that answers with an empty repo, systemctl, systemd-run, pct, qm,
-# vzdump, pvesh, pvesm are mocks, stdin is closed (setup and menu stop at the
+# vzdump, pvesh, pvesm are mocks, stdin is closed (init and menu stop at the
 # end of the input). pbo runs as a copy of the entry point that sources
 # tests/fixtures/run_dir_guard.sh: it stops (99) before any command runs when
 # a path it resolved (config, directories, PVE paths, the systemd directory)
@@ -173,19 +173,16 @@ done < <(sed -nE 's/^#?([A-Z][A-Z0-9_]*)=.*/\1/p' etc/config.example)
 ph=(--abs="$RUN/abs"
     '<vmid>=8001' 'vmid=8001' '<new-vmid>=8101' '<ts>=2026_01_15-05_00_00' '<node>=pve1'
     'N=8101' "F=$CFG" 'S=local' '<pool>=local' '<id>=42' 'args=' '<command>=verify'
-    '<KEY>=KEEP_LOCAL' '<KEY>=KEEP_OFFSITE_DAILY' '<VALUE>=3' '<VALUE>=7'
+    '<KEY>=KEEP_LOCAL' '<KEY>=KEEP_OFFSITE_DAILY' '<VALUE>=3' '<VALUE>=7' '<value>=3'
     "<file>=$RUN/newpass" "<dir>=$RUN/abs/newcache" "<new>=$RUN/abs/newcache" "<old>=$RUN/cache"
     '<p>=/etc/hostname' '<archive>=vzdump-lxc-8001-2026_01_15-05_00_00.tar' '<name>=backup'
     "<path>=$RUN/spool/dump/vzdump-lxc-8001-2026_01_15-05_00_00.tar")
 # A 64 that is a state check, not the parser: FORM-ERE <tab> STDERR-ERE <tab> why
-# setup is the one command without a dry run: it refuses one with 64 in its
-# own handler, after the dispatcher took it (so the command parsed), and is
-# never run for real here (tests/menu.sh runs it with scripted answers).
 allow64=$'^config set CACHE_DIR .*--(resume|abort)\tno unfinished cache move\tneeds an unfinished move (tests/cachemove.sh runs both)
 ^policy set 8001$\tnothing to change\tat least one of --skip, --stop, --keep (the synopsis shows them as options)
 ^job cancel 42$\tnothing to cancel\ta finished job (tests/jobs.sh cancels a running one)
 ^restore .*--keep-network\tstill exists in the cluster\tdisaster recovery: refused while the original exists (tests/run.sh)
-^setup$\tsetup has no --dry-run\tinteractive; it asks before each change'
+^init .*--dr-key-stdin\tno DR key on stdin\tit reads the DR key from stdin, closed here (tests/init_flow.sh gives one)'
 _allowed64() {   # _allowed64 FORM ERRFILE: the 64 of FORM is a listed state check
     local fe se why
     while IFS=$'\t' read -r fe se why; do
@@ -197,9 +194,7 @@ _allowed64() {   # _allowed64 FORM ERRFILE: the 64 of FORM is a listed state che
 # a misspelt flag on them: PREFIX <tab> the flags it takes (`*`: the words
 # are another command's) <tab> why. Their documented forms may carry only
 # those flags. Shrink it by making a parser strict, never grow it to pass.
-lenient=$'setup\t\tinteractive and without a dry run (64 before it reads its arguments): never probed
-menu\t\tinteractive; takes no arguments
-init\t\ttakes no arguments
+lenient=$'menu\t\tinteractive; takes no arguments
 backup\t--queue --now\treads flags only before the vmid and ignores what follows it
 preflight\t\ttakes the vmid alone
 run-schedule\t--stream --batch\tchecks its first word only
@@ -315,7 +310,6 @@ declare -A lenient_strict=() lenient_seen=()
 for f in "${help_forms[@]}"; do
     IFS=$'\x1f' read -r -a words <<<"${f#*$'\t'}"
     pf="$(_prefix "${words[@]}")"
-    [[ "$pf" == setup ]] && { lenient_seen[$pf]=1; continue; }   # no dry run: it would ask
     P --dry-run "${words[@]}" --zz-bogus
     strict=0
     if [[ $rc == 64 ]] && { grep -q -- --zz-bogus "$RUN/err" || [[ "${FORM_RC["--dry-run ${words[*]}"]:-}" != 64 ]]; }; then strict=1; fi

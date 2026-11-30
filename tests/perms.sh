@@ -211,8 +211,8 @@ grep -q "WARN.*LOCK_DIR /var/lock is world-writable: a local user can block pbo'
 sed -i "s#^LOCK_DIR=.*#LOCK_DIR=$H/lock#" "$H/etc/config"
 sed -i "s#^RESTIC_PASSWORD_FILE=.*#RESTIC_PASSWORD_FILE=$H/etc/no-key-yet#" "$H/etc/config"
 out="$(P doctor --fix --perms-only 2>&1)"; rc=$?
-[[ $rc == 0 ]] && ! grep -q 'FAIL' <<<"$out" && grep -q "WARN  DR key $H/etc/no-key-yet not created yet ('pbo setup' creates it)" <<<"$out" \
-    && ok "doctor --fix --perms-only before 'pbo setup' (no DR key yet): a warning, exit 0 (install.sh prints no WARNING)" || bad "no key yet: rc=$rc $out"
+[[ $rc == 0 ]] && ! grep -q 'FAIL' <<<"$out" && grep -q "WARN  DR key $H/etc/no-key-yet not created yet ('pbo init' creates it)" <<<"$out" \
+    && ok "doctor --fix --perms-only before 'pbo init' (no DR key yet): a warning, exit 0 (install.sh prints no WARNING)" || bad "no key yet: rc=$rc $out"
 out="$(P doctor 2>/dev/null)"; rc=$?
 [[ $rc != 0 && "$(head -1 <<<"$out")" == "  FAIL  DR key $H/etc/no-key-yet missing or unreadable" ]] && ok "full doctor without a DR key: FAIL as before" || bad "no key full doctor: rc=$rc $(head -1 <<<"$out")"
 sed -i "s#^RESTIC_PASSWORD_FILE=.*#RESTIC_PASSWORD_FILE=$H/etc/restic-pass#" "$H/etc/config"

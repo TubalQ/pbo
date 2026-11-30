@@ -256,6 +256,12 @@ _cfg_record() {
     local f="$1" o="$2" n="$3" k="$4" x="$7" known=0 fl='' prev
     if [[ "${_CFG_CS:-0}" != 1 ]]; then known=1
     elif [[ -n "${CS_FLAGS[$k]+x}" ]]; then known=1; fl=",${CS_FLAGS[$k]},"; fi
+    # the answers of `pbo init` (lib/init.sh, which checks each key): an INIT_*
+    # key is one of its own, and nothing is exported from there
+    if [[ "$o" == answers ]]; then
+        if [[ -n "$x" ]]; then CFG_ERRORS+=("$f:$n: export is not allowed in the answers of pbo init: write $k=value"); return 0; fi
+        [[ "$k" != INIT_* ]] || known=1
+    fi
     # an envfile is exported as a whole (to restic only): export there is plain
     if [[ -n "$x" && "$o" != envfile ]]; then
         if (( known )); then
@@ -295,9 +301,11 @@ _cfg_record() {
 
 # _cfg_parse_file <file> [origin]: read one config file into the results (added
 # to what earlier files gave, the way a later sourced file overrides an earlier
-# one). origin: shared, local (default), file, or envfile (RESTIC_ENV_FILE: the
+# one). origin: shared, local (default), file, envfile (RESTIC_ENV_FILE: the
 # same grammar, any variable name, export allowed; _restic_env_read gives it
-# results of its own). Returns 1 when the file has errors.
+# results of its own), or answers (the answers of `pbo init`: the same grammar,
+# INIT_* keys known, no export; lib/init.sh checks every key and value).
+# Returns 1 when the file has errors.
 #
 # Grammar, per line (ADR 0009): a UTF-8 BOM on line 1 and a trailing CR are
 # dropped (warnings); blank lines and lines whose first non-blank is # are

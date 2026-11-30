@@ -1,14 +1,15 @@
 # /etc/pbo/config, KEY=VALUE. chmod 600, root:root.
-# An example: no install copies it into place (pbo setup writes the config). No secrets
+# An example: no install copies it into place (pbo init writes the config). No secrets
 # (the restic repo password lives in RESTIC_PASSWORD_FILE, 0600).
 # Generated from lib/config_schema.sh by `pbo config template`; `pbo config list`
 # shows the effective values. A line starting with # shows the default (or an
 # example): remove the # to set it.
 #
-# The easiest way to fill this in is the interactive wizard, which does the whole
-# job in one pass (SSH key, host-key pinning, connection test, repo, DR key,
-# retention, guest set, and enabling the timers):
-#   pbo setup
+# The easiest way to fill this in is pbo init, which does the whole job in one
+# pass (the target with its SSH key, host-key pinning and connection test, the DR
+# key, the cache, the repos, the guest set, the Proxmox integration, the timers):
+#   pbo init
+# (on a terminal; without one: pbo init --answers FILE --yes)
 
 PBO_CONFIG_VERSION=1                         # config schema this file is written for (pbo warns if it is newer than it knows)
 
@@ -106,13 +107,13 @@ DOCTOR_MAX_AGE=172800                        # 48h, `pbo doctor` flags a guest w
 #JOB_RUNNER=auto                             # auto (systemd-run when available) | systemd | direct
 
 # --- restic repo ---
-# Onboarding: run `pbo setup` (or set the keys below by hand + create the
-# password file 0600 + run `pbo init` once before the first backup).
+# Onboarding: run `pbo init` (or set the keys below by hand + create the
+# password file 0600 + run `pbo init --repos-only` once before the first backup).
 # An SFTP repo is sftp:<user>@<host>:<path> (a relative path starts in the
 # login's home; a Storage Box is chrooted, so its path is relative), e.g.
 #   RESTIC_OFFSITE_REPO=sftp:pbo@backup.example:pbo
 # restic runs `ssh <user>@<host> -s sftp`. Another port, a key ssh does not try
-# by itself or a pinned host key need the whole ssh command; `pbo setup` writes
+# by itself or a pinned host key need the whole ssh command; `pbo init` writes
 # it then, pins the host key into /etc/pbo/known_hosts and uses
 # StrictHostKeyChecking=yes (accept-new is the trust-on-first-use fallback):
 #   RESTIC_SFTP_COMMAND="ssh pbo@backup.example -p 2222 -i /root/.ssh/id_ed25519 -o UserKnownHostsFile=/etc/pbo/known_hosts -o StrictHostKeyChecking=yes -s sftp"
@@ -133,7 +134,7 @@ DOCTOR_MAX_AGE=172800                        # 48h, `pbo doctor` flags a guest w
 #RESTIC_ENV_FILE=/etc/pbo/restic.env         # KEY=VALUE lines exported to restic only (S3, B2, Azure, GCS, rclone credentials), 0600; a missing file is fine
 #RESTIC_MIN=0.14.0                           # the oldest restic pbo runs with (doctor FAIL, install.sh refuses); a rest-server user (RESTIC_REST_USERNAME) needs 0.16.1
 #RESTIC_CACHE_DIR=/var/lib/pbo/restic-cache  # the restic metadata cache; the default follows STATE_DIR
-#PBO_KNOWN_HOSTS=/etc/pbo/known_hosts        # where `pbo setup` pins the host key of the SFTP server
+#PBO_KNOWN_HOSTS=/etc/pbo/known_hosts        # where `pbo init` pins the host key of the SFTP server
 
 # --- append-only offsite (restic rest-server --append-only), see ADR 0004 ---
 # The host can add snapshots but never delete them; retention runs on a separate

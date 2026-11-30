@@ -336,31 +336,61 @@ _restic_rest_head_config() {
 # login, short enough that a target that is down does not stall setup
 readonly RESTIC_PROBE_TIMEOUT=60
 
-# _restic_init_plan: `pbo --dry-run init`: what `pbo init` would do with each
-# repo, from _restic_probe, and nothing written (main() starts it without
-# ensure_dirs, log or audit files; restic runs with --no-lock and --no-cache).
+# _restic_init_plan: `pbo --dry-run init --repos-only` (and the repos of `pbo
+# init --plan`, lib/init.sh): what `pbo init` would do with each repo, from
+# _restic_probe, and nothing written (main() starts it without ensure_dirs,
+# log or audit files; restic runs with --no-lock and --no-cache).
 # The exit status is the one init would end with where the probe can tell:
 # 78 without a readable DR key or with a key that does not open a repo, 75
 # while a cache move is unfinished or where its guard would refuse the
 # repo, 69 when a repo cannot be checked, else 0.
 _restic_init_plan() {
+    _restic_init_plan_r
+    if [[ "${JSON_OUTPUT:-0}" == 1 ]]; then json_emit "$(_restic_init_plan_json)"; fi
+    # each repo's line above says why: no "stopped unexpectedly" on top
+    (( RIP_RC == 0 )) || PBO_ERROR_LOGGED=1
+    return "$RIP_RC"
+}
+
+# _restic_init_plan_r → RIP_ROWS ("tier<US>repo<US>state<US>action" per repo),
+# RIP_RC (the exit status above), RIP_HASKEY (1: the DR key file is readable);
+# each repo's line logged (not with --json). RIP_KEY: a DR key that is to be
+# written first (the plan of `pbo init`: generated, or given in the answers):
+# the repos are probed with it, and a missing key file is no stop.
+# RIP_OFFSITE_PENDING: the plan of `pbo init` only plans a file restic needs
+# for the offsite repo (why, in words): that repo is not probed (state
+# pending), init checks it when it runs. Both are set by lib/init.sh around
+# the call only, never taken from the environment (reset here).
+RIP_KEY='' RIP_OFFSITE_PENDING=''
+_restic_init_plan_r() {
     declare -F _cm_block >/dev/null && _cm_block "restic init"
-    local pf="$RESTIC_PASSWORD_FILE" haskey=1 rc=0 tier repo how act st
-    local -a rows=() tiers=()
+    local pf="$RESTIC_PASSWORD_FILE" haskey=1 rc=0 tier repo how act st newkey=0
+    local -a tiers=()
+    RIP_ROWS=()
+    [[ -n "${RIP_KEY:-}" ]] && newkey=1
     [[ -r "$pf" ]] || haskey=0
+    RIP_HASKEY="$haskey"
     [[ "${LOCAL_REPO:-true}" == true ]] && tiers+=(cache)
     [[ "${OFFSITE_ENABLED:-true}" == true && -n "${RESTIC_OFFSITE_REPO:-}" ]] && tiers+=(offsite)
-    (( haskey )) || { log_warn "[dry-run] init: no readable DR key $pf: init would stop (exit $EX_CONFIG)"; rc=$EX_CONFIG; }
+    if (( ! haskey && ! newkey )); then log_warn "[dry-run] init: no readable DR key $pf: init would stop (exit $EX_CONFIG)"; rc=$EX_CONFIG; fi
     for tier in "${tiers[@]+"${tiers[@]}"}"; do
         if [[ "$tier" == cache ]]; then repo="$RESTIC_CACHE_REPO" how='restic init'
         else
             repo="$RESTIC_OFFSITE_REPO" how='restic init'
             [[ "${LOCAL_REPO:-true}" != true ]] || how+=" --copy-chunker-params --from-repo $(_mask_url "$RESTIC_CACHE_REPO")"
+            if [[ -n "${RIP_OFFSITE_PENDING:-}" ]]; then
+                act="checked when init runs, after the target step writes what restic needs for it (${RIP_OFFSITE_PENDING}): created there if absent ($how)"
+                RIP_ROWS+=("$tier"$'\x1f'"$repo"$'\x1f'pending$'\x1f'"$act")
+                [[ "${JSON_OUTPUT:-0}" == 1 ]] || log_info "[dry-run] init: $tier repo $(_mask_url "$repo"): $act"
+                continue
+            fi
         fi
-        if (( haskey )); then _restic_probe "$repo" "$pf"; else _restic_probe "$repo"; fi
+        if (( newkey )); then _restic_probe "$repo" <(printf '%s\n' "$RIP_KEY")
+        elif (( haskey )); then _restic_probe "$repo" "$pf"
+        else _restic_probe "$repo"; fi
         st="$RPROBE"
         case "$st" in
-            exists)   if (( haskey )); then act="kept (it exists, the DR key opens it)"
+            exists)   if (( haskey || newkey )); then act="kept (it exists, the DR key opens it)"
                       else act="a repo exists there: init needs its DR key in $pf"; fi ;;
             wrongkey) act="init would fail: a repo exists there, and the DR key in $pf does not open it"; rc=$EX_CONFIG ;;
             absent)
@@ -374,18 +404,21 @@ _restic_init_plan() {
                 fi ;;
             *)        act="cannot be checked: $RPROBE_MSG"; (( rc )) || rc=$EX_UNAVAILABLE ;;
         esac
-        rows+=("$tier"$'\x1f'"$repo"$'\x1f'"$st"$'\x1f'"$act")
+        RIP_ROWS+=("$tier"$'\x1f'"$repo"$'\x1f'"$st"$'\x1f'"$act")
         [[ "${JSON_OUTPUT:-0}" == 1 ]] || log_info "[dry-run] init: $tier repo $(_mask_url "$repo"): $act"
     done
     (( ${#tiers[@]} )) || { [[ "${JSON_OUTPUT:-0}" == 1 ]] || log_info "[dry-run] init: no repo configured (LOCAL_REPO=${LOCAL_REPO:-true}, no offsite repo)"; }
-    if [[ "${JSON_OUTPUT:-0}" == 1 ]]; then
-        json_emit "$(printf '%s\n' "${rows[@]+"${rows[@]}"}" | jq -R -s -c --argjson rc "$rc" --argjson key "$( ((haskey)) && echo true || echo false )" '
-            split("\n") | map(select(length > 0) | split("\u001f") | {tier: .[0], repo: .[1], state: .[2], action: .[3]})
-            | {status: (if $rc == 0 then "dry_run" else "failed" end), ok: ($rc == 0), engine: "restic", dr_key: $key, repos: .}')"
-    fi
-    # each repo's line above says why: no "stopped unexpectedly" on top
-    (( rc == 0 )) || PBO_ERROR_LOGGED=1
-    return "$rc"
+    RIP_RC="$rc"
+    return 0
+}
+
+# _restic_init_plan_json → the object of `pbo --dry-run --json init`: status,
+# ok, engine, dr_key and a repos list (tier, repo, state, action), from
+# _restic_init_plan_r
+_restic_init_plan_json() {
+    printf '%s\n' "${RIP_ROWS[@]+"${RIP_ROWS[@]}"}" | jq -R -s -c --argjson rc "$RIP_RC" --argjson key "$( ((RIP_HASKEY)) && echo true || echo false )" '
+        split("\n") | map(select(length > 0) | split("\u001f") | {tier: .[0], repo: .[1], state: .[2], action: .[3]})
+        | {status: (if $rc == 0 then "dry_run" else "failed" end), ok: ($rc == 0), engine: "restic", dr_key: $key, repos: .}'
 }
 # _restic_bin <args...>: restic without a repo (version, --help): no
 # credentials, no backend environment.

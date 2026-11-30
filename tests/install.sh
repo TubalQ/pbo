@@ -2,7 +2,7 @@
 export PBO_NO_NOTIFY=1
 # tests/install.sh: install.sh's logic, sourced (its main never runs): Debian
 # version comparison, the PVE version refusal, how the integration mode is
-# resolved (flag, existing config, terminal prompt, default), the --janitor
+# resolved (flag, existing config, default; never a question), the --janitor
 # conflict, and the plugin install/remove steps against files under run/ with
 # systemctl and dpkg-query mocked. Nothing is installed on the host.
 set -uo pipefail
@@ -92,12 +92,12 @@ printf 'PBO_INTEGRATION=bogus\n' > "$RUN/etc/config"
 printf 'PBO_INTEGRATION=$(touch %s/pwned)\n' "$RUN" > "$RUN/etc/config"
 R '' </dev/null >/dev/null; [[ ! -e "$RUN/pwned" ]] && ok "mode: the config is read, never sourced" || bad "config was executed"
 rm -f "$RUN/etc/config"
-[[ "$(TTY=1 R '' <<<'2' | cut -d'|' -f1)" == "both prompt" ]] && ok "mode: terminal, answer 2 → both" || bad "prompt 2: $(TTY=1 R '' <<<'2')"
-[[ "$(TTY=1 R '' <<<'3' | cut -d'|' -f1)" == "integrated prompt" ]] && ok "mode: terminal, answer 3 → integrated" || bad "prompt 3"
-[[ "$(TTY=1 R '' <<<'' | cut -d'|' -f1)" == "standalone prompt" ]] && ok "mode: terminal, Enter → standalone (the default)" || bad "prompt enter: $(TTY=1 R '' <<<'')"
-out="$(TTY=1 R '' <<<'7')"; [[ "$out" == *"no such choice"* ]] && ok "mode: terminal, a bad answer stops" || bad "prompt bad: $out"
+# no question about the mode, terminal or not: pbo init's integration step is
+# the one place it is chosen (--integration installs the files)
+out="$(TTY=1 R '' <<<'2')"
+[[ "$out" == "standalone default|" && "$out" != *"How should pbo work"* ]] && ok "mode: on a terminal too, no question: standalone by default (pbo init chooses the mode)" || bad "no prompt: $out"
 printf 'PBO_INTEGRATION=both\n' > "$RUN/etc/config"
-[[ "$(TTY=1 R '' <<<'1' | cut -d'|' -f1)" == "both config" ]] && ok "mode: the config wins over asking" || bad "config vs prompt"
+[[ "$(TTY=1 R '' <<<'1' | cut -d'|' -f1)" == "both config" ]] && ok "mode: a terminal keeps the config's mode, nothing asked" || bad "config tty: $(TTY=1 R '' <<<'1')"
 # inst_config_mode reads with the strict reader: the last accepted line counts,
 # a refused line elsewhere does not hide the key, export is read too
 printf 'PBO_INTEGRATION=both\nCACHE_DIR=$(true)\nexport PBO_INTEGRATION=integrated # last\n' > "$RUN/etc/config"
@@ -245,20 +245,22 @@ only_reads() { ! grep -v '^systemctl is-enabled ' "$MOCK_LOG" | grep -q .; }
 # a fresh install: no timer enabled, no storage, no hook line, no mode in the config
 rm -f "$fm/storage.cfg" "$fm/vzdump.conf" "$fm/etc/config"; : > "$MOCK_LOG"
 out="$(MOCK_SYSTEMCTL_ENABLED="" F both '')"
-[[ "$out" == *"The wizard offers to enable the schedule at the end. To do it by hand instead:
-  systemctl enable --now pbo.timer         (backups, nightly: SCHEDULE_BACKUP)
-  systemctl enable --now pbo-prune.timer   (prune, weekly: SCHEDULE_PRUNE)
-  systemctl enable --now pbo-verify.timer  (integrity, weekly, 1/12 of the data per run: SCHEDULE_VERIFY)
-  systemctl enable --now pbo-test-restore.timer  (restore test, weekly, one guest per run: SCHEDULE_TEST_RESTORE)
+[[ "$out" == *"pbo init offers to enable the timers (the restore test only on a yes). By hand instead:
+  pbo timers enable backup                 (backups, nightly: SCHEDULE_BACKUP)
+  pbo timers enable prune                  (prune, weekly: SCHEDULE_PRUNE)
+  pbo timers enable verify                 (integrity, weekly, 1/12 of the data per run: SCHEDULE_VERIFY)
+  pbo timers enable test-restore           (restore test, weekly, one guest per run: SCHEDULE_TEST_RESTORE)
 '$fm/sbin/pbo timers' shows when each runs"* \
    && "$out" == *"Proxmox integration: both. The storage plugin, the vzdump hook and the units are
-in place; the storage itself is not created yet. Once the repo exists:
+in place; the storage itself is not created yet. pbo init sets it up (its
+Proxmox integration step), or by hand once the repo exists:
   $fm/sbin/pbo --dry-run integrate enable both"*"$fm/sbin/pbo integrate enable both              (adds the pbo storage, the hook line in
                                          $fm/vzdump.conf, pbo-catalog.timer)"* \
+   && "$out" == *"Setup:      $fm/sbin/pbo init       the guided setup"* && "$out" != *"systemctl enable"* \
    && "$out" != *"in place:"* && "$out" != *MISSING* ]] && only_reads \
-    && ok "closing message, fresh install: the guidance as before (timers to enable, the storage not created yet)" || bad "final fresh: $out"
+    && ok "closing message, fresh install: pbo init named for the setup and the timers (pbo timers enable by hand, never systemctl), the storage not created yet" || bad "final fresh: $out"
 out="$(MOCK_SYSTEMCTL_ENABLED="" F standalone '')"
-[[ "$out" == *"The wizard offers to enable the schedule"* && "$out" != *"Proxmox integration: "* ]] \
+[[ "$out" == *"pbo init offers to enable the timers"* && "$out" != *"Proxmox integration: "* ]] \
     && ok "closing message, standalone: no integration part" || bad "final standalone: $out"
 
 # an upgrade over a working install: every timer enabled, the storage with its
@@ -273,7 +275,7 @@ for t in $all_timers; do grep -qE "^  $t +enabled +\(" <<<"$out" || ok_all=0; do
 [[ $ok_all == 1 && "$out" == *"Timers (install.sh never enables or disables one):"* \
    && "$out" == *"Proxmox integration: both."*"in place: storage pbo present"*"in place: the hook line in $fm/vzdump.conf"*"in place: pbo-catalog.timer enabled"* \
    && "$out" != *"not created yet"* && "$out" != *"integrate enable"* && "$out" != *"NOT enabled"* && "$out" != *MISSING* \
-   && "$out" != *"The wizard offers"* && "$out" != *"systemctl enable"* ]] && only_reads && [[ "$(fstate)" == "$snap" ]] \
+   && "$out" != *"pbo init offers"* && "$out" != *"systemctl enable"* ]] && only_reads && [[ "$(fstate)" == "$snap" ]] \
     && ok "closing message, upgrade with everything in place: each timer enabled, storage pbo present, no next step, nothing changed" || bad "final all: $out $(cat "$MOCK_LOG")"
 # the hook of the .deb layout counts as ours too
 printf 'script: /usr/lib/pbo/vzdump-hook\n' > "$fm/vzdump.conf"
@@ -285,9 +287,9 @@ out="$(MOCK_SYSTEMCTL_ENABLED="$all_timers pbo-catalog.timer" F both both)"
 printf '# defaults\ntmpdir: /var/tmp\n' > "$fm/vzdump.conf"
 snap="$(fstate)"; : > "$MOCK_LOG"
 out="$(MOCK_SYSTEMCTL_ENABLED="pbo.timer pbo-prune.timer pbo-test-restore.timer" F both both)"
-re_on='(^|'$'\n'')  pbo\.timer +enabled +\(' re_off='(^|'$'\n'')  pbo-verify\.timer +NOT enabled  \([^)]*\): systemctl enable --now pbo-verify\.timer'
+re_on='(^|'$'\n'')  pbo\.timer +enabled +\(' re_off='(^|'$'\n'')  pbo-verify\.timer +NOT enabled  \([^)]*\): pbo timers enable verify'
 [[ "$out" =~ $re_on && "$out" =~ $re_off \
-   && "$out" != *"systemctl enable --now pbo.timer"* && "$out" != *"systemctl enable --now pbo-prune.timer"* \
+   && "$out" != *"pbo timers enable backup"* && "$out" != *"pbo timers enable prune"* && "$out" != *"systemctl enable"* \
    && "$out" == *"in place: storage pbo present"*"MISSING:  the hook line in $fm/vzdump.conf"*"MISSING:  pbo-catalog.timer enabled"*"To complete it"*"$fm/sbin/pbo integrate enable both              (adds only what is missing)"* \
    && "$out" != *"not created yet"* && "$out" != *"in place: the hook"* ]] && only_reads && [[ "$(fstate)" == "$snap" ]] \
     && ok "closing message, partial state: each timer's state, what is there, what is missing and the step to complete it, nothing changed" || bad "final partial: $out"
@@ -418,8 +420,8 @@ C="$RUN/cfg"; rm -rf "$C"; mkdir -p "$C/etc"
 CI() { PBO_INSTALL_CFGDIR="$C/etc" PBO_INSTALL_SHAREDIR="$C/share" S "$1" 2>&1; }
 out="$(CI 'inst_config')"
 [[ ! -e "$C/etc/config" && ! -e "$C/etc/config.example" ]] && cmp -s "$C/share/config.example" etc/config.example \
-    && cmp -s "$C/share/config.janitor.example" etc/config.janitor.example && [[ "$out" == *"no $C/etc/config yet: '"*" setup' writes it"* ]] \
-    && ok "inst_config on an empty config directory: no live config (setup writes it), the examples in the share directory" || bad "inst_config fresh: $out; $(ls -R "$C")"
+    && cmp -s "$C/share/config.janitor.example" etc/config.janitor.example && [[ "$out" == *"no $C/etc/config yet: '"*" init' writes it"* ]] \
+    && ok "inst_config on an empty config directory: no live config (pbo init writes it), the examples in the share directory" || bad "inst_config fresh: $out; $(ls -R "$C")"
 printf 'old example\n' > "$C/etc/config.example"
 out="$(CI 'inst_config')"
 cmp -s "$C/etc/config.example" etc/config.example && [[ ! -e "$C/etc/config" ]] \
@@ -435,23 +437,25 @@ out="$(CI 'ROLE=janitor; JUSER=backupuser; inst_config')"
 # the janitor example itself: no live repo path
 ! grep -qE '^RESTIC_OFFSITE_REPO=' etc/config.janitor.example && ok "etc/config.janitor.example sets no repo path (the placeholder is a comment)" || bad "janitor example: $(grep -n OFFSITE_REPO etc/config.janitor.example)"
 
-# --- the setup wizard at the end of an install -------------------------------------------------------
-# a first setup ends with doctor's 69 (no guest has a snapshot before the first
-# backup): install.sh reports it and still exits 0, as main runs it (set -e)
-printf '%s\n' '#!/usr/bin/env bash' 'echo "pbo $* integration=${PBO_SETUP_INTEGRATION:-}"' '[ "$1" = setup ] && exit "${FAKE_SETUP_RC:-0}"' 'exit 0' > "$RUN/bin/pbo-setup"
+# --- pbo init at the end of an install ---------------------------------------------------------------
+# init ending in a failure (say doctor's 69) is reported and install.sh still
+# exits 0, as main runs it (set -e)
+printf '%s\n' '#!/usr/bin/env bash' 'echo "pbo $*"' '[ "$1" = init ] && exit "${FAKE_SETUP_RC:-0}"' 'exit 0' > "$RUN/bin/pbo-setup"
 chmod 755 "$RUN/bin/pbo-setup"
 OS() { PBO_INSTALL_BIN="$RUN/bin/pbo-setup" PBO_INSTALL_TTY="$1" FAKE_SETUP_RC="$2" bash -c 'source ./install.sh; set -Eeuo pipefail; MODE=both; inst_offer_setup; echo "end rc=$?"' 2>&1; }
 out="$(printf 'y\n' | OS 1 69)"; rc=$?
-[[ $rc == 0 && "$out" == *"pbo setup integration=both"* && "$out" == *"'$RUN/bin/pbo-setup setup' ended with exit 69"*"the install itself is complete"* && "$out" == *"end rc=0" ]] \
-    && ok "install: setup ending with 69 after a first install is reported, install.sh still exits 0 (under set -e)" || bad "install setup 69: rc=$rc $out"
+[[ $rc == 0 && "$out" == *"pbo init"* && "$out" == *"'$RUN/bin/pbo-setup init' ended with exit 69"*"the install itself is complete"* && "$out" == *"end rc=0" ]] \
+    && ok "install: pbo init ending with 69 is reported, install.sh still exits 0 (under set -e)" || bad "install init 69: rc=$rc $out"
 out="$(printf '\n' | OS 1 0)"; rc=$?
-[[ $rc == 0 && "$out" == *"pbo setup integration=both"* && "$out" != *"ended with exit"* && "$out" == *"end rc=0" ]] \
-    && ok "install: Enter runs the wizard; a setup that worked adds no line" || bad "install setup 0: rc=$rc $out"
+[[ $rc == 0 && "$(grep -c '^pbo ' <<<"$out")" == 1 && "$out" == *$'\npbo init\n'* && "$out" != *"ended with exit"* && "$out" == *"end rc=0" ]] \
+    && ok "install: 'Run pbo init now? [Y/n]': Enter runs pbo init (plain, no setup, no mode handed over); one that worked adds no line" || bad "install init 0: rc=$rc $out"
 out="$(printf 'n\n' | OS 1 69)"; rc=$?
-[[ $rc == 0 && "$out" != *"pbo setup"* && "$out" == *"OK, run '$RUN/bin/pbo-setup setup' whenever you're ready."* ]] \
-    && ok "install: a no to the wizard runs nothing" || bad "install setup no: rc=$rc $out"
+[[ $rc == 0 && "$out" != *$'\npbo init'* && "$out" == *"OK, run '$RUN/bin/pbo-setup init' whenever you're ready."* ]] \
+    && ok "install: a no runs nothing and names pbo init" || bad "install init no: rc=$rc $out"
 out="$(OS 0 69 </dev/null)"; rc=$?
-[[ $rc == 0 && "$out" != *"pbo setup"* && "$out" == *"Non-interactive install"* ]] && ok "install: no terminal, no wizard" || bad "install setup no tty: rc=$rc $out"
+[[ $rc == 0 && "$out" != *$'\npbo init'* && "$out" == *"Non-interactive install"*"run '$RUN/bin/pbo-setup init'"* ]] && ok "install: no terminal: pbo init is not run, only named" || bad "install init no tty: rc=$rc $out"
+grep -q 'Run pbo init now? \[Y/n\]' install.sh && ! grep -q 'PBO_SETUP_INTEGRATION\|How should pbo work with Proxmox VE' install.sh \
+    && ok "install.sh: the offer is 'Run pbo init now? [Y/n]', the integration-mode prompt is gone" || bad "install.sh texts"
 
 # --- nothing outside run/ -------------------------------------------------------------------------------
 [[ "$(stat -c '%i %Y' "$REAL_PLUGIN" 2>/dev/null || echo none)" == "$real_before" && "$(stat -c '%i %Y' /usr/local/lib/pbo 2>/dev/null || echo none)" == "$libdir_before" ]] \

@@ -11,7 +11,9 @@ export PBO_NO_NOTIFY=1   # tests must never reach a real ntfy server
 #    against REAL local restic repos (skipped without restic), and against a
 #    stub that answers the way restic >= 0.17 does (exit 10/12) and the way
 #    0.14 to 0.16 do (exit 1, the reason on stderr);
-#  - `pbo init` itself keeps the 0.6 JSON (status, ok, engine).
+#  - `pbo init` itself keeps the 0.6 JSON (status, ok, engine);
+#  - the plan of every step (`pbo init --plan`, 0.7) writes nothing either
+#    (tests/init_flow.sh tests the steps).
 # Every path pbo resolves lies in run-init/ (the guard stops it otherwise).
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
@@ -35,7 +37,7 @@ export PATH="$RUN/bin:$PATH" MOCK_LOG="$RUN/calls" TMPDIR="$RUN/none" HOME="$RUN
 # the schema defaults that are the machine's own files: here, at paths nothing creates
 export RESTIC_ENV_FILE="$RUN/none/restic.env" NTFY_CREDS_FILE="$RUN/none/ntfy.env" PBO_SYSTEMD_DIR="$RUN/none/systemd" \
     PBO_PVE_CFS_DIR="$RUN/none/pve" PVE_STORAGE_CFG="$RUN/none/pve/storage.cfg" PBO_PVE_TEMPLATE_DIR="$RUN/none/templates" \
-    TEST_GUARD_CACHE_DEFAULT="$W/dcache"
+    TEST_GUARD_CACHE_DEFAULT="$W/dcache" PBO_PVE_PLUGIN_PATH="$RUN/none/PboPlugin.pm" TEST_GUARD_KEYS="PBO_PVE_PLUGIN_PATH"
 : > "$MOCK_LOG"
 
 # cfg <extra lines...>: the config, every path in $W (the directories do not
@@ -64,6 +66,26 @@ printf 'k1\n' > "$W/pass"; chmod 600 "$W/pass"
 PN version
 [[ $rc == 99 && "$out" == *"run_dir_guard: ensure_dirs"* ]] && ok "harness: with TEST_GUARD_NO_WRITE a command that makes its directories stops (99)" \
     || bad "harness: rc=$rc $out"
+# the plan of every step (0.7: --plan, --dry-run init and setup) runs under
+# the same guard: none of pbo's writers runs, the run directory is unchanged
+s0="$(find "$W" -printf '%p %y %s %T@\n' 2>/dev/null | sort)"; res=''
+for a in "init --plan" "--dry-run init" "--dry-run setup" "--json init --plan"; do
+    # shellcheck disable=SC2086  # the words are the point
+    out="$(TEST_GUARD_NO_WRITE=1 "$BIN" $a </dev/null 2>&1)"; rc=$?
+    [[ $rc == 0 && "$out" != *run_dir_guard* && "$(find "$W" -printf '%p %y %s %T@\n' 2>/dev/null | sort)" == "$s0" ]] || res+="$a: rc=$rc $(head -c 300 <<<"$out"); "
+done
+[[ -z "$res" ]] && ok "the plan of pbo init (--plan, --dry-run init, --dry-run setup, --json): no writer of pbo runs, nothing written" || bad "plan writes: $res"
+# an empty answer is the step's default: BACKUP_ORDER= keeps auto (no
+# question left open), and keeps an explicit list
+res=''
+out="$(TEST_GUARD_NO_WRITE=1 "$BIN" init --plan --set BACKUP_ORDER= </dev/null 2>&1)"; rc=$?
+[[ $rc == 0 && "$out" == *"guests         keep     BACKUP_ORDER=auto"* && "$out" != *"ask      BACKUP_ORDER"* ]] || res+="auto: rc=$rc $(grep -A2 '^  guests' <<<"$out"); "
+cfg "RESTIC_OFFSITE_REPO=$W/repo-off" "BACKUP_ORDER=101,102"
+out="$(TEST_GUARD_NO_WRITE=1 "$BIN" init --plan --set BACKUP_ORDER= </dev/null 2>&1)"; rc=$?
+[[ $rc == 0 && "$out" == *"guests         keep     BACKUP_ORDER=101,102"* && "$out" != *"ask      BACKUP_ORDER"* ]] || res+="list: rc=$rc $(grep -A2 '^  guests' <<<"$out"); "
+cfg "RESTIC_OFFSITE_REPO=$W/repo-off"
+[[ -z "$res" && "$(find "$W" -printf '%p %y %s %T@\n' 2>/dev/null | sort)" == "$s0" ]] \
+    && ok "an empty answer BACKUP_ORDER= is the default: auto kept (no question left open), an explicit list kept; nothing written" || bad "BACKUP_ORDER empty: $res"
 
 # --- the stub restic: restic >= 0.17 (exit 10/12) and 0.14-0.16 (exit 1 + stderr)
 # STUB_STYLE=new|old, STUB_STATE=absent|exists|wrongkey|down|denied|stale|other;

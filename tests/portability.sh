@@ -390,8 +390,8 @@ else
     out="$(PATH="$PI/bin:$RUN/bin:$PATH" MOCK_LOG="$PI/systemctl.calls" sh "$PI/postinst" configure </dev/null 2>&1)"; rc=$?
     [[ $rc == 0 && "$(cat "$PI/pbo.calls")" == '_post-install --layout deb --quiet' && -d "$PI/etc" && ! -e "$PI/etc/config" ]] \
         && grep -q 'config.janitor.example' <<<"$out" && grep -q "pbo timers enable default" <<<"$out" \
-        && grep -qx "pbo: on a PVE host, 'pbo setup' is the guided setup for now ('pbo init' becomes the whole setup in 0.7.0)." <<<"$out" \
-        && ok "deb postinst without a config: calls pbo _post-install --layout deb --quiet only (its own permission pass and timers apply are gone), writes no config, names 'pbo setup' (init is repos only yet) and the janitor's way" \
+        && ! grep -q "pbo setup" <<<"$out" \
+        && ok "deb postinst without a config: calls pbo _post-install --layout deb --quiet only (its own permission pass and timers apply are gone), writes no config, no hint of 'pbo setup' (the status block's 'pbo init' is the whole setup), the janitor's way" \
         || bad "postinst no config: rc=$rc $(cat "$PI/pbo.calls") $out"
     printf 'KEEP_LOCAL=2\n' > "$PI/etc/config"; : > "$PI/pbo.calls"
     out="$(PATH="$PI/bin:$RUN/bin:$PATH" MOCK_LOG="$PI/systemctl.calls" sh "$PI/postinst" configure </dev/null 2>&1)"; rc=$?

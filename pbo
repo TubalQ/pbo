@@ -102,18 +102,38 @@ Usage:
 
 Global flags:
   --json              machine-readable output on stdout
-  --dry-run           show what would be done, change nothing (not for setup and menu: they
-                      ask before each change)
+  --dry-run           show what would be done, change nothing (not for menu: it asks before
+                      each change; for init and setup it is the plan)
   -h, --help          this help
   -V, --version       version number
 
 Commands:
-  setup                       interactive setup wizard: cache, offsite target (sftp, rest-server,
-                              directory, other restic backend), DR key, retention, ntfy, schedule,
-                              then init and doctor --fix; safe to re-run (Enter keeps each setting)
+  init [--repos-only] [--plan]
+                              the whole setup, in this order: preflight, the offsite target (sftp,
+                              rest-server, directory, other restic backend), the DR key, the cache,
+                              the repos, guests, backup mode/retention/ntfy, the Proxmox integration
+                              (prepare, register), notifications (read only), the timers, the DR key
+                              export, a first backup, doctor --fix. On a terminal it asks (Enter
+                              keeps each setting: safe to re-run); without one, with --json or with
+                              --repos-only it creates/verifies the repo(s) alone, as before 0.7.
+                              --plan (or the global --dry-run): every step's decision as if each
+                              question took its default, with the command it would run; nothing
+                              written. One init at a time (75)
+  init --answers <file>|- [--set <KEY>=<value>] [--yes]
+                              the same steps without questions: the answers are KEY=value lines (a
+                              key per question: --plan lists them; INIT_* keys never reach the
+                              config; no secret is an answer); --set gives one, repeatable (it
+                              wins over the file). Without a terminal it needs --yes, else it
+                              prints the plan and exits 64; on a terminal it shows the plan and
+                              asks once
+  init --set <KEY>=<value>... [--password-file <file>] [--rest-pass-file <file>] [--env-file <file>] [--ssh-key <file>] [--dr-key-stdin] [--yes]
+                              the secrets by path only (root's, mode & 027 = 0, no symlink): the DR
+                              key (or one line on stdin), a rest-server password, RESTIC_ENV_FILE's
+                              lines, the SSH key; the answers file is refused below /etc/pbo
+  setup                       the same as init, with its flags (an alias); without a terminal and
+                              without answers it is refused (64): answers on stdin, one per line,
+                              are not read any more
   menu                        interactive prompt-CLI, guests/backup/restore/status
-  init                        create/verify the repo(s); with --dry-run: probe each one (read only)
-                              and print what init would create, nothing written
   backup <vmid>               dump → restic backup → copy offsite (global lock)
   preflight <vmid>            run the preflight checks only (exists/space/cache/repo)
   run-schedule [--stream|--batch]  back up this node's guests → the SAME repo
@@ -395,16 +415,13 @@ cmd_restore() {
     do_restore "$src" "$ts" "$newid" "$storage" "$yes"
 }
 
-# init: create/verify the repos. --dry-run: what init would create, from a
-# read-only probe of each repo (_restic_init_plan); main() starts it without
-# writing anything (no directory, log line, audit record or lock).
-cmd_init() {
-    if [[ "${DRY_RUN:-0}" == 1 ]]; then _restic_init_plan; return; fi
-    restic_init
-    if [[ "${JSON_OUTPUT:-0}" == 1 ]]; then json_result "ok" "true" "engine" "restic"; else log_info "restic: repo(s) initialized/ready"; fi
-}
+# init: the whole setup (lib/init.sh init_main): the guide on a terminal, the
+# answers path (--answers, --set, the path flags), a plan (--plan, the global
+# --dry-run: main() starts it without writing anything), or the 0.6 init of the
+# repos alone (no terminal, --json, --repos-only). setup is its alias.
+cmd_init()         { init_main init "$@"; }
+cmd_setup()        { init_main setup "$@"; }
 cmd_menu()         { menu_main; }
-cmd_setup()        { run_setup_wizard; }
 cmd_doctor() {
     _doctor_args "$@" || die "$EX_USAGE" "unknown doctor flag: $DOCTOR_BAD_ARG (use --fix, --fix-parents, --perms-only, --report, --dry-run)"
     if (( DOCTOR_REPORT )); then rdo_doctor_report; return; fi
@@ -620,11 +637,18 @@ main() {
     # and runs on a RESTIC_ENV_FILE pbo refuses: it only lazily unmounts a FUSE
     # mount at PVE_CATALOG_MOUNT_DIR and runs no restic, and a dead mount left
     # there would make the next start fail.
-    # PBO_READONLY_START: `pbo --dry-run init` writes nothing at all: no
+    # PBO_READONLY_START: `pbo --dry-run init` (and the other runs of init
+    # that only print, _init_readonly_start) writes nothing at all: no
     # directory (ensure_dirs), log or audit line, JSON marker file or alert.
     # Set here only, never from the environment, like PBO_CFG_LENIENT.
     PBO_SUBCOMMAND='' PBO_CFG_LENIENT=0 PBO_READONLY_START=0
-    [[ "$PBO_COMMAND" == init && "${DRY_RUN:-0}" == 1 ]] && PBO_READONLY_START=1
+    # `pbo init --plan` is the global --dry-run of init (the JSON says so)
+    if [[ "$PBO_COMMAND" == init || "$PBO_COMMAND" == setup ]]; then
+        [[ " $* " != *" --plan "* ]] || DRY_RUN=1
+        # a plan, the answers path that only prints its plan, a refused setup
+        # (lib/init.sh): nothing written at all
+        ! _init_readonly_start "$PBO_COMMAND" "$@" || PBO_READONLY_START=1
+    fi
     if [[ "$PBO_COMMAND" == config ]]; then
         PBO_SUBCOMMAND="${1:-show}"
         [[ "$PBO_SUBCOMMAND" == check ]] && PBO_CFG_LENIENT=1

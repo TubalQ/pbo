@@ -77,11 +77,8 @@ if [ "$1" = configure ]; then
     # touches the Proxmox integration, and never fails configure.
     /usr/sbin/pbo _post-install --layout deb --quiet </dev/null || true
     if [ ! -f /etc/pbo/config ]; then
-        # The status block names 'pbo init' as the next step, but init still
-        # sets up the repos only and stops without a DR key: until it is the
-        # whole setup, a fresh host is pointed at the wizard as well. This line
-        # goes when cmd_init runs the full flow.
-        echo "pbo: on a PVE host, 'pbo setup' is the guided setup for now ('pbo init' becomes the whole setup in 0.7.0)."
+        # the status block names 'pbo init', the whole setup of a PVE host; a
+        # janitor is set up by hand
         echo "pbo: a janitor (next to an append-only repo): /etc/pbo/config from /usr/share/doc/pbo/examples/config.janitor.example,"
         echo "     then 'pbo doctor --fix' (its directories become JANITOR_USER's) and 'pbo timers enable default' (it runs as JANITOR_USER)."
     fi

@@ -66,6 +66,10 @@ readonly CM_FS_NETWORK=' nfs cifs smb smb2 smbfs v9fs ceph afs '
 CM_YES=0 CM_RESUME=0 CM_ABORT=0 CM_KEEP_OLD=0 CM_FIX_PARENTS=0 CM_VERIFY_DATA=0 CM_FORCE=0
 # a move is prepared under the config lock (pre-write done): the config write follows
 CM_PENDING=0
+# set only by the plan of `pbo init` around its probe (lib/init.sh
+# _init_step_repos), never from the environment: it turns off a check of
+# _cm_init_guard for every repo init of the process
+CM_INIT_PLANNED=0
 # an empty-cache change of CACHE_DIR (OLD<TAB>NEW) for _cm_journal_empty_change
 CM_EMPTY_CHANGE=''
 CMJ=''
@@ -258,6 +262,9 @@ _cm_init_guard() {
         fi
     fi
     # the config as it is on disk now, not as this process read it at its start
+    # (not for the plan of `pbo init`: the repos it plans come from the
+    # answers, which no file holds yet; it writes nothing either)
+    [[ "${CM_INIT_PLANNED:-0}" != 1 ]] || return 0
     local fresh
     if declare -F _cfg_parse_all >/dev/null && declare -F _cfgv_effective >/dev/null; then
         fresh="$( _cfg_parse_all >/dev/null 2>&1 || true; _cs_load; _cfgv_effective; printf '%s\n%s\n' "${_CFGV_E[RESTIC_CACHE_REPO]-}" "${_CFGV_E[RESTIC_OFFSITE_REPO]-}" )" || fresh=''

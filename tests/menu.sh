@@ -3,11 +3,13 @@ export PBO_NO_NOTIFY=1
 # tests/menu.sh: unit tests for the interactive menu's building blocks, the
 # numbered pickers (_pick_index) and their formatters (_ago/_hsize), the jq
 # pipelines menu_restore uses to turn `list --json` into a guest list and a
-# per-guest snapshot list, and the setup wizard (ADR 0009, "Wizard"): its
-# checks and parsers, its cache step against a fake pbo, and `pbo setup` end
-# to end with scripted answers (a copy of the entry point that stops on any
-# path outside run-menu/, mocks for findmnt, ssh-keyscan, sftp, systemctl,
-# pvesh, a fake restic). No real repo, no real host.
+# per-guest snapshot list, and the guide of `pbo init` (ADR 0009, "Wizard";
+# lib/menu.sh holds its step bodies): its checks and parsers, its cache and
+# integration steps against a fake pbo, and the guide end to end with scripted
+# answers on a terminal stood in for (TEST_INIT_TTY=1 in a copy of the entry
+# point that stops on any path outside run-menu/; mocks for findmnt,
+# ssh-keyscan, sftp, systemctl, pvesh, a fake restic). No real repo, no real
+# host. `pbo setup` with answers piped one per line (0.6) is refused.
 
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
@@ -187,50 +189,69 @@ for want in "DR key" "Host backup" "Test-restore" "Restore" "Maintenance" "Tiers
 done
 (( helpok )) && ok "menu_help covers the key actions"
 
-# --- the wizard's Proxmox integration step (a fake pbo records what it is asked) ---
-W="$PWD/run/menu"; rm -rf "$W"; mkdir -p "$W"
+# --- the guide's Proxmox integration step (a fake pbo records what it is asked) ---
+W="$PWD/run/menu"; rm -rf "$W"; mkdir -p "$W/pve" "$W/state"
+printf '{"nodename":"pve1","version":3,"cluster":{"name":"lab","version":1,"nodes":1,"quorate":1},"nodelist":{"pve1":{"id":1,"online":1,"ip":"192.0.2.11"}}}\n' > "$W/pve/.members"
 printf '#!/usr/bin/env bash\necho "$*" >> "%s/calls"\ncase " $* " in *" --dry-run "*) exit 0 ;; esac\nexit "${FAKE_FAIL:-0}"\n' "$W" > "$W/fakepbo"; chmod +x "$W/fakepbo"
-# I <mode> <plugin path> <answers>: run the step with lib/integrate.sh + ownership.sh loaded
-# (ISELF: the SELF_DIR pbo runs from, for the layout of its hints; IFAIL: the
-# fake pbo's exit status for a real enable/disable)
-I() { : > "$W/calls"; printf '%b' "$3" | SELF_DIR="${ISELF:-$PWD}" FAKE_FAIL="${IFAIL:-0}" PBO_SELF_BIN="$W/fakepbo" PBO_INTEGRATION="$1" PBO_PVE_PLUGIN_PATH="$2" bash -c '
-        source lib/ownership.sh; source lib/integrate.sh; source lib/menu.sh; _setup_integration_step; echo "rc=$? mode=$PBO_INTEGRATION"' 2>&1; }
+# I <mode> <plugin path> <answers>: run the step with lib/integrate.sh,
+# ownership.sh and cluster.sh loaded, every PVE path in $W (ISELF: the SELF_DIR
+# pbo runs from, for the layout of its hints; IFAIL: the fake pbo's exit
+# status for a real prepare, register or disable; IRERUN=1: a rerun)
+I() { : > "$W/calls"; printf '%b' "$3" | SELF_DIR="${ISELF:-$PWD}" FAKE_FAIL="${IFAIL:-0}" PBO_SELF_BIN="$W/fakepbo" PBO_INTEGRATION="$1" PBO_PVE_PLUGIN_PATH="$2" \
+        PBO_PVE_CFS_DIR="$W/pve" PVE_STORAGE_ID=pbo PVE_STORAGE_CFG="$W/storage.cfg" STATE_DIR="$W/state" VZDUMP_CONF="$W/vzdump.conf" \
+        PVE_SPOOL_DIR="$W/spool" PVE_STAGING_DIR="$W/staging" PBO_CATALOG="$W/state/index.json" IRERUN="${IRERUN:-0}" bash -c '
+        source lib/cluster.sh; source lib/ownership.sh; source lib/integrate.sh; source lib/menu.sh; SETUP_RERUN="$IRERUN"
+        _setup_integration_step; echo "rc=$? mode=$PBO_INTEGRATION"' 2>&1; }
 out="$(I standalone "$W/none.pm" '2\n')"
 [[ "$out" == *"plugin is not installed"* && "$out" == *"$PWD/install.sh --integration both"* && "$out" != *"apt install"* \
-   && "$out" == *"rc=69 mode=standalone" && ! -s "$W/calls" ]] && ok "wizard integration: no plugin (a checkout) → this tree's install.sh, stays standalone, the step fails (69)" || bad "wizard no plugin: $out"
+   && "$out" == *"rc=0 mode=standalone" && ! -s "$W/calls" ]] && ok "guide integration: no plugin (a checkout): no question, this tree's install.sh named, standalone stays" || bad "guide no plugin: $out"
 out="$(ISELF=/opt/x/usr/lib/pbo I standalone "$W/none.pm" '3\n')"
-[[ "$out" == *"apt install pbo-pve-storage"* && "$out" != *"install.sh --integration"* && "$out" == *"rc=69 mode=standalone" ]] \
-    && ok "wizard integration: no plugin on the .deb layout (/usr/lib/pbo) → apt install pbo-pve-storage only" || bad "wizard no plugin deb: $out"
+[[ "$out" == *"apt install pbo-pve-storage"* && "$out" != *"install.sh --integration"* && "$out" == *"rc=0 mode=standalone" ]] \
+    && ok "guide integration: no plugin on the .deb layout (/usr/lib/pbo) → apt install pbo-pve-storage only" || bad "guide no plugin deb: $out"
 out="$(ISELF=/opt/x/usr/local/lib/pbo I standalone "$W/none.pm" '2\n')"
 [[ "$out" == *"install.sh --integration both from the pbo source tree"* && "$out" != *"apt install"* ]] \
-    && ok "wizard integration: no plugin on the install.sh layout (/usr/local/lib/pbo) → install.sh --integration only" || bad "wizard no plugin install.sh: $out"
+    && ok "guide integration: no plugin on the install.sh layout (/usr/local/lib/pbo) → install.sh --integration only" || bad "guide no plugin install.sh: $out"
+out="$(I both "$W/none.pm" '2\n')"
+[[ "$out" == *"plugin is not installed"* && "$out" == *"rc=69 mode=both" && ! -s "$W/calls" ]] \
+    && ok "guide integration: a host on both whose plugin is gone is still asked (the way back), and both without the plugin fails the step (69)" || bad "guide no plugin both: $out"
 : > "$W/plugin.pm"
-out="$(I standalone "$W/plugin.pm" '2\ny\n')"
-[[ "$(cat "$W/calls")" == $'--dry-run integrate enable both\nintegrate enable both --yes' && "$out" == *"rc=0 mode=both" ]] \
-    && ok "wizard integration: both → dry run shown, then enable --yes" || bad "wizard both: $(cat "$W/calls") $out"
-out="$(IFAIL=69 I standalone "$W/plugin.pm" '2\ny\n')"
-[[ "$out" == *"'pbo integrate enable both' did not finish, still standalone"* && "$out" == *"rc=69 mode=standalone" ]] \
-    && ok "wizard integration: an enable that fails fails the step (its exit status)" || bad "wizard enable fails: $out"
+out="$(I standalone "$W/plugin.pm" '2\n\ny\n\n')"
+[[ "$(cat "$W/calls")" == $'--dry-run integrate prepare both\nintegrate prepare both --yes\nintegrate register --yes' && "$out" == *"rc=0 mode=both" \
+   && "$out" == *"Sub-step 1 of 2, prepare"* && "$out" == *"Sub-step 2 of 2, register"* ]] \
+    && ok "guide integration: both → prepare (its dry run shown, then --yes), then register (now: pvesm add)" || bad "guide both: $(cat "$W/calls") $out"
+out="$(I standalone "$W/plugin.pm" '3\ny\n2\n')"
+[[ "$(cat "$W/calls")" == $'--dry-run integrate prepare integrated\nintegrate prepare integrated --yes\nintegrate register --gui --yes' && "$out" == *"rc=0 mode=integrated" ]] \
+    && ok "guide integration: integrated, the storage added in the GUI → register --gui (no catalogue-only question)" || bad "guide integrated gui: $(cat "$W/calls") $out"
+out="$(I standalone "$W/plugin.pm" '2\ny\ny\n\n')"
+[[ "$(cat "$W/calls")" == $'--dry-run integrate prepare both --catalog-only\nintegrate prepare both --catalog-only --yes\nintegrate register --yes' ]] \
+    && ok "guide integration: both, catalogue only → prepare both --catalog-only" || bad "guide catalog-only: $(cat "$W/calls") $out"
+out="$(IFAIL=69 I standalone "$W/plugin.pm" '2\n\ny\n')"
+[[ "$out" == *"Sub-step prepare: 'pbo integrate prepare both' did not finish, still standalone"* && "$out" == *"rc=69 mode=standalone" \
+   && "$(cat "$W/calls")" == $'--dry-run integrate prepare both\nintegrate prepare both --yes' ]] \
+    && ok "guide integration: a prepare that fails fails the step (its exit status, the sub-step named), and register is not run" || bad "guide prepare fails: $(cat "$W/calls") $out"
 out="$(IFAIL=75 I both "$W/plugin.pm" '1\ny\n')"
 [[ "$out" == *"'pbo integrate disable' did not finish, still both"* && "$out" == *"rc=75 mode=both" ]] \
-    && ok "wizard integration: a disable that fails fails the step" || bad "wizard disable fails: $out"
+    && ok "guide integration: a disable that fails fails the step" || bad "guide disable fails: $out"
 out="$(I standalone "$W/plugin.pm" '')"; rc=$?
 [[ "$out" == *'The input ended at the question "Mode"'* && "$out" != *"rc="* && ! -s "$W/calls" ]] \
-    && ok "wizard integration: the end of the input at the mode question stops the wizard (no default taken, nothing run)" || bad "wizard integration eof mode: $out"
-out="$(I standalone "$W/plugin.pm" '2\n')"
-[[ "$out" == *'The input ended at the question "Apply this'* && "$out" != *"rc="* && "$(cat "$W/calls")" == '--dry-run integrate enable both' ]] \
-    && ok "wizard integration: ... and at the question after the dry run: no enable" || bad "wizard integration eof apply: $(cat "$W/calls") $out"
+    && ok "guide integration: the end of the input at the mode question stops the guide (no default taken, nothing run)" || bad "guide integration eof mode: $out"
+out="$(I standalone "$W/plugin.pm" '2\n\n')"
+[[ "$out" == *'The input ended at the question "Prepare this node'* && "$out" != *"rc="* && "$(cat "$W/calls")" == '--dry-run integrate prepare both' ]] \
+    && ok "guide integration: ... and at the question after the dry run: no prepare" || bad "guide integration eof prepare: $(cat "$W/calls") $out"
 out="$(I standalone "$W/plugin.pm" '3\nn\n')"
-[[ "$(cat "$W/calls")" == '--dry-run integrate enable integrated' && "$out" == *"rc=0 mode=standalone" ]] \
-    && ok "wizard integration: a no after the dry run changes nothing" || bad "wizard no: $(cat "$W/calls") $out"
-out="$(I standalone "$W/plugin.pm" '\n')"
-[[ ! -s "$W/calls" && "$out" == *"rc=0 mode=standalone" ]] && ok "wizard integration: Enter keeps standalone (the default)" || bad "wizard default: $(cat "$W/calls")"
+[[ "$(cat "$W/calls")" == '--dry-run integrate prepare integrated' && "$out" == *"rc=0 mode=standalone" ]] \
+    && ok "guide integration: a no after the dry run changes nothing" || bad "guide no: $(cat "$W/calls") $out"
+out="$(I standalone "$W/plugin.pm" '\n\n\n\n')"
+[[ "$(cat "$W/calls")" == $'--dry-run integrate prepare both\nintegrate prepare both --yes\nintegrate register --yes' && "$out" == *"rc=0 mode=both" ]] \
+    && ok "guide integration: on a first setup with the plugin installed, Enter takes both" || bad "guide first default: $(cat "$W/calls") $out"
+out="$(IRERUN=1 I standalone "$W/plugin.pm" '\n')"
+[[ ! -s "$W/calls" && "$out" == *"rc=0 mode=standalone" ]] && ok "guide integration: on a rerun Enter keeps the mode in use (standalone)" || bad "guide rerun default: $(cat "$W/calls") $out"
 out="$(I both "$W/plugin.pm" '1\ny\n')"
 [[ "$(cat "$W/calls")" == $'--dry-run integrate disable\nintegrate disable --yes' && "$out" == *"mode=standalone" ]] \
-    && ok "wizard integration: both → standalone runs integrate disable" || bad "wizard disable: $(cat "$W/calls") $out"
-out="$(I both "$W/plugin.pm" '\nn\n')"
-[[ "$(cat "$W/calls")" == '--dry-run integrate enable both' && "$out" == *"both (current)"* ]] \
-    && ok "wizard integration: the current mode is the default (re-running it converges)" || bad "wizard current default: $(cat "$W/calls") $out"
+    && ok "guide integration: both → standalone runs integrate disable" || bad "guide disable: $(cat "$W/calls") $out"
+out="$(IRERUN=1 I both "$W/plugin.pm" '\n\n\n')"
+[[ "$(cat "$W/calls")" == '--dry-run integrate prepare both' && "$out" == *"both (current)"* && "$out" == *"Not prepared: still both."* ]] \
+    && ok "guide integration: a rerun keeps the current mode, and a node not prepared yet is prepared only on a yes (no by default)" || bad "guide current default: $(cat "$W/calls") $out"
 
 # --- the setup wizard's building blocks (lib/menu.sh, sourced above) ------------------------
 # shellcheck source=lib/config_schema.sh
@@ -368,14 +389,17 @@ out="$(printf '' | { _setup_ask_key KEEP_LOCAL "keep" 5; echo "rc=$? v=$_SV"; })
 out="$(printf 'abc\n' | { _setup_ask_key KEEP_LOCAL "keep" xyz; echo "rc=$?"; })"; rc=$?
 [[ $rc == 64 && "$out" == *"try again"* && "$out" == *"The input ended"* && "$out" != *"rc="* ]] \
     && ok "wizard: the end of the input on an invalid answer stops the wizard (no endless loop)" || bad "ask_key eof: rc=$rc $out"
-out="$(printf '7' | { _setup_ask_key KEEP_LOCAL "keep" 5; echo "rc=$? v=$_SV"; _setup_yn "next" y; echo "WENT-ON"; })"; rc=$?
+out="$(printf '7' | { _setup_ask_key KEEP_LOCAL "keep" 5; echo "rc=$? v=$_SV"; _setup_yn INIT_X "next" y; echo "WENT-ON"; })"; rc=$?
 [[ "$out" == *"rc=0 v=7"* && "$out" == *'The input ended at the question "next (y/n)"'* && "$out" != *WENT-ON* ]] \
     && ok "wizard: a last answer without a newline is taken; the question after it stops" || bad "ask partial line: rc=$rc $out"
-for q in '_setup_yn "q" y' '_setup_pick "q" 1 a b' '_setup_askpw "q"' '_setup_ask_keep "q" cur _setup_chk_set'; do
+for q in '_setup_yn INIT_X "q" y' '_setup_pick INIT_X "q" 1 "a|a" "b|b"' '_setup_askpw INIT_X "q"' '_setup_ask_keep INIT_X "q" cur _setup_chk_set'; do
     out="$(printf '' | { eval "$q"; echo "went on"; })"; rc=$?
     [[ $rc == 64 && "$out" == *"The input ended"* && "$out" != *"went on"* ]] || { bad "wizard eof: $q went on (rc=$rc): $out"; continue; }
 done
 ok "wizard: every kind of question (yes/no, a choice, a secret, a kept secret) stops at the end of the input"
+# a choice is answered by its number or its name
+out="$(printf 'rest\n' | { _setup_pick INIT_X "q" 1 "sftp|an sftp server" "rest|a rest-server"; echo "rc=$? pi=$_PI"; })"
+[[ "$out" == *"rc=0 pi=2"* ]] && ok "guide: a choice taken by its name (rest is choice 2)" || bad "pick by name: $out"
 
 # --- the cache step's calls (a fake pbo records what it is asked) -------------------------
 printf '%s\n' '#!/usr/bin/env bash' "echo \"\$*\" >> \"$fx/calls\"" \
@@ -492,81 +516,95 @@ wenv() {
         FAKE_RESTIC_DIR="$wr/frepos" FAKE_RESTIC_DOWN="${WDOWN-}" FAKE_RESTIC_DENY="${WDENY-}"
         FAKE_RESTIC_INIT_RC="${WINITRC-}" FAKE_RESTIC_SNAPS="${WSNAPS-}")
 }
-# WIZ <answer>...: pbo setup with the answers on stdin, one per line ("" is
-# Enter), then Enter for every question left (the wizard stops at the end of
-# the input: 64); output in $out, exit status in $rc
-WIZ() { wenv; out="$({ printf '%s\n' "$@"; yes '' | head -n 200; } | env -u PBO_SELF_BIN "${W_ENV[@]}" "$wbin" setup 2>&1)"; rc=$?; }
+# WIZ <answer>...: the guide (`pbo init` on a terminal: TEST_INIT_TTY=1 in the
+# copy of pbo) with the answers on stdin, one per line ("" is Enter), then
+# Enter for every question left (the guide stops at the end of the input:
+# 64); output in $out, exit status in $rc
+WIZ() { wenv; out="$({ printf '%s\n' "$@"; yes '' | head -n 200; } | env -u PBO_SELF_BIN "${W_ENV[@]}" TEST_INIT_TTY=1 "$wbin" init 2>&1)"; rc=$?; }
 # WIZE <answer>...: the answers and nothing after them: the input ends after the last one
-WIZE() { wenv; out="$(printf '%s\n' "$@" | env -u PBO_SELF_BIN "${W_ENV[@]}" "$wbin" setup 2>&1)"; rc=$?; }
-WIZ0() { wenv; out="$(yes '' | head -n 200 | env -u PBO_SELF_BIN "${W_ENV[@]}" "$wbin" "$@" setup 2>&1)"; rc=$?; }   # WIZ0 [global flags]: Enter at every question
+WIZE() { wenv; out="$(printf '%s\n' "$@" | env -u PBO_SELF_BIN "${W_ENV[@]}" TEST_INIT_TTY=1 "$wbin" init 2>&1)"; rc=$?; }
+WIZ0() { wenv; out="$(yes '' | head -n 200 | env -u PBO_SELF_BIN "${W_ENV[@]}" TEST_INIT_TTY=1 "$wbin" init 2>&1)"; rc=$?; }   # WIZ0: Enter at every question
 effw() { wenv; env -u PBO_SELF_BIN "${W_ENV[@]}" "$wbin" config get "$1" </dev/null 2>&1; }   # KEY's effective value, as pbo reads every file
 rdw() { env -i bash -c 'source "$1" >/dev/null 2>&1; printf %s "${!2-}"' _ "${2:-$wr/config}" "$1"; }   # KEY as bash reads the config
 noguard() { [[ "$out" != *run_dir_guard* ]]; }
 vmconf() { printf 'name: vm8001\n'; local d i=0; for d; do printf 'scsi%s: local-lvm:vm-8001-disk-%s,size=%sG\n' "$i" "$i" "$d"; i=$((i+1)); done; }   # vmconf SIZE_G...
 KH0='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOkMPvH2qbRSg0iTs8SnP+zxek/d782eT11yYblwtzqQ'
 
-# the harness: a config that leaves a path the wizard writes at the host's default stops pbo first
+# the harness: a config that leaves a path the guide writes at the host's default stops pbo first
 cfgw --no-kh
 WIZ0
 [[ $rc == 99 && "$out" == *"PBO_KNOWN_HOSTS="*"is outside $wr"* ]] \
-    && ok "wizard harness: PBO_KNOWN_HOSTS at the host's default stops pbo (99) before the wizard runs" || bad "wizard guard: rc=$rc $out"
+    && ok "guide harness: PBO_KNOWN_HOSTS at the host's default stops pbo (99) before the guide runs" || bad "guide guard: rc=$rc $out"
+# 0.6's way, the answers piped one per line to `pbo setup`, is refused: the
+# questions have a new order
+cfgw; cp "$wr/config" "$wr/config.before"
+wenv; out="$({ printf '%s\n' "" "$wr/fs/big/pbo-cache" "" 1 backup.example; yes '' | head -n 50; } | env -u PBO_SELF_BIN "${W_ENV[@]}" "$wbin" setup 2>&1)"; rc=$?
+[[ $rc == 64 && "$out" == *"no longer reads answers from stdin"* && "$out" == *"pbo init --answers FILE --yes"* ]] && cmp -s "$wr/config" "$wr/config.before" \
+   && [[ ! -e "$wr/fs/big/pbo-cache" && ! -e "$wr/pass" ]] && noguard \
+    && ok "pbo setup with answers piped one per line (0.6): refused (64) with the way to an answers file; nothing mapped or written" || bad "setup refused: rc=$rc $out"
 
 # a first setup: an SFTP server on another port with its own key. The node has
 # a VM with two 8 GB disks (16 GB to dump, on a 20 GB root filesystem). The
 # config is 0644 before it: only doctor --fix, the last step, makes it 0600
-# (the writer keeps a file's mode)
+# (the writer keeps a file's mode). The answers, in the order of the steps:
+#   target: sftp, host, port, user, key, path, pin; DR key: generate;
+#   cache: local repo, CACHE_DIR, change it; guests: auto; advanced: yes, the
+#   mode, retention (three refusals, then 3; monthly once refused, then 12),
+#   ntfy no; schedule: change (one refusal), the four calendars; timers: the
+#   default set yes, the restore test no; export: already done; first backup: no
+FIRST=(1 backup.example 2222 pbo "$wr/keys/id_ed25519" "" ""
+       ""
+       "" "$wr/fs/big/pbo-cache" ""
+       ""
+       y "" y abc 0 3 "" "" x 12 "" ""
+       y nightly "*-*-* 03:30:00" "" "" ""
+       y n
+       3
+       n)
 cfgw; : > "$wr/calls"; chmod 644 "$wr/config"
 WQM=8001; vmconf 8 8 > "$wr/qemu/8001.conf"
-WIZ "" "$wr/fs/big/pbo-cache" "" \
-    1 backup.example 2222 pbo "$wr/keys/id_ed25519" "" "" \
-    "" "" \
-    y abc 0 3 "" "" x 12 "" \
-    "" "" "" \
-    y nightly "*-*-* 03:30:00" "" "" "" \
-    y n n n
-noguard && ok "wizard: a first setup writes nothing outside the run directory (the guard never stopped it)" || bad "wizard guard hit: $out"
+WIZ "${FIRST[@]}"
+noguard && ok "guide: a first setup writes nothing outside the run directory (the guard never stopped it)" || bad "guide guard hit: $out"
 [[ "$out" == *"Local filesystems, the most free space first"* && "$out" == *"$wr/fs/big "* && "$out" == *"Suggestion: $wr/fs/big/pbo-cache"* ]] \
     && [[ "$out" != *"$wr/fs/nfs"* ]] && ! grep -q 'findmnt UNFILTERED' "$wr/calls" \
-    && ok "wizard cache: the local filesystems are listed (no network mount, none sized) and the one with the most free space suggested" || bad "wizard fs list: $(grep findmnt "$wr/calls") $out"
+    && ok "guide cache: the local filesystems are listed (no network mount, none sized) and the one with the most free space suggested" || bad "guide fs list: $(grep findmnt "$wr/calls") $out"
 [[ "$out" == *"WARN the root filesystem"*"smaller than 1.5 x the largest guest"* ]] \
-    && ok "wizard cache: a root filesystem smaller than 1.5 x the largest guest (every disk of a VM) is warned about" || bad "wizard root warn: $out"
+    && ok "guide cache: a root filesystem smaller than 1.5 x the largest guest (every disk of a VM) is warned about" || bad "guide root warn: $out"
 [[ "$(rdw CACHE_DIR)" == "$wr/fs/big/pbo-cache" && -d "$wr/fs/big/pbo-cache" && -z "$(rdw RESTIC_CACHE_REPO)" ]] && ! grep -q '^RESTIC_CACHE_REPO=' "$wr/config" \
     && [[ "$out" == *"dry run, nothing changed yet"* && "$out" == *"would be created"* ]] \
-    && ok "wizard cache: a new directory is set through config set CACHE_DIR after its dry run; RESTIC_CACHE_REPO is not pinned" \
-    || bad "wizard cache: CACHE_DIR=$(rdw CACHE_DIR) $(grep CACHE "$wr/config") $out"
-eq "wizard sftp: repo sftp:<user>@<host>:<path>" "$(rdw RESTIC_OFFSITE_REPO)" "sftp:pbo@backup.example:pbo"
-eq "wizard sftp: RESTIC_SFTP_COMMAND with the port, the key and the pinned host key" "$(rdw RESTIC_SFTP_COMMAND)" \
+    && ok "guide cache: a new directory is set through config set CACHE_DIR after its dry run; RESTIC_CACHE_REPO is not pinned" \
+    || bad "guide cache: CACHE_DIR=$(rdw CACHE_DIR) $(grep CACHE "$wr/config") $out"
+eq "guide sftp: repo sftp:<user>@<host>:<path>" "$(rdw RESTIC_OFFSITE_REPO)" "sftp:pbo@backup.example:pbo"
+eq "guide sftp: RESTIC_SFTP_COMMAND with the port, the key and the pinned host key" "$(rdw RESTIC_SFTP_COMMAND)" \
    "ssh pbo@backup.example -p 2222 -i $wr/keys/id_ed25519 -o UserKnownHostsFile=$wr/known_hosts -o StrictHostKeyChecking=yes -s sftp"
 grep -q '^\[backup.example\]:2222 ssh-ed25519 ' "$wr/known_hosts" && [[ "$(stat -c %a "$wr/known_hosts")" == 644 ]] \
-    && ok "wizard sftp: the host key is pinned in PBO_KNOWN_HOSTS" || bad "wizard known_hosts: $(cat "$wr/known_hosts" 2>&1)"
+    && ok "guide sftp: the host key is pinned in PBO_KNOWN_HOSTS" || bad "guide known_hosts: $(cat "$wr/known_hosts" 2>&1)"
 [[ "$out" != *"Does the Storage Box take automatic snapshots"* && "$out" != *"A Storage Box:"* && -z "$(rdw STORAGE_BOX_SNAPSHOTS_CONFIRMED)" ]] \
-    && ok "wizard sftp: no Storage Box question for another SFTP server" || bad "wizard sb: $out"
-[[ -s "$wr/pass" && "$(stat -c %a "$wr/pass")" == 600 ]] && ok "wizard: a new DR key is written 0600" || bad "wizard pass: $(stat -c %a "$wr/pass" 2>&1)"
+    && ok "guide sftp: no Storage Box question for another SFTP server" || bad "guide sb: $out"
+[[ -s "$wr/pass" && "$(stat -c %a "$wr/pass")" == 600 ]] && ok "guide: a new DR key is written 0600" || bad "guide pass: $(stat -c %a "$wr/pass" 2>&1)"
 [[ "$(rdw KEEP_LOCAL)" == 3 && "$(rdw KEEP_OFFSITE_MONTHLY)" == 12 && -z "$(rdw KEEP_OFFSITE_DAILY)" && "$(grep -c 'try again' <<<"$out")" -ge 4 ]] \
-    && ok "wizard retention: invalid numbers are asked again; a kept default is not written" || bad "wizard retention: $(grep KEEP "$wr/config") $out"
+    && ok "guide retention: invalid numbers are asked again; a kept default is not written" || bad "guide retention: $(grep KEEP "$wr/config") $out"
 [[ "$(rdw SCHEDULE_BACKUP)" == "*-*-* 03:30:00" && -z "$(rdw SCHEDULE_PRUNE)" ]] && grep -q '^OnCalendar=\*-\*-\* 03:30:00$' "$wr/units/pbo.timer.d/schedule.conf" \
     && [[ ! -e "$wr/units/pbo-prune.timer.d/schedule.conf" && "$out" == *"SCHEDULE_BACKUP='nightly' is not a systemd calendar expression"* ]] \
-    && ok "wizard schedule: an invalid calendar is asked again; the new one is written with its drop-in (the writer's hook)" \
-    || bad "wizard schedule: $(grep SCHEDULE "$wr/config"); $(cat "$wr/units/pbo.timer.d/schedule.conf" 2>&1) $out"
-grep -qx 'systemctl enable --now pbo.timer' "$wr/calls" && ! grep -q 'enable --now pbo-prune.timer' "$wr/calls" \
-    && [[ "$out" == *"Enable"*"pbo.timer"* || "$out" == *"pbo.timer enabled"* ]] \
-    && ok "wizard timers: the timers asked for are enabled, the others are not" || bad "wizard timers: $(grep enable "$wr/calls")"
+    && ok "guide schedule: an invalid calendar is asked again; the new one is written with its drop-in (the writer's hook)" \
+    || bad "guide schedule: $(grep SCHEDULE "$wr/config"); $(cat "$wr/units/pbo.timer.d/schedule.conf" 2>&1) $out"
+grep -qx 'systemctl enable --now pbo.timer' "$wr/calls" && grep -qx 'systemctl enable --now pbo-prune.timer' "$wr/calls" && grep -qx 'systemctl enable --now pbo-verify.timer' "$wr/calls" \
+    && ! grep -q 'enable --now pbo-test-restore.timer' "$wr/calls" && [[ "$out" == *"enabled and started"* ]] \
+    && ok "guide timers: the default set is enabled through pbo timers enable, the restore test (answered no) is not" || bad "guide timers: $(grep enable "$wr/calls")"
 grep -q 'audit: config set file=.*RESTIC_OFFSITE_REPO=' "$wr/log/pbo.log" && grep -q 'RESTIC_SFTP_COMMAND=<secret>' "$wr/log/pbo.log" \
-    && ok "wizard: its config changes are audit-logged (the secret masked)" || bad "wizard audit: $(grep -c audit "$wr/log/pbo.log" 2>&1)"
+    && ok "guide: its config changes are audit-logged (the secret masked)" || bad "guide audit: $(grep -c audit "$wr/log/pbo.log" 2>&1)"
 # what only doctor --fix does: the config 0644 -> 0600, its FIXED line, the audit record
 [[ "$out" == *"Health check (pbo doctor --fix)"* ]] \
     && [[ "$(stat -c %a "$wr/config")" == 600 && "$out" == *"FIXED"*"$wr/config"* ]] && grep -q "perms fix $wr/config mode 0644->0600" "$wr/log/pbo.log" \
-    && ok "wizard: the last step runs pbo doctor --fix (the config made 0600) and shows its report" \
-    || bad "wizard end: rc=$rc mode=$(stat -c %a "$wr/config") $(grep 'perms fix' "$wr/log/pbo.log") $out"
-# a first setup: no guest has a snapshot yet, so doctor finds problems: the
-# wizard exits with doctor's status and says so instead of "Setup complete"
-[[ $rc == 69 && "$out" != *"Setup complete"* && "$out" == *"not everything worked"* && "$out" == *"the health check: pbo doctor found problems (exit 69"* \
-   && "$out" == *"a guest with no snapshot yet"* ]] && grep -qE 'FAIL  guest [0-9]+ has NO snapshot' <<<"$out" \
-   && [[ "$(sed -n '/not everything worked/,/Fix that/p' <<<"$out" | grep -c '^    - ')" == 1 && "$out" != *"the Proxmox integration:"* ]] \
-    && ok "wizard: a doctor that finds problems fails the wizard (69): the closing text names it, no 'Setup complete'" || bad "wizard doctor fail: rc=$rc $out"
-[[ -s "$wr/frepos/$(printf '%s' "$wr/fs/big/pbo-cache/repo" | tr -c 'A-Za-z0-9._-' '_')/config" ]] || [[ -e "$wr/frepos/$(printf '%s' "$wr/fs/big/pbo-cache/repo" | tr -c 'A-Za-z0-9._-' '_')/config" ]] \
-    && [[ "$out" == *"cache repo $wr/fs/big/pbo-cache/repo: no repo yet"* && "$out" == *"offsite repo sftp:***@backup.example:pbo: no repo yet"* ]] \
-    && ok "wizard DR key: a first setup probes both targets (no repo yet), generates the key, init makes the repos" || bad "wizard probe first: $out"
+    && ok "guide: the check step runs pbo doctor --fix (the config made 0600) and shows its report" \
+    || bad "guide end: rc=$rc mode=$(stat -c %a "$wr/config") $(grep 'perms fix' "$wr/log/pbo.log") $out"
+# a first setup: no guest has a snapshot yet, but the setup stamp (doctor's
+# grace period) makes that a WARN until the first scheduled run
+[[ -f "$wr/state/init_completed_at" ]] && grep -qE 'WARN  guest [0-9]+ not backed up yet' <<<"$out" && ! grep -qE 'FAIL  guest [0-9]+ has NO snapshot' <<<"$out" \
+    && ok "guide: a guest without a snapshot right after a first setup is a WARN (the stamp written before doctor), not a FAIL" || bad "guide grace: rc=$rc $out"
+[[ -e "$wr/frepos/$(printf '%s' "$wr/fs/big/pbo-cache/repo" | tr -c 'A-Za-z0-9._-' '_')/config" ]] \
+    && [[ "$out" == *"cache repo $wr/cache/repo: no repo yet"* && "$out" == *"offsite repo sftp:***@backup.example:pbo: no repo yet"* ]] \
+    && ok "guide DR key: a first setup probes both targets (no repo yet), generates the key, the repos step makes the repos" || bad "guide probe first: $out"
 
 # a re-run that keeps every answer changes nothing: not the config, not
 # known_hosts, and no timer the first run left off is enabled
@@ -575,55 +613,55 @@ cp "$wr/config" "$wr/config.first"; cp "$wr/known_hosts" "$wr/kh.first"
 WIZ0
 cmp -s "$wr/config" "$wr/config.first" && cmp -s "$wr/known_hosts" "$wr/kh.first" && [[ "$out" == *"Keeping the offsite repo"* ]] \
     && [[ "$out" == *"Configured: SFTP backup.example, user pbo, port 2222, key $wr/keys/id_ed25519, path pbo, host key pinned in $wr/known_hosts"* ]] \
-    && [[ "$out" == *"pbo.timer is enabled"* && "$out" == *"Keeping the existing DR key"* && "$out" == *"CACHE_DIR stays $wr/fs/big/pbo-cache"* ]] && noguard \
-    && ! grep -q 'systemctl enable' "$wr/calls" && [[ ! -e "$wr/sysd/pbo-prune.timer.enabled" && ! -e "$wr/sysd/pbo-test-restore.timer.enabled" ]] \
-    && ok "wizard re-run: Enter everywhere keeps the sftp repo with its port and key, the config is unchanged, no timer is enabled" \
-    || bad "wizard re-run: $(diff "$wr/config.first" "$wr/config"); $(grep systemctl "$wr/calls") $out"
+    && [[ "$out" == *"Enabled: pbo.timer pbo-prune.timer pbo-verify.timer (left as they are)"* && "$out" == *"Keeping the existing DR key"* && "$out" == *"CACHE_DIR stays $wr/fs/big/pbo-cache"* ]] && noguard \
+    && ! grep -qE '^systemctl (enable|disable|start|stop|clean)' "$wr/calls" && [[ ! -e "$wr/sysd/pbo-test-restore.timer.enabled" ]] \
+    && ok "guide re-run: Enter everywhere keeps the sftp repo with its port and key, the config is unchanged, no timer is enabled or started" \
+    || bad "guide re-run: $(diff "$wr/config.first" "$wr/config"); $(grep systemctl "$wr/calls") $out"
 # the root filesystem warning stays quiet where it must: 12 GB to dump on a 20
 # GB root (40 GB is not below 3 x 12.9 GB), and a node without guests
 vmconf 6 6 > "$wr/qemu/8001.conf"
 WIZ0
 [[ "$out" != *"WARN the root filesystem"* ]] && cmp -s "$wr/config" "$wr/config.first" && noguard \
-    && ok "wizard cache: no root warning when the root filesystem is at least 1.5 x the largest guest" || bad "wizard root warn quiet: $out"
+    && ok "guide cache: no root warning when the root filesystem is at least 1.5 x the largest guest" || bad "guide root warn quiet: $out"
 WQM=''
 WIZ0
-[[ "$out" != *"WARN the root filesystem"* ]] && noguard && ok "wizard cache: no root warning on a node without guests" || bad "wizard root warn no guest: $out"
+[[ "$out" != *"WARN the root filesystem"* ]] && noguard && ok "guide cache: no root warning on a node without guests" || bad "guide root warn no guest: $out"
 # a VM's boot disk is not its dump: 32 GB + 2 TB on a 100 GB root filesystem
 WQM=8001; vmconf 32 2048 > "$wr/qemu/8001.conf"
 sed 's#^/ ext4 20000000000 #/ ext4 100000000000 #' "$wr/mounts" > "$wr/mounts.100"; cp "$wr/mounts" "$wr/mounts.20"; cp "$wr/mounts.100" "$wr/mounts"
 WIZ0
 [[ "$out" == *"WARN the root filesystem"*"smaller than 1.5 x the largest guest"* ]] && noguard \
-    && ok "wizard cache: the largest guest counts every disk of a VM (32 GB boot + 2 TB data on a 100 GB root warns)" || bad "wizard root warn multi-disk: $out"
+    && ok "guide cache: the largest guest counts every disk of a VM (32 GB boot + 2 TB data on a 100 GB root warns)" || bad "guide root warn multi-disk: $out"
 cp "$wr/mounts.20" "$wr/mounts"; vmconf 8 8 > "$wr/qemu/8001.conf"
 
 # choosing 'change' and keeping every part: the command reads back as it was
-WIZ "" "" 2 "" "" "" "" "" ""
+WIZ 2 "" "" "" "" "" ""
 cmp -s "$wr/config" "$wr/config.first" && [[ "$out" == *"[backup.example]:2222 is pinned in"* || "$out" == *"pinned [backup.example]:2222 in"* ]] \
     && [[ "$out" == *"probing sftp://pbo@backup.example:2222"* ]] && noguard \
-    && ok "wizard re-run: change, then Enter on every sftp part: RESTIC_SFTP_COMMAND round-trips, nothing is written" \
-    || bad "wizard change keep: $(diff "$wr/config.first" "$wr/config") $out"
-# ... and the ssh options of a command the wizard did not write stay in it
+    && ok "guide re-run: change, then Enter on every sftp part: RESTIC_SFTP_COMMAND round-trips, nothing is written" \
+    || bad "guide change keep: $(diff "$wr/config.first" "$wr/config") $out"
+# ... and the ssh options of a command the guide did not write stay in it
 cfgw "RESTIC_OFFSITE_REPO=sftp:pbo@backup.example:pbo" \
      "RESTIC_SFTP_COMMAND=\"ssh pbo@backup.example -p 2222 -i $wr/keys/id_ed25519 -o ProxyJump=bastion.example -o ServerAliveInterval=30 -o UserKnownHostsFile=$wr/known_hosts -o StrictHostKeyChecking=yes -s sftp\""
 cp "$wr/kh.first" "$wr/known_hosts"; : > "$wr/calls"
-WIZ "" "" 2 "" "" "" "" "" ""
+WIZ 2 "" "" "" "" "" ""
 c="$(rdw RESTIC_SFTP_COMMAND)"
 [[ "$c" == *" -o ProxyJump=bastion.example "* && "$c" == *" -o ServerAliveInterval=30 "* && "$c" == *"-o UserKnownHostsFile=$wr/known_hosts -o StrictHostKeyChecking=yes"* ]] \
     && [[ "$c" == "ssh pbo@backup.example -p 2222 "*" -s sftp" && "$(rdw RESTIC_OFFSITE_REPO)" == "sftp:pbo@backup.example:pbo" && "$out" != *"The offsite repo changes"* ]] \
     && grep -q '^sftp .*-o ProxyJump=bastion.example' "$wr/calls" && [[ "$out" == *"also has: -o ProxyJump=bastion.example -o ServerAliveInterval=30 (kept)"* ]] && noguard \
-    && ok "wizard sftp: change + Enter keeps the other ssh options of the command (ProxyJump, ServerAliveInterval), the connection test uses them" \
-    || bad "wizard sftp extra: $c; $(grep '^sftp' "$wr/calls") $out"
+    && ok "guide sftp: change + Enter keeps the other ssh options of the command (ProxyJump, ServerAliveInterval), the connection test uses them" \
+    || bad "guide sftp extra: $c; $(grep '^sftp' "$wr/calls") $out"
 # an IPv6 server: the repo has it in brackets, the command's destination bare
 cfgw "RESTIC_OFFSITE_REPO=\"sftp:pbo@[2001:db8::5]:pbo\"" \
      "RESTIC_SFTP_COMMAND=\"ssh pbo@2001:db8::5 -p 2222 -i $wr/keys/id_ed25519 -o UserKnownHostsFile=$wr/known_hosts -o StrictHostKeyChecking=yes -s sftp\""
 cp "$wr/config" "$wr/config.v6"; : > "$wr/calls"
-WIZ "" "" 2 "" "" "" "" "" ""
+WIZ 2 "" "" "" "" "" ""
 cmp -s "$wr/config" "$wr/config.v6" && [[ "$out" == *"Configured: SFTP 2001:db8::5, user pbo, port 2222, key $wr/keys/id_ed25519, path pbo"* ]] \
     && [[ "$out" != *"is not a host name"* && "$out" != *"The offsite repo changes"* && "$out" == *"probing sftp://pbo@[2001:db8::5]:2222"* ]] \
     && grep -q '^sftp .* pbo@\[2001:db8::5\]$' "$wr/calls" && grep -q '^\[2001:db8::5\]:2222 ssh-ed25519 ' "$wr/known_hosts" && noguard \
-    && ok "wizard sftp: an IPv6 repo is read, kept on change + Enter, pinned and tested ([v6]:port)" || bad "wizard sftp v6: $(diff "$wr/config.v6" "$wr/config"); $(grep '^sftp' "$wr/calls") $out"
-WIZ "" "" 2 "" "[2001:db8::9]" 2222 pbo "" "" y
-eq "wizard sftp: a new IPv6 server (given in brackets) is written as sftp:<user>@[<v6>]:<path>" "$(rdw RESTIC_OFFSITE_REPO)|$(rdw RESTIC_SFTP_COMMAND)" \
+    && ok "guide sftp: an IPv6 repo is read, kept on change + Enter, pinned and tested ([v6]:port)" || bad "guide sftp v6: $(diff "$wr/config.v6" "$wr/config"); $(grep '^sftp' "$wr/calls") $out"
+WIZ 2 "" "[2001:db8::9]" 2222 pbo "" "" y
+eq "guide sftp: a new IPv6 server (given in brackets) is written as sftp:<user>@[<v6>]:<path>" "$(rdw RESTIC_OFFSITE_REPO)|$(rdw RESTIC_SFTP_COMMAND)" \
    "sftp:pbo@[2001:db8::9]:pbo|ssh pbo@2001:db8::9 -p 2222 -i $wr/keys/id_ed25519 -o UserKnownHostsFile=$wr/known_hosts -o StrictHostKeyChecking=yes -s sftp"
 # a cache move re-reads the values from pbo's JSON, which masks a login: the
 # sftp user must come back as it is, not as ***
@@ -631,12 +669,12 @@ mkdir -p "$wr/home/.ssh"; cp "$wr/keys/id_ed25519" "$wr/keys/id_ed25519.pub" "$w
 printf 'backup.example %s\n' "$KH0" > "$wr/home/.ssh/known_hosts"
 CFGW_CACHE="$wr/cache-r0" cfgw "RESTIC_OFFSITE_REPO=sftp:pbo@backup.example:pbo"
 cp "$wr/kh.first" "$wr/known_hosts"
-WIZ "" "$wr/cache-r1" "" 2 "" "" "" "" "" "" n
+WIZ 2 "" "" "" "" "" "" n "" "$wr/cache-r1" ""
 [[ "$(rdw CACHE_DIR)" == "$wr/cache-r1" && "$(rdw RESTIC_OFFSITE_REPO)" == "sftp:pbo@backup.example:pbo" && -z "$(rdw RESTIC_SFTP_COMMAND)" ]] \
     && [[ "$out" == *"Configured: SFTP backup.example, user pbo, port 22"* && "$out" != *"user ***"* && "$out" != *"is not a user name"* ]] \
-    && [[ "$out" != *"The offsite repo changes"* && "$out" != *"The input ended"* ]] && noguard \
-    && ok "wizard: after a cache move the sftp repo keeps its user (not the masked form), change + Enter keeps the repo" \
-    || bad "wizard refresh masked: rc=$rc $(grep -E 'CACHE|OFFSITE|SFTP' "$wr/config") $out"
+    && [[ "$out" != *"The offsite repo changes"* && "$out" != *"The input ended"* && "$out" == *"target:   sftp:***@backup.example:pbo"* ]] && noguard \
+    && ok "guide: change + Enter keeps the sftp repo with its user; after the cache move the summary shows it masked" \
+    || bad "guide refresh masked: rc=$rc $(grep -E 'CACHE|OFFSITE|SFTP' "$wr/config") $out"
 
 # a rest-server (append-only) repo is recognised and kept
 cfgw "RESTIC_OFFSITE_REPO=rest:https://janitor.example:8000/pve1/pbo" "RESTIC_REST_USERNAME=pve1" \
@@ -646,77 +684,77 @@ cp "$wr/config" "$wr/config.rest"
 WIZ0
 cmp -s "$wr/config" "$wr/config.rest" && [[ "$out" == *"Configured: rest-server https://janitor.example:8000/pve1/pbo, user pve1, append-only"* ]] \
     && [[ "$out" == *"Keeping the offsite repo"* && "$out" != *"SFTP server"* ]] && noguard \
-    && ok "wizard re-run: an append-only rest: repo is shown and kept, the config is unchanged" || bad "wizard rest keep: $(diff "$wr/config.rest" "$wr/config") $out"
+    && ok "guide re-run: an append-only rest: repo is shown and kept, the config is unchanged" || bad "guide rest keep: $(diff "$wr/config.rest" "$wr/config") $out"
 # replacing it asks first: a no keeps the repo and every file as they were
-WIZ "" "" 2 "" "https://rest2.example:8000/pve1/pbo" n
+WIZ 2 "" "https://rest2.example:8000/pve1/pbo" n
 cmp -s "$wr/config" "$wr/config.rest" && [[ "$(cat "$wr/rest-pass")" == restpw ]] \
     && [[ "$out" == *"The offsite repo changes: rest:https://janitor.example:8000/pve1/pbo -> rest:https://rest2.example:8000/pve1/pbo"* ]] \
     && [[ "$out" == *"Kept rest:https://janitor.example:8000/pve1/pbo"* ]] && noguard \
-    && ok "wizard offsite: another repo is not used on a no (the config and the password file unchanged)" || bad "wizard replace no: $(diff "$wr/config.rest" "$wr/config") $out"
-WIZ "" "" 2 "" "https://rest2.example:8000/pve1/pbo" y "" "" "" ""
+    && ok "guide offsite: another repo is not used on a no (the config and the password file unchanged)" || bad "guide replace no: $(diff "$wr/config.rest" "$wr/config") $out"
+WIZ 2 "" "https://rest2.example:8000/pve1/pbo" y "" "" "" ""
 [[ "$(rdw RESTIC_OFFSITE_REPO)" == "rest:https://rest2.example:8000/pve1/pbo" && "$(rdw RESTIC_REST_USERNAME)" == pve1 && "$(rdw OFFSITE_APPEND_ONLY)" == true ]] \
     && [[ "$out" == *"rest:https://janitor.example:8000/pve1/pbo -> rest:https://rest2.example:8000/pve1/pbo"* && "$out" == *"pbo moves no snapshot"* && "$out" != *restpw* ]] && noguard \
-    && ok "wizard offsite: on a yes the new repo is written (old -> new shown, no snapshot moved, no password shown)" || bad "wizard replace yes: $(grep -E 'REST|OFFSITE' "$wr/config") $out"
+    && ok "guide offsite: on a yes the new repo is written (old -> new shown, no snapshot moved, no password shown)" || bad "guide replace yes: $(grep -E 'REST|OFFSITE' "$wr/config") $out"
 # a login written into the URL (restic's user:pass@ form): never shown, Enter
 # keeps the URL without it, the user and the password go to their own keys
 cfgw 'RESTIC_OFFSITE_REPO=rest:https://u1:Url%40Secret-77@rest.example:8000/u1/pbo'; rm -f "$wr/rest-pass"
-WIZ "" "" 2 "" "" "" "" "" "" ""
+WIZ 2 "" "" "" "" "" "" ""
 [[ "$(rdw RESTIC_OFFSITE_REPO)" == "rest:https://rest.example:8000/u1/pbo" && "$(rdw RESTIC_REST_USERNAME)" == u1 && "$(rdw RESTIC_REST_PASSWORD_FILE)" == "$wr/rest-pass" ]] \
     && [[ "$(cat "$wr/rest-pass" 2>&1)" == 'Url@Secret-77' && "$(stat -c %a "$wr/rest-pass")" == 600 ]] \
     && [[ "$out" != *Secret-77* && "$out" != *"give the URL without the login"* && "$out" != *"The offsite repo changes"* ]] && noguard \
-    && ok "wizard rest-server: a login in the configured URL is never shown; Enter keeps the URL without it, the password moves to a 0600 file" \
-    || bad "wizard rest url login: $(grep -E 'REST|OFFSITE' "$wr/config"); $(cat "$wr/rest-pass" 2>&1) $out"
+    && ok "guide rest-server: a login in the configured URL is never shown; Enter keeps the URL without it, the password moves to a 0600 file" \
+    || bad "guide rest url login: $(grep -E 'REST|OFFSITE' "$wr/config"); $(cat "$wr/rest-pass" 2>&1) $out"
 
 # each type of target writes its own keys
 cfgw; rm -f "$wr/rest-pass"
-WIZ "" "" 2 "ftp://nope" "https://u:p@rest.example/x" "https://rest.example:8000/pve1/pbo" pve1 "" "Rest-Secret-123" "" y
+WIZ 2 "ftp://nope" "https://u:p@rest.example/x" "https://rest.example:8000/pve1/pbo" pve1 "" "Rest-Secret-123" "" y
 [[ "$(rdw RESTIC_OFFSITE_REPO)" == "rest:https://rest.example:8000/pve1/pbo" && "$(rdw RESTIC_REST_USERNAME)" == pve1 \
    && "$(rdw RESTIC_REST_PASSWORD_FILE)" == "$wr/rest-pass" && "$(rdw OFFSITE_APPEND_ONLY)" == true ]] \
     && [[ "$(cat "$wr/rest-pass")" == Rest-Secret-123 && "$(stat -c %a "$wr/rest-pass")" == 600 && "$out" != *Rest-Secret-123* ]] \
     && [[ "$out" == *"'ftp://nope' is not an http(s) URL"* && "$out" == *"give the URL without the login"* ]] && noguard \
-    && ok "wizard rest-server: URL (asked again until valid), user, a 0600 password file (never shown), append-only" \
-    || bad "wizard rest: $(cat "$wr/config" | grep -E 'REST|APPEND|OFFSITE') $out"
+    && ok "guide rest-server: URL (asked again until valid), user, a 0600 password file (never shown), append-only" \
+    || bad "guide rest: $(grep -E 'REST|APPEND|OFFSITE' "$wr/config") $out"
 cfgw
-WIZ "" "" 3 "$wr/offsite-repo"
+WIZ 3 "$wr/offsite-repo"
 [[ "$(rdw RESTIC_OFFSITE_REPO)" == "$wr/offsite-repo" && "$out" == *"is on the filesystem of CACHE_DIR"* ]] && noguard \
-    && ok "wizard directory: the path is the repo (a warning when it shares the cache's filesystem)" || bad "wizard dir: $(rdw RESTIC_OFFSITE_REPO) $out"
+    && ok "guide directory: the path is the repo (a warning when it shares the cache's filesystem)" || bad "guide dir: $(rdw RESTIC_OFFSITE_REPO) $out"
 # a change of type removes the keys of the old one: sftp -> rest-server ...
 cfgw "RESTIC_OFFSITE_REPO=sftp:pbo@backup.example:pbo" "RESTIC_SFTP_COMMAND=\"ssh pbo@backup.example -p 2222 -i $wr/keys/id_ed25519 -s sftp\""; rm -f "$wr/rest-pass"
-WIZ "" "" 2 2 "https://rest.example:8000/pve1/pbo" y pve1 "" "Rest-Secret-9" "" n
+WIZ 2 2 "https://rest.example:8000/pve1/pbo" y pve1 "" "Rest-Secret-9" "" n
 [[ "$(rdw RESTIC_OFFSITE_REPO)" == "rest:https://rest.example:8000/pve1/pbo" && -z "$(rdw RESTIC_SFTP_COMMAND)" ]] && ! grep -q '^RESTIC_SFTP_COMMAND' "$wr/config" \
     && [[ "$out" == *"The offsite repo changes: sftp:***@backup.example:pbo -> rest:https://rest.example:8000/pve1/pbo"* ]] && noguard \
-    && ok "wizard offsite: sftp -> rest-server removes RESTIC_SFTP_COMMAND" || bad "wizard sftp->rest: $(grep -E 'SFTP|OFFSITE' "$wr/config") $out"
+    && ok "guide offsite: sftp -> rest-server removes RESTIC_SFTP_COMMAND" || bad "guide sftp->rest: $(grep -E 'SFTP|OFFSITE' "$wr/config") $out"
 # ... and rest-server -> a directory removes the rest-server login and append-only
 cfgw "RESTIC_OFFSITE_REPO=rest:https://janitor.example:8000/pve1/pbo" "RESTIC_REST_USERNAME=pve1" \
      "RESTIC_REST_PASSWORD_FILE=$wr/rest-pass" "OFFSITE_APPEND_ONLY=true"
-WIZ "" "" 2 3 "$wr/offsite-repo" y
+WIZ 2 3 "$wr/offsite-repo" y
 [[ "$(rdw RESTIC_OFFSITE_REPO)" == "$wr/offsite-repo" ]] && ! grep -qE '^(RESTIC_REST_USERNAME|RESTIC_REST_PASSWORD_FILE|OFFSITE_APPEND_ONLY)=' "$wr/config" && noguard \
-    && ok "wizard offsite: rest-server -> directory removes the rest-server user, password file and append-only" || bad "wizard rest->dir: $(grep -E 'REST|APPEND|OFFSITE' "$wr/config") $out"
+    && ok "guide offsite: rest-server -> directory removes the rest-server user, password file and append-only" || bad "guide rest->dir: $(grep -E 'REST|APPEND|OFFSITE' "$wr/config") $out"
 cfgw; rm -f "$wr/restic.env"
-WIZ "" "" 4 "s3:https://s3.example/bucket/pbo" "" "AKIDTESTVALUE1" 'Se$cret/"q`x\y' "" "BAD-NAME" RESTIC_PASSWORD MY_EXTRA "extra value" ""
+WIZ 4 "s3:https://s3.example/bucket/pbo" "" "AKIDTESTVALUE1" 'Se$cret/"q`x\y' "" "BAD-NAME" RESTIC_PASSWORD MY_EXTRA "extra value" ""
 [[ "$(rdw RESTIC_OFFSITE_REPO)" == "s3:https://s3.example/bucket/pbo" && "$(stat -c %a "$wr/restic.env" 2>&1)" == 600 ]] \
     && [[ "$(rdw AWS_ACCESS_KEY_ID "$wr/restic.env")" == AKIDTESTVALUE1 && "$(rdw AWS_SECRET_ACCESS_KEY "$wr/restic.env")" == 'Se$cret/"q`x\y' && "$(rdw MY_EXTRA "$wr/restic.env")" == "extra value" ]] \
     && ! grep -q AWS_DEFAULT_REGION "$wr/restic.env" && [[ "$out" == *"AWS_ACCESS_KEY_ID"*"required"* ]] \
     && [[ "$out" != *AKIDTESTVALUE1* && "$out" != *'Se$cret'* && "$out" != *"extra value"* ]] \
     && [[ "$out" == *"'BAD-NAME' is not a variable name"* && "$out" == *"RESTIC_PASSWORD cannot be set there"* ]] && noguard \
-    && ok "wizard other backend: the repo string, its variables named, the values in RESTIC_ENV_FILE 0600, never printed" \
-    || bad "wizard other: $(grep OFFSITE "$wr/config"); $(stat -c %a "$wr/restic.env" 2>&1) $out"
+    && ok "guide other backend: the repo string, its variables named, the values in RESTIC_ENV_FILE 0600, never printed" \
+    || bad "guide other: $(grep OFFSITE "$wr/config"); $(stat -c %a "$wr/restic.env" 2>&1) $out"
 printf 'AWS_ACCESS_KEY_ID=old\n' > "$wr/restic.env"; chmod 600 "$wr/restic.env"
 cfgw "RESTIC_OFFSITE_REPO=s3:https://s3.example/bucket/pbo"
-WIZ "" "" 2 "" "" "" "" "NEWSECRET" "" ""
+WIZ 2 "" "" "" "" "NEWSECRET" "" ""
 [[ "$(rdw AWS_ACCESS_KEY_ID "$wr/restic.env")" == old && "$(rdw AWS_SECRET_ACCESS_KEY "$wr/restic.env")" == NEWSECRET && "$out" != *NEWSECRET* ]] \
     && [[ "$out" == *"s3 backend s3:https://s3.example/bucket/pbo, credentials in $wr/restic.env (AWS_ACCESS_KEY_ID)"* ]] \
-    && ok "wizard other backend: a variable the file has is kept on Enter, a new one added" || bad "wizard env keep: $out"
+    && ok "guide other backend: a variable the file has is kept on Enter, a new one added" || bad "guide env keep: $out"
 
 # a CACHE_DIR with data: the move's dry run first, the move on a yes
-cfgw; mkdir -p "$wr/cache/101"; printf 'x\n' > "$wr/cache/101/vzdump-lxc-101-2026_01_15-05_00_00.tar"
+cfgw "RESTIC_OFFSITE_REPO=$wr/offsite-repo"; mkdir -p "$wr/cache/101"; printf 'x\n' > "$wr/cache/101/vzdump-lxc-101-2026_01_15-05_00_00.tar"
 cp "$wr/config" "$wr/config.cm"
-WIZ "" "$wr/cache2" n
+WIZ "" "" "$wr/cache2" n
 [[ "$(rdw CACHE_DIR)" == "$wr/cache" && -f "$wr/cache/101/vzdump-lxc-101-2026_01_15-05_00_00.tar" && "$out" == *"cache move plan"* && "$out" == *"CACHE_DIR stays $wr/cache"* ]] \
-    && cmp -s "$wr/config" "$wr/config.cm" && ok "wizard cache: a cache with data shows the move's plan; a no changes nothing" || bad "wizard move no: $out"
-WIZ "" "$wr/cache2" y
+    && cmp -s "$wr/config" "$wr/config.cm" && ok "guide cache: a cache with data shows the move's plan; a no changes nothing" || bad "guide move no: $out"
+WIZ "" "" "$wr/cache2" y
 [[ "$(rdw CACHE_DIR)" == "$wr/cache2" && -f "$wr/cache2/101/vzdump-lxc-101-2026_01_15-05_00_00.tar" && ! -e "$wr/cache/101" && "$out" == *"CACHE_DIR is $wr/cache2"* ]] && noguard \
-    && ok "wizard cache: on a yes the cache is moved (pbo config set CACHE_DIR)" || bad "wizard move: CACHE_DIR=$(rdw CACHE_DIR) $(ls -R "$wr/cache2" 2>&1) $out"
+    && ok "guide cache: on a yes the cache is moved (pbo config set CACHE_DIR)" || bad "guide move: CACHE_DIR=$(rdw CACHE_DIR) $(ls -R "$wr/cache2" 2>&1) $out"
 # a config without a CACHE_DIR line (the default, $wr/dcache here): Enter
 # keeps it and writes nothing, whether the cache holds data ...
 CFGW_CACHE=none cfgw "RESTIC_OFFSITE_REPO=$wr/offsite-repo"
@@ -724,117 +762,136 @@ mkdir -p "$wr/dcache/101"; printf 'x\n' > "$wr/dcache/101/vzdump-lxc-101-2026_01
 cp "$wr/config" "$wr/config.nocd"
 WIZ0
 cmp -s "$wr/config" "$wr/config.nocd" && [[ "$out" == *"CACHE_DIR stays $wr/dcache"* ]] && noguard \
-    && ok "wizard re-run: the default CACHE_DIR (no line) with data is kept on Enter and not pinned (the config byte for byte as it was)" \
-    || bad "wizard cache default pinned: $(diff "$wr/config.nocd" "$wr/config") $out"
+    && ok "guide re-run: the default CACHE_DIR (no line) with data is kept on Enter and not pinned (the config byte for byte as it was)" \
+    || bad "guide cache default pinned: $(diff "$wr/config.nocd" "$wr/config") $out"
 # ... or is empty on an offsite-only host: the suggestion is a hint, Enter does not move the cache there
 rm -rf "$wr/dcache"
 CFGW_CACHE=none cfgw "RESTIC_OFFSITE_REPO=$wr/offsite-repo" "LOCAL_REPO=false"
 cp "$wr/config" "$wr/config.nocd"
 WIZ0
 cmp -s "$wr/config" "$wr/config.nocd" && [[ "$out" == *"Suggestion: $wr/fs/big/pbo-cache"* && "$out" == *"CACHE_DIR stays $wr/dcache"* && ! -e "$wr/fs/big/pbo-cache/.pbo-moved" ]] && noguard \
-    && ok "wizard re-run: an empty default cache (offsite only) stays the default; the suggestion is only a hint" \
-    || bad "wizard cache suggestion default: $(diff "$wr/config.nocd" "$wr/config") $out"
+    && ok "guide re-run: an empty default cache (offsite only) stays the default; the suggestion is only a hint" \
+    || bad "guide cache suggestion default: $(diff "$wr/config.nocd" "$wr/config") $out"
 # a CACHE_DIR the cluster-shared file sets is not written into the local file on Enter
 printf 'CACHE_DIR=%s\n' "$wr/cache-sh" > "$wr/shared.cfg"
 CFGW_CACHE=none cfgw "RESTIC_OFFSITE_REPO=$wr/offsite-repo"
 cp "$wr/config" "$wr/config.nocd"
 WSHARED="$wr/shared.cfg" WIZ0
 cmp -s "$wr/config" "$wr/config.nocd" && [[ "$out" == *"CACHE_DIR stays $wr/cache-sh"* ]] && noguard \
-    && ok "wizard re-run: a CACHE_DIR from the cluster-shared file is kept on Enter, not pinned locally" \
-    || bad "wizard cache shared: $(diff "$wr/config.nocd" "$wr/config") $out"
+    && ok "guide re-run: a CACHE_DIR from the cluster-shared file is kept on Enter, not pinned locally" \
+    || bad "guide cache shared: $(diff "$wr/config.nocd" "$wr/config") $out"
 
 # a Storage Box: its defaults (port 23, the account as the user) and its snapshot question
 cfgw
-WIZ "" "" 1 uXXXXX-sub1.your-storagebox.de "" "" "$wr/keys/id_ed25519" "" "" y
+WIZ 1 uXXXXX-sub1.your-storagebox.de "" "" "$wr/keys/id_ed25519" "" "" y
 [[ "$(rdw RESTIC_OFFSITE_REPO)" == "sftp:uXXXXX-sub1@uXXXXX-sub1.your-storagebox.de:pbo" && "$(rdw STORAGE_BOX_SNAPSHOTS_CONFIRMED)" == true ]] \
     && [[ "$(rdw RESTIC_SFTP_COMMAND)" == "ssh uXXXXX-sub1@uXXXXX-sub1.your-storagebox.de -p 23 -i $wr/keys/id_ed25519 -o UserKnownHostsFile=$wr/known_hosts -o StrictHostKeyChecking=yes -s sftp" ]] \
     && [[ "$out" == *"A Storage Box:"* && "$out" == *"ssh-copy-id -s -p 23"* ]] && noguard \
-    && ok "wizard sftp: a Storage Box gets port 23, the account as the user, its hints and the snapshot question" || bad "wizard storagebox: $(grep -E 'OFFSITE|SFTP|STORAGE' "$wr/config") $out"
+    && ok "guide sftp: a Storage Box gets port 23, the account as the user, its hints and the snapshot question" || bad "guide storagebox: $(grep -E 'OFFSITE|SFTP|STORAGE' "$wr/config") $out"
 # port 22, a key ssh tries by itself, a host key ssh recorded, no pinning: no
 # RESTIC_SFTP_COMMAND (an old one goes)
 printf 'h.example %s\n' "$KH0" > "$wr/home/.ssh/known_hosts"
 cfgw "RESTIC_OFFSITE_REPO=sftp:old@h.example:pbo" "RESTIC_SFTP_COMMAND=\"ssh old@h.example -p 2222 -i $wr/keys/id_ed25519 -s sftp\""
-WIZ "" "" 2 "" "" 22 "" "$wr/home/.ssh/id_ed25519" "" n
+WIZ 2 "" "" 22 "" "$wr/home/.ssh/id_ed25519" "" n
 [[ "$(rdw RESTIC_OFFSITE_REPO)" == "sftp:old@h.example:pbo" && -z "$(rdw RESTIC_SFTP_COMMAND)" ]] && ! grep -q '^RESTIC_SFTP_COMMAND' "$wr/config" \
     && [[ "$out" == *"No RESTIC_SFTP_COMMAND: restic runs ssh old@h.example with its defaults"* && "$out" == *"trust on first use"* ]] && noguard \
-    && ok "wizard sftp: port 22, a default key and a host key ssh recorded need no RESTIC_SFTP_COMMAND (the old one is removed)" || bad "wizard sftp no cmd: $(grep SFTP "$wr/config") $out"
-# the same with a host key nobody recorded (the server unreachable during
-# setup): trust on first use needs accept-new, or the first timer run fails
+    && ok "guide sftp: port 22, a default key and a host key ssh recorded need no RESTIC_SFTP_COMMAND (the old one is removed)" || bad "guide sftp no cmd: $(grep SFTP "$wr/config") $out"
+# the same with a host key nobody recorded: trust on first use needs
+# accept-new, or the first timer run fails
 : > "$wr/home/.ssh/known_hosts"
 cfgw "RESTIC_OFFSITE_REPO=sftp:old@h.example:pbo"
-WSFTP_RC=1 WIZ "" "" 2 "" "" "" "" "" "" n n
+WIZ 2 "" "" "" "" "" "" n
 [[ "$(rdw RESTIC_SFTP_COMMAND)" == "ssh old@h.example -p 22 -i $wr/home/.ssh/id_ed25519 -o StrictHostKeyChecking=accept-new -s sftp" ]] \
-    && [[ "$out" == *"Going on without a verified connection"* && "$out" == *"trusted on first use (accept-new)"* ]] && noguard \
-    && ok "wizard sftp: not pinned, a host key ssh never recorded: RESTIC_SFTP_COMMAND with StrictHostKeyChecking=accept-new" || bad "wizard sftp accept-new: $(grep SFTP "$wr/config") $out"
+    && [[ "$out" == *"trusted on first use (accept-new)"* ]] && noguard \
+    && ok "guide sftp: not pinned, a host key ssh never recorded: RESTIC_SFTP_COMMAND with StrictHostKeyChecking=accept-new" || bad "guide sftp accept-new: $(grep SFTP "$wr/config") $out"
+# a login that fails stops init (69) before the repo or its command is written
+cfgw "RESTIC_OFFSITE_REPO=sftp:old@h.example:pbo"; cp "$wr/config" "$wr/config.login"
+WSFTP_RC=1 WIZ 2 "" "" 2222 "" "" "" n n
+[[ $rc == 69 && "$out" == *"fix the server side"*"run pbo init again"* && "$out" == *"init stopped in the target step"* && "$out" != *"Setup complete"* ]] \
+   && cmp -s "$wr/config" "$wr/config.login" && noguard \
+    && ok "guide sftp: a failed login (no retry) stops init in the target step (69, fix the server side), the repo and its command not written" \
+    || bad "guide sftp login fails: rc=$rc $(diff "$wr/config.login" "$wr/config") $(tail -6 <<<"$out")"
 # ntfy: a configured server is shown masked and kept, the topic never shown
+# (the advanced step: yes; then Enter)
 cfgw "NTFY_URL=https://ntfy.example/base" "NTFY_TOPIC=very-secret-topic" "RESTIC_OFFSITE_REPO=$wr/offsite-repo"
 cp "$wr/config" "$wr/config.ntfy"
-WIZ0
+WIZ "" "" "" "" y
 cmp -s "$wr/config" "$wr/config.ntfy" && [[ "$out" == *"ntfy: https://ntfy.example/base, topic <set>, notify on: fail"* && "$out" != *very-secret-topic* ]] \
-    && ok "wizard ntfy: a configured server is kept on Enter, its topic not shown" || bad "wizard ntfy: $(diff "$wr/config.ntfy" "$wr/config") $out"
-# a global --dry-run would not reach the steps' own pbo runs: refused
-WIZ0 --dry-run
-[[ $rc == 64 && "$out" == *"setup has no --dry-run"* ]] && cmp -s "$wr/config" "$wr/config.ntfy" \
-    && ok "wizard: pbo --dry-run setup is refused (64), nothing changed" || bad "wizard dry run: rc=$rc $out"
+    && ok "guide ntfy: a configured server is kept on Enter, its topic not shown" || bad "guide ntfy: $(diff "$wr/config.ntfy" "$wr/config") $out"
+WIZ0
+[[ "$out" == *"Kept as they are (BACKUP_MODE="* && "$out" != *"— Retention —"* && "$out" != *"topic <set>, notify on"* ]] && cmp -s "$wr/config" "$wr/config.ntfy" \
+    && ok "guide: the mode, retention and ntfy wait behind one question; Enter skips all three" || bad "guide advanced skip: $out"
+# the global --dry-run is the plan: nothing changed (no input: a plan asks nothing)
+wenv; out="$(env -u PBO_SELF_BIN "${W_ENV[@]}" TEST_INIT_TTY=1 "$wbin" --dry-run init </dev/null 2>&1)"; rc=$?
+[[ $rc == 0 && "$out" == *"pbo init: the plan"* && "$out" == *"init would run to the end."* ]] && cmp -s "$wr/config" "$wr/config.ntfy" \
+    && ok "guide: pbo --dry-run init is the plan (exit 0), nothing changed" || bad "guide dry run: rc=$rc $out"
 # 'turn ntfy off' with the server in the cluster-shared file: the local file
 # gets the empty default (it wins), so ntfy is off on this node
 printf '%s\n' "NTFY_URL=https://ntfy.example/base" "NTFY_TOPIC=shared-topic" > "$wr/shared.cfg"
 cfgw "RESTIC_OFFSITE_REPO=$wr/offsite-repo"
-WSHARED="$wr/shared.cfg" WIZ "" "" "" "" "" 3
+WSHARED="$wr/shared.cfg" WIZ "" "" "" "" y "" "" 3
 o1="$out"
-WSHARED="$wr/shared.cfg" WIZ0
+WSHARED="$wr/shared.cfg" WIZ "" "" "" "" y
 [[ "$o1" == *"ntfy: https://ntfy.example/base"* && "$o1" == *"ntfy off."* && "$out" == *"ntfy stays off."* && "$out" != *"ntfy: https://"* ]] \
     && [[ "$(WSHARED="$wr/shared.cfg" effw NTFY_URL)" == "<unset>" ]] && grep -qE "^NTFY_URL=(''|\"\")?\$" "$wr/config" && noguard \
-    && ok "wizard ntfy: turning off a server the cluster-shared file sets writes the empty default locally (ntfy is off)" \
-    || bad "wizard ntfy shared off: $(grep NTFY "$wr/config"); $o1 $out"
+    && ok "guide ntfy: turning off a server the cluster-shared file sets writes the empty default locally (ntfy is off)" \
+    || bad "guide ntfy shared off: $(grep NTFY "$wr/config"); $o1 $out"
 # a shared OFFSITE_APPEND_ONLY=true and a switch from rest-server to sftp:
 # false locally (else this host would never prune its new sftp repo)
 printf 'OFFSITE_APPEND_ONLY=true\n' > "$wr/shared.cfg"
 cfgw "RESTIC_OFFSITE_REPO=rest:https://janitor.example:8000/pve1/pbo" "RESTIC_REST_USERNAME=pve1" "RESTIC_REST_PASSWORD_FILE=$wr/rest-pass"
 printf 'restpw\n' > "$wr/rest-pass"; chmod 600 "$wr/rest-pass"; cp "$wr/kh.first" "$wr/known_hosts"
-WSHARED="$wr/shared.cfg" WIZ "" "" 2 1 backup.example 2222 pbo "$wr/keys/id_ed25519" "" y
+WSHARED="$wr/shared.cfg" WIZ 2 1 backup.example 2222 pbo "$wr/keys/id_ed25519" "" y
 [[ "$(rdw RESTIC_OFFSITE_REPO)" == "sftp:pbo@backup.example:pbo" && "$(WSHARED="$wr/shared.cfg" effw OFFSITE_APPEND_ONLY)" == false ]] \
     && grep -qx 'OFFSITE_APPEND_ONLY=false' "$wr/config" && ! grep -qE '^RESTIC_REST_(USERNAME|PASSWORD_FILE)=' "$wr/config" && noguard \
-    && ok "wizard offsite: rest-server -> sftp turns a shared OFFSITE_APPEND_ONLY=true off on this node" \
-    || bad "wizard append-only shared: $(grep -E 'APPEND|REST|OFFSITE' "$wr/config"); $(WSHARED="$wr/shared.cfg" effw OFFSITE_APPEND_ONLY) $out"
+    && ok "guide offsite: rest-server -> sftp turns a shared OFFSITE_APPEND_ONLY=true off on this node" \
+    || bad "guide append-only shared: $(grep -E 'APPEND|REST|OFFSITE' "$wr/config"); $(WSHARED="$wr/shared.cfg" effw OFFSITE_APPEND_ONLY) $out"
 
-# --- the end of the input stops the wizard, in every step (0.6.1) -----------------------------
-# The first setup's answers, cut short at the start of a step: pbo setup exits
-# 64, says where, never "Setup complete", and nothing the steps after it
-# would set is written. Each run starts fresh (no DR key, no repo, no pinned
-# host key, an empty cache directory).
-FIRST=("" "$wr/fs/big/pbo-cache" "" 1 backup.example 2222 pbo "$wr/keys/id_ed25519" "" "" "" ""
-       y abc 0 3 "" "" x 12 "" "" "" "" y nightly "*-*-* 03:30:00" "" "" "" y n n n)
+# --- the end of the input stops the guide, in every step ----------------------------------------
+# The first setup's answers, cut short at the start of a step: init exits 64,
+# says where, never "Setup complete", and nothing the steps after it would
+# set is written. Each run starts fresh (no DR key, no repo, no pinned host
+# key, an empty cache directory).
 fresh() {
-    CFGW_CACHE="$wr/cache-eof" cfgw; rm -rf "$wr/cache-eof" "$wr/fs/big/pbo-cache" "$wr/frepos" "$wr/units"
-    mkdir -p "$wr/cache-eof" "$wr/units"; rm -f "$wr/pass" "$wr/known_hosts"; : > "$wr/calls"; rm -f "$wr/sysd"/*.enabled
+    CFGW_CACHE="$wr/cache-eof" cfgw; rm -rf "$wr/cache-eof" "$wr/fs/big/pbo-cache" "$wr/frepos" "$wr/units" "$wr/state/init_completed_at"
+    mkdir -p "$wr/cache-eof" "$wr/units"; rm -f "$wr/pass" "$wr/known_hosts"; : > "$wr/calls"; rm -f "$wr/sysd"/*.enabled "$wr/sysd"/*.active
 }
-# eofat N STEP: the first N answers only; the wizard stops in STEP
+# eofat N STEP: the first N answers only; the guide stops in STEP
 eofat() {
     fresh; WIZE "${FIRST[@]:0:$1}"
-    [[ $rc == 64 && "$out" == *"setup stops in the $2 step (exit 64)"* && "$out" != *"Setup complete"* && "$out" != *"not everything worked"* ]] && noguard
+    [[ $rc == 64 && "$out" == *"init stops in the $2 step (exit 64)"* && "$out" != *"Setup complete"* && "$out" != *"not everything worked"* ]] && noguard
 }
 errs=''
-eofat 0 cache && [[ "$(rdw CACHE_DIR)" == "$wr/cache-eof" ]] || errs+="0: rc=$rc $(tail -3 <<<"$out"); "
-eofat 2 cache && [[ "$(rdw CACHE_DIR)" == "$wr/cache-eof" && ! -e "$wr/fs/big/pbo-cache" ]] || errs+="2: rc=$rc $(tail -3 <<<"$out"); "
-eofat 8 offsite && [[ -z "$(rdw RESTIC_OFFSITE_REPO)" ]] || errs+="8: rc=$rc $(rdw RESTIC_OFFSITE_REPO) $(tail -3 <<<"$out"); "
-eofat 10 drkey && [[ "$(rdw RESTIC_OFFSITE_REPO)" == "sftp:pbo@backup.example:pbo" && ! -e "$wr/pass" ]] || errs+="10: rc=$rc $(tail -3 <<<"$out"); "
-eofat 11 mode && [[ -s "$wr/pass" && ! -e "$wr/frepos" && -z "$(rdw BACKUP_MODE)" ]] || errs+="11: rc=$rc $(tail -3 <<<"$out"); "
-eofat 21 ntfy && [[ "$(rdw KEEP_OFFSITE_MONTHLY)" == 12 && ! -e "$wr/frepos" ]] || errs+="21: rc=$rc $(tail -3 <<<"$out"); "
-eofat 23 integration && [[ -d "$wr/frepos" ]] && ! grep -q 'systemctl enable' "$wr/calls" || errs+="23: rc=$rc $(tail -3 <<<"$out"); "
-eofat 24 schedule && [[ -z "$(rdw SCHEDULE_BACKUP)" ]] && ! grep -q 'systemctl enable' "$wr/calls" || errs+="24: rc=$rc $(tail -3 <<<"$out"); "
-eofat 29 schedule && [[ -z "$(rdw SCHEDULE_BACKUP)" ]] || errs+="29: rc=$rc $(tail -3 <<<"$out"); "
-eofat 30 schedule && [[ "$(rdw SCHEDULE_BACKUP)" == "*-*-* 03:30:00" ]] && ! grep -q 'systemctl enable' "$wr/calls" || errs+="30: rc=$rc $(tail -3 <<<"$out"); "
-eofat 31 schedule && grep -qx 'systemctl enable --now pbo.timer' "$wr/calls" && ! grep -q 'enable --now pbo-verify.timer' "$wr/calls" \
+eofat 0 target && [[ -z "$(rdw RESTIC_OFFSITE_REPO)" && "$(rdw CACHE_DIR)" == "$wr/cache-eof" ]] || errs+="0: rc=$rc $(tail -3 <<<"$out"); "
+eofat 6 target && [[ -z "$(rdw RESTIC_OFFSITE_REPO)" && ! -e "$wr/known_hosts" ]] || errs+="6: rc=$rc $(tail -3 <<<"$out"); "
+eofat 7 dr-key && [[ "$(rdw RESTIC_OFFSITE_REPO)" == "sftp:pbo@backup.example:pbo" && ! -e "$wr/pass" ]] || errs+="7: rc=$rc $(tail -3 <<<"$out"); "
+eofat 8 cache && [[ -s "$wr/pass" && ! -e "$wr/frepos" && "$(rdw CACHE_DIR)" == "$wr/cache-eof" ]] || errs+="8: rc=$rc $(tail -3 <<<"$out"); "
+eofat 10 cache && [[ "$(rdw CACHE_DIR)" == "$wr/cache-eof" && ! -e "$wr/fs/big/pbo-cache" && ! -e "$wr/frepos" ]] || errs+="10: rc=$rc $(tail -3 <<<"$out"); "
+eofat 11 guests && [[ -d "$wr/frepos" && "$(rdw CACHE_DIR)" == "$wr/fs/big/pbo-cache" ]] || errs+="11: rc=$rc $(tail -3 <<<"$out"); "
+eofat 13 advanced && [[ -z "$(rdw BACKUP_MODE)" && -z "$(rdw KEEP_LOCAL)" ]] || errs+="13: rc=$rc $(tail -3 <<<"$out"); "
+eofat 23 advanced && [[ "$(rdw KEEP_OFFSITE_MONTHLY)" == 12 ]] && ! grep -q 'systemctl enable' "$wr/calls" || errs+="23: rc=$rc $(tail -3 <<<"$out"); "
+eofat 24 timers && [[ -z "$(rdw SCHEDULE_BACKUP)" ]] && ! grep -q 'systemctl enable' "$wr/calls" || errs+="24: rc=$rc $(tail -3 <<<"$out"); "
+eofat 29 timers && [[ -z "$(rdw SCHEDULE_BACKUP)" ]] || errs+="29: rc=$rc $(tail -3 <<<"$out"); "
+eofat 30 timers && [[ "$(rdw SCHEDULE_BACKUP)" == "*-*-* 03:30:00" ]] && ! grep -q 'systemctl enable' "$wr/calls" || errs+="30: rc=$rc $(tail -3 <<<"$out"); "
+eofat 31 timers && grep -qx 'systemctl enable --now pbo.timer' "$wr/calls" && ! grep -q 'enable --now pbo-test-restore.timer' "$wr/calls" \
     && [[ "$out" != *"Health check"* ]] || errs+="31: rc=$rc $(tail -3 <<<"$out"); "
-[[ -z "$errs" ]] && ok "wizard: short input in each step (cache, offsite, DR key, mode, ntfy, integration, schedule, timers) exits 64, names the step, writes nothing after it, never 'Setup complete'" \
-    || bad "wizard short input: $errs"
+eofat 32 export && [[ "$out" != *"Health check"* ]] || errs+="32: rc=$rc $(tail -3 <<<"$out"); "
+eofat 33 first-backup && ! grep -q 'start --no-block pbo.service' "$wr/calls" && [[ ! -e "$wr/state/init_completed_at" ]] || errs+="33: rc=$rc $(tail -3 <<<"$out"); "
+[[ -z "$errs" ]] && ok "guide: short input in each step (target, DR key, cache, guests, advanced, timers, export, first backup) exits 64, names the step, writes nothing after it, never 'Setup complete'" \
+    || bad "guide short input: $errs"
 fresh; WIZE "${FIRST[@]}"
-[[ $rc == 69 && "$out" == *"not everything worked"* && "$out" != *"The input ended"* ]] && noguard \
-    && ok "wizard: the whole first setup on exactly its answers runs to the end (doctor's 69: no snapshot yet)" || bad "wizard exact answers: rc=$rc $(tail -5 <<<"$out")"
+[[ "$out" != *"The input ended"* && "$out" == *"Health check"* && -f "$wr/state/init_completed_at" ]] && noguard \
+    && ok "guide: the whole first setup on exactly its answers runs to the end (the stamp, then doctor)" || bad "guide exact answers: rc=$rc $(tail -5 <<<"$out")"
+# a doctor that finds a problem (here: restic older than RESTIC_MIN) fails
+# init with doctor's status, named at the end, no "Setup complete"
+fresh; CFGW_CACHE="$wr/cache-eof" cfgw "RESTIC_MIN=0.99.0"
+WIZE "${FIRST[@]}"
+[[ $rc == 69 && "$out" != *"Setup complete"* && "$out" == *"not everything worked"* && "$out" == *"the health check: pbo doctor found problems (exit 69"* ]] \
+   && [[ "$(sed -n '/not everything worked/,/Fix that/p' <<<"$out" | grep -c '^    - ')" == 1 && "$out" != *"the Proxmox integration:"* ]] && noguard \
+    && ok "guide: a doctor that finds problems fails init (69): the closing text names it, no 'Setup complete'" || bad "guide doctor fail: rc=$rc $(tail -12 <<<"$out")"
 
 # the success path: the same first setup where every guest has a fresh
-# snapshot already (FAKE_RESTIC_SNAPS): doctor passes, setup exits 0 and says
+# snapshot already (FAKE_RESTIC_SNAPS): doctor passes, init exits 0 and says
 # "Setup complete"
 now="$(date +%s)"
 jq -c --arg t "$(date -u -d "@$((now - 3600))" +%Y-%m-%dT%H:%M:%SZ)" --arg p "$wr/fs/big/pbo-cache" \
@@ -843,32 +900,32 @@ jq -c --arg t "$(date -u -d "@$((now - 3600))" +%Y-%m-%dT%H:%M:%SZ)" --arg p "$w
 fresh; WSNAPS="$wr/snaps.json" WIZE "${FIRST[@]}"
 [[ $rc == 0 && "$out" == *"Setup complete"* && "$out" != *"not everything worked"* && "$out" != *"The input ended"* ]] && noguard \
    && grep -qE 'OK  guest [0-9]+ newest snapshot 1h old' <<<"$out" \
-    && ok "wizard: a first setup whose guests have a snapshot already ends in 'Setup complete' (exit 0)" || bad "wizard success: rc=$rc $(tail -25 <<<"$out")"
+    && ok "guide: a first setup whose guests have a snapshot already ends in 'Setup complete' (exit 0)" || bad "guide success: rc=$rc $(tail -25 <<<"$out")"
 
-# init fails in the wizard: setup stops there with init's own status, and
+# the repo init fails in the guide: init stops there with its own status, and
 # nothing after it runs (no guest set, no schedule, no timer)
-fresh; WINITRC=1 WIZ "${FIRST[@]:0:21}"
+fresh; WINITRC=1 WIZ "${FIRST[@]:0:11}"
 o1="$out"; r1=$rc
 rc0="$(WINITRC=1; wenv; env -u PBO_SELF_BIN "${W_ENV[@]}" "$wbin" init </dev/null >/dev/null 2>&1; echo $?)"
 out="$o1"
-[[ $r1 != 0 && $r1 == "$rc0" && "$o1" == *"init failed (exit $r1)"* && "$o1" == *"repo init failed"* && "$o1" == *"Setup stopped in the init step"* \
-   && "$o1" != *"Setup complete"* && "$o1" != *"not everything worked"* && "$o1" != *"Proxmox integration —"* ]] \
+[[ $r1 != 0 && $r1 == "$rc0" && "$o1" == *"init failed (exit $r1)"* && "$o1" == *"repo init failed"* && "$o1" == *"init stopped in the repos step"* \
+   && "$o1" != *"Setup complete"* && "$o1" != *"not everything worked"* && "$o1" != *"— Guests —"* ]] \
    && ! grep -q 'systemctl enable' "$wr/calls" && [[ -z "$(rdw SCHEDULE_BACKUP)" ]] && noguard \
-    && ok "wizard: a failed repo init stops setup in the init step with init's status ($rc0), nothing after it runs" \
-    || bad "wizard init fails: rc=$r1 init=$rc0 $(tail -8 <<<"$o1")"
+    && ok "guide: a failed repo init stops init in the repos step with init's status ($rc0), nothing after it runs" \
+    || bad "guide init fails: rc=$r1 init=$rc0 $(tail -8 <<<"$o1")"
 rm -rf "$wr/frepos"
 
 # a fresh install.sh host has no CACHE_DIR line (install.sh writes no config):
 # on a first setup the suggestion is the default, Enter takes it
 fresh; CFGW_CACHE=none cfgw; rm -rf "$wr/dcache"
-WIZE "" "" ""
+WIZE 3 "$wr/offsite-repo" "" "" "" ""
 [[ "$(rdw CACHE_DIR)" == "$wr/fs/big/pbo-cache" && -d "$wr/fs/big/pbo-cache" && "$out" == *"CACHE_DIR is $wr/fs/big/pbo-cache"* ]] && noguard \
-    && ok "wizard cache: no CACHE_DIR in the config on a first setup: the suggestion is the default (Enter, then yes, moves nothing and sets it)" \
-    || bad "wizard cache suggestion fresh: $(rdw CACHE_DIR) $out"
+    && ok "guide cache: no CACHE_DIR in the config on a first setup: the suggestion is the default (Enter, then yes, moves nothing and sets it)" \
+    || bad "guide cache suggestion fresh: $(rdw CACHE_DIR) $out"
 
 # --- the DR key step probes the target first (0.6.1) -------------------------------------------
 # A repo that exists already on a rest-server (the fake restic's repo for it
-# holds the key "right-key"): the wizard never offers a new key, asks for the
+# holds the key "right-key"): the guide never offers a new key, asks for the
 # existing one and writes it only once it opens the repo.
 san() { printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_'; }
 KREPO=rest:https://rest.example:8000/pve1/off-k
@@ -883,72 +940,119 @@ printf '# exported\nRESTIC_OFFSITE_REPO=%s\nRESTIC_PASSWORD=right-key' "$KREPO" 
 printf 'plain-key\n' > "$wr/k-plain"
 kf="$(bash -c 'source lib/menu.sh; _setup_key_from_file "$1"; printf "|"; _setup_key_from_file "$2"; printf "|"; _setup_key_from_file "$3"' _ \
       "$wr/k-export-nonl" "$wr/k-export" "$wr/k-plain" 2>&1)"
-[[ "$kf" == 'right-key|right-key|plain-key' ]] && ok "wizard DR key file: the RESTIC_PASSWORD= line of an export (with or without a final newline), else the whole file" \
+[[ "$kf" == 'right-key|right-key|plain-key' ]] && ok "guide DR key file: the RESTIC_PASSWORD= line of an export (with or without a final newline), else the whole file" \
     || bad "key from file: $kf"
 chmod 600 "$wr/k-wrong" "$wr/k-export"
 krepo
-WIZE "" "" "" "$wr/k-wrong" y
+WIZE "" "$wr/k-wrong" y
 [[ $rc == 64 && "$out" == *"offsite repo $KREPO: a repo is there"* && "$out" == *"A repo exists there already"* \
    && "$out" == *"That key does not open the offsite repo $KREPO: not written"* && "$out" == *"'y' is not an absolute path"* ]] \
     && [[ ! -e "$wr/pass" ]] && noguard \
-    && ok "wizard DR key: a repo exists: no new key is offered (a 'y' is read as the key's file), a key that does not open it is refused and nothing is written" \
-    || bad "wizard drkey wrong: rc=$rc $(ls "$wr/pass" 2>&1) $out"
+    && ok "guide DR key: a repo exists: no new key is offered (a 'y' is read as the key's file), a key that does not open it is refused and nothing is written" \
+    || bad "guide drkey wrong: rc=$rc $(ls "$wr/pass" 2>&1) $out"
 krepo
-WIZ "" "" "" "$wr/k-export"
+WIZ "" "$wr/k-export"
 [[ "$(cat "$wr/pass" 2>&1)" == right-key && "$(stat -c %a "$wr/pass")" == 600 && "$out" == *"offsite repo $KREPO: a repo is there, the key opens it"* \
    && "$out" != *"Generated:"* && "$out" != *"The input ended"* ]] && noguard \
-    && ok "wizard DR key: the key from an export file that opens the repo is written (0600), never a generated one" || bad "wizard drkey export: $(cat "$wr/pass" 2>&1) $out"
+    && ok "guide DR key: the key from an export file that opens the repo is written (0600), never a generated one" || bad "guide drkey export: $(cat "$wr/pass" 2>&1) $out"
 # the file `pbo key export` writes (0.7: more KEY=value lines and blocks)
 # is taken the same way: its RESTIC_PASSWORD= line
 krepo; printf 'right-key\n' > "$wr/pass"; chmod 600 "$wr/pass"; mkdir -p "$wr/exp"; chmod 0700 "$wr/exp"
 wenv; env -u PBO_SELF_BIN "${W_ENV[@]}" "$wbin" key export --to "$wr/exp/dr.txt" </dev/null >/dev/null 2>&1; rm -f "$wr/pass"
-WIZ "" "" "" "$wr/exp/dr.txt"
+WIZ "" "$wr/exp/dr.txt"
 [[ "$(grep -c '^RESTIC_PASSWORD=' "$wr/exp/dr.txt" 2>/dev/null)" == 1 && "$(grep -c '^# ' "$wr/exp/dr.txt")" -gt 2 \
    && "$(cat "$wr/pass" 2>&1)" == right-key && "$(stat -c %a "$wr/pass")" == 600 && "$out" != *"Generated:"* ]] && noguard \
-    && ok "wizard DR key: the export of 'pbo key export' (comments, the repo, the key) is taken: its key written (0600)" \
-    || bad "wizard drkey key export: $(cat "$wr/exp/dr.txt" 2>&1 | grep -v PASSWORD | head -3) $(cat "$wr/pass" 2>&1) $out"
+    && ok "guide DR key: the export of 'pbo key export' (comments, the repo, the key) is taken: its key written (0600)" \
+    || bad "guide drkey key export: $(cat "$wr/exp/dr.txt" 2>&1 | grep -v PASSWORD | head -3) $(cat "$wr/pass" 2>&1) $out"
 krepo
-WIZ "" "" "" "" "right-key"
+WIZ "" "" "right-key"
 [[ "$(cat "$wr/pass" 2>&1)" == right-key && "$out" != *right-key* ]] && noguard \
-    && ok "wizard DR key: ... or typed without echo (never shown)" || bad "wizard drkey typed: $(cat "$wr/pass" 2>&1) $out"
+    && ok "guide DR key: ... or typed without echo (never shown)" || bad "guide drkey typed: $(cat "$wr/pass" 2>&1) $out"
 # the target cannot be reached: asked, "a repo is there" by default
 krepo
-WDOWN=off-k WIZE "" "" "" "" "$wr/k-export" 1
+WDOWN=off-k WIZE "" "" "$wr/k-export" 1
 [[ ! -e "$wr/pass" && "$out" == *"Whether a repo exists there cannot be told now"*"connection refused"* && "$out" == *"Give the DR key that repo was made with"* \
    && $rc == 64 ]] && noguard \
-    && ok "wizard DR key: a target that cannot be checked: asked (yes by default), a key that cannot be checked is not written unless picked" \
-    || bad "wizard drkey unknown other key: rc=$rc $(cat "$wr/pass" 2>&1) $out"
+    && ok "guide DR key: a target that cannot be checked: asked (yes by default), a key that cannot be checked is not written unless picked" \
+    || bad "guide drkey unknown other key: rc=$rc $(cat "$wr/pass" 2>&1) $out"
 krepo
-WDOWN=off-k WIZE "" "" "" "" "$wr/k-export" 2
+WDOWN=off-k WIZE "" "" "$wr/k-export" 2
 [[ "$(cat "$wr/pass" 2>&1)" == right-key ]] && noguard \
-    && ok "wizard DR key: ... and taken unchecked when that is picked" || bad "wizard drkey unknown: $(cat "$wr/pass" 2>&1) $out"
+    && ok "guide DR key: ... and taken unchecked when that is picked" || bad "guide drkey unknown: $(cat "$wr/pass" 2>&1) $out"
 # ... and the way back: "there is no repo there" after a key was given
 krepo
-WDOWN=off-k WIZE "" "" "" "" "" "typed-key-1" 3 y
+WDOWN=off-k WIZE "" "" "" "typed-key-1" 3 y
 [[ -s "$wr/pass" && "$(cat "$wr/pass")" != typed-key-1 && "$(stat -c %a "$wr/pass")" == 600 && "$out" == *"Generated:"* && "$out" != *typed-key-1* ]] && noguard \
-    && ok "wizard DR key: a target that cannot be checked, yes to 'holds a repo' by mistake: 'no repo there' goes back to generating a key (written, 0600)" \
-    || bad "wizard drkey way back: $(cat "$wr/pass" 2>&1) $out"
+    && ok "guide DR key: a target that cannot be checked, yes to 'holds a repo' by mistake: 'no repo there' goes back to generating a key (written, 0600)" \
+    || bad "guide drkey way back: $(cat "$wr/pass" 2>&1) $out"
+# the plan of such a target without a key: the key it needs is an ask row; a
+# new key is never planned there ("no repo there" is the operator's answer
+# alone, not a question the plan cannot answer). Without a key the repos step
+# would stop (78), as init would.
+krepo
+WDOWN=off-k wenv; out="$(env -u PBO_SELF_BIN "${W_ENV[@]}" TEST_GUARD_NO_WRITE=1 "$wbin" init --plan </dev/null 2>&1)"; rc=$?
+[[ $rc == 78 && "$out" == *"ask      INIT_DR_KEY: a repo exists there, and only its own DR key opens it"* && "$out" != *"a new random DR key"* \
+   && "$out" != *"openssl rand"* && ! -e "$wr/pass" ]] && noguard \
+    && ok "plan DR key: a target that cannot be checked and no key given: the key is asked for (an ask row), a new key is never planned" \
+    || bad "plan drkey unknown: rc=$rc $(grep -A3 '^  dr-key' <<<"$out")"
 # a directory repo restic cannot read (permission denied: NFS with
 # root_squash) is no new target: asked, "a repo is there" by default
 rm -rf "$wr/frepos" "$wr/nfs-repo"; mkdir -p "$wr/nfs-repo"
 CFGW_CACHE="$wr/cache-eof" cfgw "RESTIC_OFFSITE_REPO=$wr/nfs-repo" "LOCAL_REPO=false"; rm -f "$wr/pass"
-WDENY=nfs-repo WIZE "" "" "" ""
+WDENY=nfs-repo WIZE "" ""
 [[ $rc == 64 && "$out" == *"offsite repo $wr/nfs-repo: cannot tell"*"permission denied"* && "$out" == *"Whether a repo exists there cannot be told now"* \
    && "$out" == *"Give the DR key that repo was made with"* && "$out" != *"Generated:"* && ! -e "$wr/pass" ]] && noguard \
-    && ok "wizard DR key: a directory repo restic may not read (permission denied) is not taken for a new one: asked, a repo there by default" \
-    || bad "wizard drkey denied dir: rc=$rc $out"
+    && ok "guide DR key: a directory repo restic may not read (permission denied) is not taken for a new one: asked, a repo there by default" \
+    || bad "guide drkey denied dir: rc=$rc $out"
 rm -rf "$wr/nfs-repo"
 krepo
-WDOWN=off-k WIZE "" "" "" n y
+WDOWN=off-k WIZE "" n y
 [[ -s "$wr/pass" && "$(cat "$wr/pass")" != right-key && "$out" == *"Generated:"* ]] && noguard \
-    && ok "wizard DR key: ... and a no there is a new target: generating stays the default" || bad "wizard drkey unknown no: $(cat "$wr/pass" 2>&1) $out"
-# a DR key file that does not open the repo the target holds: setup stops, the key file stays
+    && ok "guide DR key: ... and a no there is a new target: generating stays the default" || bad "guide drkey unknown no: $(cat "$wr/pass" 2>&1) $out"
+# a DR key file that does not open the repo the target holds: init stops (78), the key file stays
 krepo; printf 'another-key\n' > "$wr/pass"; chmod 600 "$wr/pass"
-WIZ "" "" ""
-[[ $rc == 1 && "$(cat "$wr/pass")" == another-key && "$out" == *"The DR key in $wr/pass does not open the offsite repo $KREPO"* \
-   && "$out" == *"Setup stopped in the drkey step"* && "$out" != *"Setup complete"* ]] && noguard \
-    && ok "wizard DR key: a key file that does not open the existing repo stops setup in the DR key step (the file kept)" || bad "wizard drkey kept wrong: rc=$rc $out"
+WIZ ""
+[[ $rc == 78 && "$(cat "$wr/pass")" == another-key && "$out" == *"The DR key in $wr/pass does not open the offsite repo $KREPO"* \
+   && "$out" == *"init stopped in the dr-key step"* && "$out" != *"Setup complete"* ]] && noguard \
+    && ok "guide DR key: a key file that does not open the existing repo stops init in the DR key step (78, the file kept)" || bad "guide drkey kept wrong: rc=$rc $out"
 rm -f "$wr/pass"; rm -rf "$wr/frepos"
+
+# --- a secret is read without echo: on a real terminal ------------------------------------------
+# (a pipe never echoes, so only a pty shows whether the terminal would print
+# what is typed: _setup_askpw, _setup_read -s)
+if command -v python3 >/dev/null 2>&1; then
+    cat > "$wr/pty-helper.py" <<'EOF'
+import os, pty, select, sys, time
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv(sys.argv[1], sys.argv[1:])
+send = os.environ.get("PTY_SEND", "\x04").encode()
+out, sent, end = b"", False, time.time() + 60
+while time.time() < end:
+    r, _, _ = select.select([fd], [], [], 0.2)
+    if fd in r:
+        try:
+            data = os.read(fd, 4096)
+        except OSError:
+            break
+        if not data:
+            break
+        out += data
+        if not sent and os.environ["PTY_WAIT"].encode() in out:
+            time.sleep(0.2)
+            os.write(fd, send)
+            sent = True
+_, st = os.waitpid(pid, 0)
+sys.stdout.write(out.decode("utf-8", "replace"))
+sys.exit(os.WEXITSTATUS(st) if os.WIFEXITED(st) else 128 + os.WTERMSIG(st))
+EOF
+    printf '%s\n' 'source "$1/lib/menu.sh"' '_setup_askpw INIT_X "q"' 'printf "len=%s\n" "${#_A}"' > "$wr/askpw.sh"
+    out="$(PTY_WAIT='q: ' PTY_SEND=$'Echo-Secret-42\n' timeout 90 python3 -I "$wr/pty-helper.py" "$(command -v bash)" "$wr/askpw.sh" "$PWD" 2>&1)"; rc=$?
+    [[ $rc == 0 && "$out" == *"len=14"* && "$out" != *Echo-Secret-42* ]] \
+        && ok "a secret question on a real terminal: what is typed is read (14 characters) and never echoed" || bad "askpw pty: rc=$rc $out"
+else
+    skip "a secret typed on a real pty (no python3 here)"
+fi
 
 rm -f "$PICK_ERR"
 printf '\n%d passed, %d failed\n' "$pass" "$fail"

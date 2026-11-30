@@ -9,7 +9,7 @@
 #
 # install.sh puts the plugin, the hook and the units in place; it never creates
 # the storage. This does, because the repo must exist first. install.sh, the
-# setup wizard and the operator all use these commands. Every command is
+# guide of `pbo init` and the operator all use these commands. Every command is
 # idempotent (a second run changes nothing), honours the global --dry-run (the
 # planned commands and file diffs, nothing changed) and is audited.
 #
@@ -1027,7 +1027,7 @@ _integ_preflight() {
         fails+=("the storage plugin $pp does not load into PVE::Storage (perl -MPVE::Storage -e 'PVE::Storage::Plugin->lookup(\"pbo\")')")
     fi
     if [[ "$what" != register ]]; then
-        [[ -r "$RESTIC_PASSWORD_FILE" ]] || fails+=("the DR key $RESTIC_PASSWORD_FILE is missing (run 'pbo setup' first)")
+        [[ -r "$RESTIC_PASSWORD_FILE" ]] || fails+=("the DR key $RESTIC_PASSWORD_FILE is missing (run 'pbo init' first)")
         if [[ -r "$RESTIC_PASSWORD_FILE" ]]; then
             if _catalog_cache_on && ! _restic "$RESTIC_CACHE_REPO" --no-lock cat config >/dev/null 2>&1; then
                 fails+=("the cache repo $(_mask_url "$RESTIC_CACHE_REPO") is not readable (pbo init)")

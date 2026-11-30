@@ -133,7 +133,7 @@ RESTIC_PASSWORD_FILE|path|/etc/pbo/restic-pass|restic|host,janitor|advanced,temp
 RESTIC_ENV_FILE|path|/etc/pbo/restic.env|restic|host,janitor|local-only,advanced|KEY=VALUE lines exported to restic only (S3, B2, Azure, GCS, rclone credentials), 0600; a missing file is fine
 RESTIC_MIN|version|0.14.0|restic|host,janitor|advanced|the oldest restic pbo runs with (doctor FAIL, install.sh refuses); a rest-server user (RESTIC_REST_USERNAME) needs 0.16.1
 RESTIC_CACHE_DIR|dir|${STATE_DIR}/restic-cache|restic|host,janitor|advanced|the restic metadata cache
-PBO_KNOWN_HOSTS|path|/etc/pbo/known_hosts|restic|host|advanced|where `pbo setup` pins the host key of the SFTP server
+PBO_KNOWN_HOSTS|path|/etc/pbo/known_hosts|restic|host|advanced|where `pbo init` pins the host key of the SFTP server
 OFFSITE_APPEND_ONLY|bool|false|appendonly|host|advanced|host never forgets/prunes/removes keys offsite (the janitor does)
 RESTIC_REST_USERNAME|string||appendonly|host|advanced|basic auth user (= first path segment with --private-repos)
 RESTIC_REST_PASSWORD_FILE|path||appendonly|host|advanced|the HTTP password of that user, 0600
@@ -339,16 +339,17 @@ EOF
     fi
     cat <<'EOF'
 /etc/pbo/config, KEY=VALUE. chmod 600, root:root.
-An example: no install copies it into place (pbo setup writes the config). No secrets
+An example: no install copies it into place (pbo init writes the config). No secrets
 (the restic repo password lives in RESTIC_PASSWORD_FILE, 0600).
 Generated from lib/config_schema.sh by `pbo config template`; `pbo config list`
 shows the effective values. A line starting with # shows the default (or an
 example): remove the # to set it.
 
-The easiest way to fill this in is the interactive wizard, which does the whole
-job in one pass (SSH key, host-key pinning, connection test, repo, DR key,
-retention, guest set, and enabling the timers):
-  pbo setup
+The easiest way to fill this in is pbo init, which does the whole job in one
+pass (the target with its SSH key, host-key pinning and connection test, the DR
+key, the cache, the repos, the guest set, the Proxmox integration, the timers):
+  pbo init
+(on a terminal; without one: pbo init --answers FILE --yes)
 EOF
 }
 
@@ -415,13 +416,13 @@ manual backup. Its directory must be owned by root. Put it in node_exporter's
 EOF
             ;;
         restic) cat <<'EOF'
-Onboarding: run `pbo setup` (or set the keys below by hand + create the
-password file 0600 + run `pbo init` once before the first backup).
+Onboarding: run `pbo init` (or set the keys below by hand + create the
+password file 0600 + run `pbo init --repos-only` once before the first backup).
 An SFTP repo is sftp:<user>@<host>:<path> (a relative path starts in the
 login's home; a Storage Box is chrooted, so its path is relative), e.g.
   RESTIC_OFFSITE_REPO=sftp:pbo@backup.example:pbo
 restic runs `ssh <user>@<host> -s sftp`. Another port, a key ssh does not try
-by itself or a pinned host key need the whole ssh command; `pbo setup` writes
+by itself or a pinned host key need the whole ssh command; `pbo init` writes
 it then, pins the host key into /etc/pbo/known_hosts and uses
 StrictHostKeyChecking=yes (accept-new is the trust-on-first-use fallback):
   RESTIC_SFTP_COMMAND="ssh pbo@backup.example -p 2222 -i /root/.ssh/id_ed25519 -o UserKnownHostsFile=/etc/pbo/known_hosts -o StrictHostKeyChecking=yes -s sftp"

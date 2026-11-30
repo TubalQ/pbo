@@ -5,15 +5,176 @@ behaviour; the entry says so when it does.
 
 ## 0.7.0 (unreleased)
 
-The building blocks of the new `pbo init`, the one entry point of 0.7: which
-timers run, a cache directory that appears only once it is used, a doctor
-that does not fail a setup that has not had its first backup yet, one
-common end for every installation, the Proxmox integration in two steps (the
-node made ready first, the storage added after), and one command for the
-disaster-recovery export. `pbo init`, `pbo setup` and the wizard work as in
-0.6.2 for now.
+`pbo init` is the one entry point of a setup: on a terminal it walks through
+every step in one order (the target, the DR key, the cache, the repos, guests,
+the Proxmox integration, the timers, the export of the DR key, a first
+backup), safe to run again; without one it takes its answers from a file or
+flags, and `--plan` shows what each step would do. `pbo setup` is its alias.
+Around it: which timers run, a cache directory that appears only once it is
+used, a doctor that does not fail a setup that has not had its first backup
+yet, one common end for every installation, the Proxmox integration in two
+steps (the node made ready first, the storage added after), and one command
+for the disaster-recovery export. Without a terminal, with `--json` (`pbo job
+start init`, the janitor, scripts) `pbo init` still sets up the repos alone,
+as in 0.6.
 
 ### Added
+
+- **`pbo init` is the whole setup.** On a terminal (stdin and stdout), without
+  `--json` and `--repos-only`, it is the guide, in this order: a preflight
+  (read only: root, Proxmox VE and the node, the versions against the
+  minimums, the config, repos, key and mode; "first setup" or "rerun: nothing
+  changes unless you say so"); the offsite target; the DR key (the target
+  probed first, as in 0.6.1); the cache (the filesystem with the most free
+  space suggested); the repos (`pbo init --repos-only`); the guests (skipped
+  in integrated mode); the backup mode, retention and ntfy behind one "Adjust
+  ...? [y/N]" (Enter skips all three); the Proxmox integration; the
+  notifications (read only); the schedule and the timers; the export of the DR
+  key; a first backup; doctor and a summary. Each step is detect, plan and
+  apply through an existing command or writer (`pbo config set`, `pbo
+  integrate prepare|register`, `pbo timers enable|disable`, `pbo key export`),
+  and every 0.6 guarantee of a rerun holds: a value kept is not written, a
+  configured repo is kept by default, an existing key is never replaced, each
+  config write is a locked transaction, the cluster-shared file is never
+  written. Enter all the way through on a configured host leaves the config,
+  storage.cfg, vzdump.conf and the timers byte for byte as they were, and runs
+  no systemctl that changes state and no pvesm.
+  - **The integration step** is offered when the storage plugin is installed
+    (else it names how to install it on this layout, and standalone stays);
+    the default on a first setup is both with the plugin, on a rerun the mode
+    in use. both and integrated go in two sub-steps: prepare (its dry run
+    shown, then `pbo integrate prepare <mode> [--catalog-only] --yes` on a
+    yes), then register: the storage added now (`pbo integrate register`,
+    pvesm add) or in the GUI (`--gui`), with the backup job register prints.
+    A node already prepared and registered for that mode is left alone. A
+    sub-step that fails is named, makes init's exit status non-zero, and the
+    steps that do not depend on it still run. standalone from another mode:
+    `pbo integrate disable` after its dry run and a yes (no by default).
+  - **The notifications step** (read only) runs doctor's template check and,
+    when pbo sends its alerts through Proxmox notifications (the rule the
+    sending path follows: not with NOTIFY_PVE=false, and not with
+    NOTIFY_PVE=auto once ntfy is set up, which it then names), shows which
+    matchers of this node's notifications.cfg (PBO_PVE_CFS_DIR) a pbo warning
+    or error reaches and their targets (match-severity, match-field
+    exact/regex on type=pbo and hostname=<node>, mode, invert, disable; a
+    match-calendar counts as matching), or that none does. Proxmox's
+    built-in `default-matcher` (every notification to `mail-to-root`, root's
+    email) counts unless the file names it, also when there is no
+    notifications.cfg yet; `disable 1` on it in the file switches it off. It
+    says that this is this node only, and never writes notifications.cfg.
+  - **The timers** go through `pbo timers enable|disable`, never systemctl
+    itself. A first setup offers the default set (pbo.timer, pbo-prune.timer,
+    pbo-verify.timer; pbo.timer also in integrated mode: it runs the only
+    scheduled `ingest --pending` and the catalogue refresh), yes by default;
+    pbo-test-restore.timer is a question of its own, no by default (it boots
+    a copy of a guest). On a rerun active timers stay as they are and every
+    "enable" defaults to no; only an explicit `INIT_TIMERS=n` or
+    `INIT_TEST_RESTORE_TIMER=n` in the answers turns an active one off (`pbo
+    timers disable`).
+  - **The export step**: "[1] show [2] write to a file [3] already done"
+    through `pbo key export` (`--to -`, or `--to FILE` with
+    `/root/pbo-dr-key-<node>.txt` suggested); 2 by default on a first setup, 3
+    on a rerun.
+  - **A first backup**, yes by default on a first setup, no on a rerun.
+    Standalone and both: `systemctl start --no-block pbo.service` (the
+    timer's own path), and how to follow it (`journalctl -fu pbo.service`,
+    `pbo status`). Integrated mode, where run-schedule backs up nothing: one
+    guest as a Proxmox task, no by default, through `pvesh create
+    /nodes/<node>/vzdump --vmid <id> --storage <id> --mode <the guest's mode:
+    stop for a fuse container, VZDUMP_STOP_VMIDS or the tag pbo-stop, else
+    VZDUMP_MODE> --compress 0` (it returns at once with the task's UPID); the
+    guest offered is the first one of BACKUP_ORDER's set that is not tagged
+    pbo-skip. UNVERIFIED: this call is checked on a test node before 0.7.0 is
+    released.
+  - **The check**: once the steps up to the timers ran without a stop, init
+    writes `STATE_DIR/init_completed_at` on a first setup, or on a rerun that
+    finishes a first setup which stopped before (its marker
+    `STATE_DIR/init_pending`), so doctor's grace period counts from there. A
+    rerun never moves the stamp, and a rerun of a host set up before 0.7 (or
+    by hand) gets none: doctor's FAILs there stay FAILs. Then `pbo doctor
+    --fix`, and a summary: the target (masked),
+    the cache, where the key lives, the guests, the mode, each timer with
+    on/off and its next run, and the commands of a first restore. "Setup
+    complete" is printed only when the exit status is 0.
+  - **Exit status**: 0 only when every step succeeded, else the first
+    failure's: 64 usage or short input, 69 target unreachable or a real doctor
+    FAIL, 75 locked or a cache move running, 78 config, key or permission
+    error, or the failing command's own. A step that cannot go on stops init
+    there (what the steps before it set stays); the integration, timers,
+    export, first backup and doctor let the steps after them run and are
+    listed at the end.
+- **One init at a time**: the guide and the answers path hold
+  `LOCK_DIR/init.lock` (flock) for their whole run; a second one exits 75 and
+  names the one that runs (its pid, user, start and terminal). A plan takes no
+  lock, nor does the init of the repos alone.
+- **`pbo init --plan`** (and `pbo --dry-run init`, `pbo --dry-run setup`):
+  the preflight and every step's decision logic as if every question took its
+  default (or its answer), printed as a table: per step keep, set, change,
+  create, enable, run, skip, ask (an answer no default gives) or stop, with
+  the exact command each action would run, then each question's answer key,
+  its answer and where it comes from. Nothing is written: no directory, lock,
+  log line, audit record or JSON marker, and no pbo of its own is run. No
+  terminal needed. The exit status is the one init would end with where the
+  plan can tell. With `--json` the object keeps every field of 0.6.1's
+  `pbo --dry-run --json init` (status, ok, engine, dr_key, repos) and adds
+  `steps` (step, action, what, command), `decisions` (key, value, source),
+  `unused_answers` (key, source), `exit` and `needs_answers`; nothing secret
+  is in it. Where the target step only plans a file restic needs to reach a
+  new offsite target (a host key it pins, a new SSH key pair, the rest-server
+  password file, RESTIC_ENV_FILE), the plan does not probe that target (a
+  probe without the file would fail, or record a host key on first use): its
+  row says that init checks it when it runs, after the file is written, and
+  stops there when a repo there needs a DR key it was not given.
+- **The answers path**: `pbo init --answers FILE|-` and the configuration
+  flags `--set KEY=value` (repeatable; a later one wins, a flag wins over the
+  file) and the path-only flags `--password-file FILE` (the DR key, a password
+  file or an export), `--rest-pass-file FILE`, `--env-file FILE` (the
+  variables for RESTIC_ENV_FILE), `--ssh-key FILE` and `--dr-key-stdin` (one
+  line; without echo on a terminal). No flag takes a secret value. The same
+  steps, apply functions and exit codes as the guide, every question answered
+  from that source or taking its step's default. Every question has a stable
+  answer key, a schema key the guide sets or an `INIT_*` name (the table in
+  lib/init.sh; `pbo init --plan` lists the keys of the questions it asks);
+  `INIT_*` never reaches the config, so pbo 0.6 never sees an unknown key.
+  The answers file is read by the strict config reader (its messages name the
+  file and the line) and refused (78, before any step runs, so nothing of the
+  setup changes)
+  when it is a symlink or no regular file, not owned by root (or the user pbo
+  runs as), has `mode & 027`, lies below /etc/pbo or the config's directory
+  (backup-host backs that up), or holds an unknown key, a schema key the guide
+  does not set, a secret schema key (NTFY_URL, NTFY_TOPIC, NTFY_TOKEN,
+  RESTIC_SFTP_COMMAND, and names like RESTIC_PASSWORD), a value its type
+  refuses, an `export` or shell code. The files of the path flags follow the
+  same rules and are read by the shell, never passed in a program's
+  arguments; the DR key and rest-server password files (and the answers file
+  itself) are opened once, checked through that open file and read from it,
+  so a file put in place of the path later is never used. A refusal never
+  repeats the value of a secret file's key or flag (it may be the secret,
+  typed where its file belongs), and the audit record keeps a `--set` value
+  only for a key that is no secret (else `KEY=<secret>`), a URL's login
+  masked. On a configured host any key of the target step in the answers
+  makes the target step run (a `RESTIC_CACERT` alone changes just that), and
+  an SFTP or rest-server repo given as `RESTIC_OFFSITE_REPO` gives the
+  defaults of its questions. An answer that no question of the run takes (a
+  step this mode skips, a thing in place already) is named in the plan and,
+  before the steps, on stderr. The server and topic of ntfy are no answer: the answers path
+  keeps ntfy or turns it off (a server is set up on a terminal, or in
+  NTFY_CREDS_FILE). Without a terminal it needs `--yes`: without it, init
+  prints the plan of these answers (each decision with its source: answers,
+  flag, default or current) and exits 64; on a terminal it shows the plan and
+  asks once. The plan runs first in any case: an answer it needs and does not
+  have (64), or a stop it foresees, ends init before any step changes
+  anything.
+  `--answers -` with `--dr-key-stdin` is 64 (one stdin). `--json` gives one
+  object at the end (status, ok, engine, exit, failures), the plan as text
+  on stderr; a plan that stops, or a run without `--yes` and without a
+  terminal, ends with the error object of its exit status (the plan as an
+  object: `pbo --json init --plan --answers FILE`). Without a local cache
+  repo and without an offsite repo init stops (78): the target step for a
+  host that has LOCAL_REPO=false, the cache step for a no to the cache repo
+  when the target is "none" (on a terminal it asks again).
+- **`pbo init --repos-only`**: the 0.6 `pbo init` by name (restic_init alone,
+  its JSON and exit codes; with `--plan` or `--dry-run` 0.6.1's plan).
 
 - **`pbo timers enable <set>` and `pbo timers disable <set>`.** A set is
   `default`, `all` (disable only) or names: `backup`, `prune`, `verify`,
@@ -194,10 +355,8 @@ disaster-recovery export. `pbo init`, `pbo setup` and the wizard work as in
   runs it in place of its own permission pass and `timers apply`
   (`--layout source`); the postinst of `pbo` and of `pbo-pve-storage` run it
   with `--layout deb --quiet`, so the package's output is the status block
-  plus any problem. On a host without a config the `pbo` package also names
-  `pbo setup`, the guided setup while `pbo init` still sets up the repos
-  only. install.sh's question about the integration mode and its offer to
-  run the setup wizard are as before.
+  plus any problem; its "Next: pbo init" on a host without a config is the
+  whole setup.
 - install.sh's closing text for a janitor enables the timer with
   `pbo timers enable default`.
 - **`pbo integrate enable` is prepare, then register**, after one preflight
@@ -224,11 +383,47 @@ disaster-recovery export. `pbo init`, `pbo setup` and the wizard work as in
   its own copy to `/root/pbo-dr-key.txt` (which left out the cache repo, the
   SSH key and the host keys). Every hint to export the key names `pbo key
   export --to FILE` too.
-- **`pbo setup` writes RESTIC_SFTP_COMMAND with `-i` when more than one of
+- **`pbo init` writes RESTIC_SFTP_COMMAND with `-i` when more than one of
   ssh's default keys exists**, even on port 22 with a host key ssh has
   recorded: the command is then the only record of which key logs in (`pbo
   key export` exports that one; on a Proxmox node `id_rsa` is the cluster's
   root key).
+- **`pbo setup` is an alias of `pbo init`**, its flags and `--dry-run` (the
+  plan) included: `pbo --dry-run setup` is no longer refused (64). The one
+  difference: `pbo setup` without a terminal on stdin and without answers is
+  refused with 64, and nothing is read, mapped or written. 0.6 read the
+  answers of its questions from stdin, one per line; the questions have a new
+  order, so such answers would land on the wrong ones. The message names
+  `pbo init --answers FILE --yes` and the KEY=value format.
+- **`pbo init` without a terminal**, or with `--json` (`pbo job start init`,
+  the janitor, scripts): the 0.6 init of the repos alone, its JSON (status,
+  ok, engine) and exit codes (75 during a cache move, 78 without a readable
+  key), plus one line on stderr naming what is not set up yet (the offsite
+  target, the DR key, the timers), never on stdout. On a janitor `pbo init`
+  stays the repo alone and says which steps do not apply there; answers are
+  refused there (64).
+- **`pbo --dry-run init` is the plan of every step** (above); the plan of
+  the repos alone, 0.6.1's, is `pbo --dry-run init --repos-only`. Its JSON
+  only gains fields.
+- **The steps of the guide, from the 0.6 wizard**: the order above; a failed
+  SFTP login stops init there (69, "fix the server side and run pbo init
+  again"), with neither the repo nor its command written, where the wizard
+  went on without a verified connection; a DR key that does not open the
+  target's repo stops it with 78 (was 1); a cache move that fails stops it
+  with its status; the ntfy server and topic are read without echo. Every
+  question goes through one function with its answer key, and the end of the
+  input stops the guide on a terminal as in 0.6.1 (64). The menu's Setup runs
+  `pbo init`.
+- **install.sh asks nothing about the integration mode**: the mode is chosen
+  in init's integration step, the one place for it (`--integration` still
+  installs the files of a mode). On a terminal its offer at the end is "Run
+  pbo init now? [Y/n]", which runs `pbo init`; its closing texts name `pbo
+  init`, and the timers by hand with `pbo timers enable`. Installing never
+  enables a timer and never touches the integration, as before. The .deb's
+  postinst no longer points a new host at `pbo setup`.
+- Texts that named `pbo setup` as the way to set up (the permission check,
+  `pbo key export`, `pbo integrate`, the generated example config) name `pbo
+  init`.
 - The test suite runs no restic that keeps a cache in the invoking user's
   `~/.cache/restic` (each one points RESTIC_CACHE_DIR into its run
   directory), and tests/all.sh fails a run that leaves a new entry there.
@@ -243,11 +438,12 @@ disaster-recovery export. `pbo init`, `pbo setup` and the wizard work as in
 - **A host set up before 0.7 sees no difference.** Its CACHE_DIR exists, so
   no command makes one; without `init_completed_at` doctor reports a guest
   without a snapshot as a FAIL, exactly as in 0.6.2.
-- Every JSON field, exit code and flag of 0.6.2. `pbo init`, `pbo --dry-run
-  init`, `pbo setup` and `timers apply` behave as before (the dry run's plan
-  adds that CACHE_DIR would be made first, where that is so). `integrate
-  status|enable|disable` only gain fields, and enable makes the same changes
-  as before (plus the stamp), in the new order.
+- Every JSON field and exit code of 0.6.2: objects only gain fields (the
+  plan of `pbo --dry-run --json init` among them). `timers apply` behaves as
+  before. `integrate status|enable|disable` only gain fields, and enable
+  makes the same changes as before (plus the stamp), in the new order.
+- `restic_init` is its own function still: backup, batch and backup-host run
+  it as before.
 - Installing or upgrading never enables or disables a timer and never
   touches the Proxmox integration.
 

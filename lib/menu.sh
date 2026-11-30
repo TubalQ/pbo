@@ -111,6 +111,10 @@ _cfg_change_local() {
         fi
         ops+=(set "$k" "$v")
     done
+    # a plan (`pbo init --plan`, lib/init.sh): the change is listed, nothing is
+    # written; the values this shell holds follow it, so the steps after it
+    # plan with them
+    if (( ${INIT_PLAN:-0} )); then _init_plan_cfg "${ops[@]}"; return 0; fi
     declare -ga CFGH=()
     _cfg_write "${ops[@]}" || rc=$?
     if (( rc )); then printf 'pbo: config: %s\n' "$CFGW_ERR" >&2; return 1; fi
@@ -386,18 +390,21 @@ menu_status() {
     esac
 }
 
-# --- SETUP WIZARD: prompts and checks (unit-tested in tests/menu.sh) ---
-# `pbo setup` is safe to run again (ADR 0009, "Wizard"): every default is the
-# effective config, Enter keeps it, an offsite repo is shown and kept unless
-# the operator chooses to change it, and a value the operator keeps is not
-# written again. Config changes go through the writer (_cfg_set, and `pbo
-# config set CACHE_DIR` for the cache move); the files of its own the wizard
-# writes (the DR key, a rest-server password, RESTIC_ENV_FILE, the pinned host
-# keys) go through _setup_write_file. Every question reads through
-# _setup_read (yes/no, a value, a choice, a secret), in this shell: the end of
-# the input stops the wizard there (_setup_eof, exit 64). An answer nobody
-# gave is never taken as the default, and nothing after that question is
-# written.
+# --- SETUP: prompts and checks (unit-tested in tests/menu.sh) ---
+# `pbo init` (the guide, lib/init.sh; `pbo setup` is its alias) is safe to
+# run again (ADR 0009, "Wizard"): every default is the effective config,
+# Enter keeps it, an offsite repo is shown and kept unless the operator
+# chooses to change it, and a value the operator keeps is not written again.
+# Config changes go through the writer (_cfg_set, and `pbo config set
+# CACHE_DIR` for the cache move); the files of its own the guide writes (the
+# DR key, a rest-server password, RESTIC_ENV_FILE, the pinned host keys) go
+# through _setup_write_file. Every question reads through _setup_read (yes/no,
+# a value, a choice, a secret), in this shell, with a stable answer key (a
+# schema key or an INIT_* name, the table in lib/init.sh): the answers path of
+# init answers it from a file or a flag (_init_answer), a terminal from the
+# operator. On a terminal the end of the input stops the guide there
+# (_setup_eof, exit 64): an answer nobody gave is never taken as the default,
+# and nothing after that question is written.
 
 SETUP_EOF=0 SETUP_FIX_PARENTS=0 SETUP_PARENTS_HINT=0 SETUP_RERUN=0 SETUP_STEP='' SETUP_RC=0
 SETUP_FAILS=()
@@ -416,88 +423,160 @@ _ask_r() {
     return "$rc"
 }
 
-# _setup_eof PROMPT: the input ended at PROMPT. The wizard stops here with 64
+# _setup_eof PROMPT: the input ended at PROMPT. The guide stops here with 64
 # (a usage error: the answers were short), in this shell: a default is never
-# taken for an answer nobody gave, so a script piping too few answers cannot
-# set up a host with defaults it did not choose. What earlier questions wrote
-# stays (each step writes as it goes), nothing after PROMPT is changed.
+# taken for an answer nobody gave. What earlier questions wrote stays (each
+# step writes as it goes), nothing after PROMPT is changed.
 _setup_eof() {
-    printf '\n  %sThe input ended at the question "%s": setup stops in the %s step (exit 64).%s\n' \
+    printf '\n  %sThe input ended at the question "%s": init stops in the %s step (exit 64).%s\n' \
         "$C_R" "$1" "${SETUP_STEP:-first}" "$C_0"
-    printf '  What the answers before it set is written; nothing after this question was changed. Run pbo setup again to go on.\n'
+    printf '  What the answers before it set is written; nothing after this question was changed. Run pbo init again to go on.\n'
+    PBO_ERROR_LOGGED=1
     exit "${EX_USAGE:-64}"
 }
 
-# _setup_read PROMPT [DEFAULT] → _A (as _ask_r): the end of the input stops
-# the wizard (_setup_eof). A last line without a newline is still an answer:
-# the question after it stops.
-_setup_read() {
-    (( ! SETUP_EOF )) || _setup_eof "$1"
-    if ! _ask_r "$1" "${2:-}"; then
-        [[ -n "$_A_RAW" ]] || _setup_eof "$1"
-        SETUP_EOF=1
-    fi
+# _setup_interactive: the questions are read from the operator (the guide on a
+# terminal); 1 on the answers path and in a plan (lib/init.sh), where every
+# question takes its answer or its default and none is asked again.
+_setup_interactive() { (( ${INIT_INTERACTIVE:-1} )); }
+
+# _setup_given KEY...: the answers (a file or a flag) give one of the KEYs
+_setup_given() { declare -F _init_given >/dev/null && _init_given "$@"; }
+
+# _setup_plan_pending WHY: in a plan (lib/init.sh) the target step only plans
+# a file that restic needs to reach the new offsite target (WHY names it: a
+# host key it would pin, an SSH key pair, the rest-server password file,
+# RESTIC_ENV_FILE). A probe now would fail for want of it (or, with
+# accept-new, record a host key), so the plan's probes leave that target out
+# (INIT_PLAN_PENDING) and init checks it when it runs, after the file is
+# written. Nothing outside a plan.
+_setup_plan_pending() {
+    (( ${INIT_PLAN:-0} )) || return 0
+    [[ -n "${INIT_PLAN_PENDING:-}" ]] || INIT_PLAN_PENDING="$1"
     return 0
 }
 
-# _setup_askpw PROMPT → _A: a secret, read without echo (as _setup_read).
-_setup_askpw() {
-    local a rc=0
-    (( ! SETUP_EOF )) || _setup_eof "$1"
-    read -r -s -p "$1: " a || rc=1
-    echo >&2
-    if (( rc )); then [[ -n "$a" ]] || _setup_eof "$1"; SETUP_EOF=1; fi
-    _A="$a"
+# _setup_read [-s] KEY PROMPT [DEFAULT] → _A (the answer, DEFAULT for an empty
+# one), _A_RAW (as given), _A_SRC (typed, answers ..., flag ..., default or
+# current): THE question of the guide. KEY is the question's stable answer key
+# (a schema key or an INIT_* name: lib/init.sh). The answers path and a plan
+# take it from the answers or the default (_init_answer); on a terminal it is
+# read here, -s without echo (a secret), and the end of the input stops the
+# guide (_setup_eof). A last line without a newline is still an answer: the
+# question after it stops.
+_setup_read() {
+    local sec=0 a rc=0
+    if [[ "$1" == -s ]]; then sec=1; shift; fi
+    local key="$1" p="$2" d="${3:-}"
+    _A_SRC=typed
+    if declare -F _init_answer >/dev/null && _init_answer "$key" "$p" "$d" "$sec"; then return 0; fi
+    (( ! SETUP_EOF )) || _setup_eof "$p"
+    if (( sec )); then
+        read -r -s -p "$p: " a || rc=1
+        echo >&2
+    else
+        read -r -p "$p${d:+ [$d]}: " a || rc=1
+    fi
+    if (( rc )); then [[ -n "$a" ]] || _setup_eof "$p"; SETUP_EOF=1; fi
+    _A_RAW="$a" _A="${a:-$d}"
+    declare -F _init_decided >/dev/null && _init_decided "$key" "$_A" typed "$sec"
+    return 0
 }
 
-# _setup_pick PROMPT DEFAULT LABEL... → _PI: a numbered list of the labels,
-# then the chosen 1-based index (Enter: DEFAULT). Returns 1 on an answer that
-# is no choice. The wizard's _pick_index: it reads in this shell, so the end of
-# the input stops the wizard instead of choosing the default.
+# _setup_askpw KEY PROMPT → _A: a secret, read without echo (as _setup_read).
+_setup_askpw() { _setup_read -s "$1" "$2" ""; }
+
+# _setup_noanswer KEY PROMPT WHY: a question without a usable answer where none
+# can be asked (the answers path, a plan): a plan lists it (it needs an answer)
+# and returns 2; the answers path stops: 78 for an answer it refuses, 64 when
+# the answers give none (the default does not do).
+_setup_noanswer() {
+    if (( ${INIT_PLAN:-0} )); then
+        INIT_STEP_ASK=1
+        declare -F _init_row >/dev/null && _init_row ask "$1: $3 (needs an answer)"
+        return 2
+    fi
+    case "${_A_SRC:-}" in
+        answers*|flag*) PBO_ERROR_LOGGED=1; die "${EX_CONFIG:-78}" "init: $1 ($_A_SRC): $3; nothing after the $SETUP_STEP step was changed" ;;
+    esac
+    PBO_ERROR_LOGGED=1
+    die "${EX_USAGE:-64}" "init: no usable answer for $1 ('$2'): $3; give one in the answers ($1=...) or with --set $1=...; nothing after the $SETUP_STEP step was changed"
+}
+
+# _setup_pick KEY PROMPT DEFAULT NAME|LABEL... → _PI: a numbered list of the
+# labels, then the chosen 1-based index (Enter: DEFAULT). An answer is the
+# number or the NAME (the answers give names). Returns 1 on an answer that is
+# no choice. It reads in this shell, so the end of the input stops the guide
+# instead of choosing the default.
 _setup_pick() {
-    local prompt="$1" def="$2" i=1 lbl
-    shift 2
-    for lbl in "$@"; do printf '    %s[%d]%s %s\n' "$C_B" "$i" "$C_0" "$lbl"; i=$((i+1)); done
-    _setup_read "$prompt" "$def"
+    local key="$1" prompt="$2" def="$3" i=1 lbl
+    local -a names=()
+    shift 3
+    for lbl in "$@"; do
+        names+=("${lbl%%|*}")
+        printf '    %s[%d]%s %s\n' "$C_B" "$i" "$C_0" "${lbl#*|}"; i=$((i+1))
+    done
+    _setup_read "$key" "$prompt" "$def"
     _PI="$_A"
-    [[ "$_PI" =~ ^[0-9]+$ ]] && (( 10#$_PI >= 1 && 10#$_PI <= $# ))
+    if [[ ! "$_PI" =~ ^[0-9]+$ ]]; then
+        for i in "${!names[@]}"; do [[ "${_PI,,}" == "${names[i]}" ]] && { _PI=$((i+1)); break; }; done
+    fi
+    [[ "$_PI" =~ ^[0-9]+$ ]] && (( 10#$_PI >= 1 && 10#$_PI <= $# )) || return 1
+    # the decision by its name (a plan lists it so)
+    declare -F _init_decided_name >/dev/null && _init_decided_name "$key" "${names[10#$_PI-1]}"
+    return 0
 }
 
-# _setup_yn PROMPT DEFAULT(y|n): yes or no.
-_setup_yn() { _setup_read "$1 (y/n)" "${2:-n}"; [[ "$_A" == [yYjJ]* ]]; }
+# _setup_yn KEY[=VALUE] PROMPT DEFAULT(y|n): yes or no. An answer y/yes or
+# true (a schema bool) is yes. KEY=VALUE: the answer of the source is the
+# schema key's value, and yes means it is VALUE (BACKUP_ORDER=auto). An empty
+# answer there (KEY= in the answers: the step's default) is no value: the
+# default y/n decides, as on Enter.
+_setup_yn() {
+    local key="${1%%=*}" want=''
+    [[ "$1" != *=* ]] || want="${1#*=}"
+    _setup_read "$key" "$2 (y/n)" "${3:-n}"
+    if [[ -n "$want" ]] && [[ "$_A_SRC" == answers* || "$_A_SRC" == flag* ]] && [[ -n "$(_init_given_value "$key")" ]]; then
+        [[ "$_A" == "$want" ]]; return
+    fi
+    [[ "$_A" == [yYjJ]* || "${_A,,}" == true ]]
+}
 
-# _setup_ask PROMPT DEFAULT CHECK → _SV: ask until `CHECK ANSWER` accepts it
-# (it prints why not).
+# _setup_ask KEY PROMPT DEFAULT CHECK → _SV: ask until `CHECK ANSWER` accepts it
+# (it prints why not). Without a terminal there is no second try
+# (_setup_noanswer).
 _setup_ask() {
-    local p="$1" d="$2" chk="$3" msg
+    local key="$1" p="$2" d="$3" chk="$4" msg
     while true; do
-        _setup_read "$p" "$d"
+        _setup_read "$key" "$p" "$d"
         if msg="$("$chk" "$_A")"; then _SV="$_A"; return 0; fi
+        _setup_interactive || { _setup_noanswer "$key" "$p" "$msg"; return; }
         printf '  %s%s: try again%s\n' "$C_Y" "$msg" "$C_0"
     done
 }
 
-# _setup_ask_keep PROMPT CURRENT CHECK → _SV: as _setup_ask for a secret:
-# CURRENT is not shown, Enter keeps it.
+# _setup_ask_keep KEY PROMPT CURRENT CHECK → _SV: as _setup_ask for a secret:
+# read without echo, CURRENT is not shown, Enter keeps it.
 _setup_ask_keep() {
-    local p="$1" cur="$2" chk="$3" msg
-    [[ -z "$cur" ]] || p+=" (Enter keeps the current one)"
+    local key="$1" p="$2" cur="$3" chk="$4" msg
+    [[ -z "$cur" ]] || p+=" (not shown; Enter keeps the current one)"
     while true; do
-        _setup_read "$p" ""
+        _setup_read -s "$key" "$p" ""
         [[ -n "$_A" ]] || _A="$cur"
         if msg="$("$chk" "$_A")"; then _SV="$_A"; return 0; fi
+        _setup_interactive || { _setup_noanswer "$key" "$p" "$msg"; return; }
         printf '  %s%s: try again%s\n' "$C_Y" "$msg" "$C_0"
     done
 }
 
 # _setup_ask_key KEY PROMPT [DEFAULT] → _SV: a value the schema accepts for KEY
-# (type, bounds, enum values: _cs_validate), asked until it is one. DEFAULT:
-# KEY's effective value.
+# (type, bounds, enum values: _cs_validate), asked until it is one; KEY is the
+# answer key too. DEFAULT: KEY's effective value.
 _setup_ask_key() {
     local k="$1" p="$2" d
     if (( $# >= 3 )); then d="$3"; else d="${!k-}"; fi
     _SETUP_K="$k"
-    _setup_ask "$p" "$d" _setup_chk_key
+    _setup_ask "$k" "$p" "$d" _setup_chk_key
 }
 _setup_chk_key() { _cs_validate "$_SETUP_K" "$1"; }
 _setup_chk_key_set() { [[ -n "$1" ]] || { printf 'a value, please'; return 1; }; _cs_validate "$_SETUP_K" "$1"; }
@@ -606,14 +685,25 @@ _setup_rerun_check() {
     [[ -n "${RESTIC_CACHE_REPO:-}" && -e "$RESTIC_CACHE_REPO/config" ]]
 }
 
-# _setup_pbo ARGS...: run pbo (no input: the wizard's own stdin carries the
+# _setup_pbo ARGS...: run pbo (no input: the guide's own stdin carries the
 # answers), its output indented as it comes and kept in _SETUP_OUT; pbo's
-# exit status.
+# exit status. In a plan (lib/init.sh) nothing runs: a change is listed with
+# its command, a --dry-run (only shown to the operator) is left out. The
+# child does not hold init's lock (INIT_LOCK_FD): one that outlived init would
+# keep a second init out.
 _setup_pbo() {
     local l
     _SETUP_OUT=''
-    while IFS= read -r l; do printf '    %s\n' "$l"; _SETUP_OUT+="$l"$'\n'; done < <("$PBO_BIN" "$@" </dev/null 2>&1)
+    if (( ${INIT_PLAN:-0} )); then
+        [[ "${1:-}" == --dry-run ]] || _init_row run "pbo $*" "pbo $*"
+        return 0
+    fi
+    while IFS= read -r l; do printf '    %s\n' "$l"; _SETUP_OUT+="$l"$'\n'; done < <(_setup_pbo_run "$@" </dev/null 2>&1)
     wait "$!"
+}
+# _setup_pbo_run ARGS...: pbo itself, without init's lock fd
+_setup_pbo_run() {
+    if [[ "${INIT_LOCK_FD:-}" =~ ^[0-9]+$ ]]; then ( exec {INIT_LOCK_FD}>&-; exec "$PBO_BIN" "$@" ); else "$PBO_BIN" "$@"; fi
 }
 
 # _setup_refresh: the effective values of every key that is not a secret, as a
@@ -625,7 +715,8 @@ _setup_pbo() {
 # the move really changed (CACHE_DIR, a path that follows it) holds no login.
 _setup_refresh() {
     local out k v
-    out="$("$PBO_BIN" --json config list --all </dev/null 2>/dev/null)" || return 1
+    (( ! ${INIT_PLAN:-0} )) || return 0   # a plan ran nothing: the shell holds what it planned
+    out="$(_setup_pbo_run --json config list --all </dev/null 2>/dev/null)" || return 1
     while IFS=$'\x1f' read -r -d $'\x1e' k v; do
         [[ "$k" =~ ^[A-Z][A-Z0-9_]*$ ]] || continue
         [[ "$v" == *'***'* && -n "${!k-}" && "$(_mask_url "${!k}")" == "$v" ]] && continue
@@ -638,9 +729,15 @@ _setup_refresh() {
 # atomically: a temp file in FILE's directory (the directory created 0700 when
 # missing) with MODE, `CHECK TEMP` run on it first (it prints why not; nothing
 # is replaced then), then renamed over FILE. A symlink or anything but a
-# regular file at FILE is refused: root would write where it points.
+# regular file at FILE is refused: root would write where it points. In a
+# plan (lib/init.sh) the file is listed and nothing is written.
 _setup_write_file() {
     local f="$1" mode="$2" chk="${3:-}" d tmp msg
+    if (( ${INIT_PLAN:-0} )); then
+        cat >/dev/null
+        if [[ -e "$f" ]]; then _init_row change "$f (mode $mode)"; else _init_row create "$f (mode $mode)"; fi
+        return 0
+    fi
     [[ "$f" == /* ]] || { printf 'pbo: %s is not an absolute path, not written\n' "$f" >&2; return 1; }
     if [[ -L "$f" ]] || [[ -e "$f" && ! -f "$f" ]]; then printf 'pbo: %s is a symlink or not a regular file, not written\n' "$f" >&2; return 1; fi
     d="$(dirname -- "$f")"
@@ -784,12 +881,25 @@ _setup_cache_step() {
             "$C_Y" "$(_hsize "$rootsz")" "$(_hsize "$big")" "$C_0"
     fi
     [[ "${LOCAL_REPO:-true}" == true ]] && lr=y
-    if _setup_yn "Keep a local cache repo (fast local restores; needs room for a copy of the backups)?" "$lr"; then
-        _setup_set LOCAL_REPO true || return 1
-    else
-        _setup_set LOCAL_REPO false || return 1
-        printf '  Offsite only: CACHE_DIR holds a dump only while it is uploaded.\n'
-    fi
+    while true; do
+        if _setup_yn LOCAL_REPO "Keep a local cache repo (fast local restores; needs room for a copy of the backups)?" "$lr"; then
+            _setup_set LOCAL_REPO true || return 1
+            break
+        fi
+        if [[ "${OFFSITE_ENABLED:-true}" == true && -n "${RESTIC_OFFSITE_REPO:-}" ]]; then
+            _setup_set LOCAL_REPO false || return 1
+            printf '  Offsite only: CACHE_DIR holds a dump only while it is uploaded.\n'
+            break
+        fi
+        # no offsite repo (the target step chose none): the cache repo is the
+        # only place backups go, so a no is refused before it is written
+        if ! _setup_interactive; then
+            INIT_STOP_MSG="no local cache repo and no offsite repo: there is nothing to back up into; LOCAL_REPO was not changed"
+            printf '  %s%s.%s\n' "$C_R" "$INIT_STOP_MSG" "$C_0"
+            return "${EX_CONFIG:-78}"
+        fi
+        printf '  %sNo offsite repo is set up: without the local cache repo there is nothing to back up into. Keep it, or set up an offsite target first (pbo init again).%s\n' "$C_Y" "$C_0"
+    done
     cur="${CACHE_DIR:-}"
     while [[ "$cur" == */ && "$cur" != / ]]; do cur="${cur%/}"; done
     sug="$(_setup_cache_suggest "$rows" "$cur")"
@@ -811,13 +921,15 @@ _setup_cache_step() {
 # gets it too (SETUP_FIX_PARENTS) only once the move with it went through. The
 # same path writes nothing: a re-run never pins a default, and a CACHE_DIR the
 # cluster-shared file sets is not overridden on this node for good (pbo config
-# set CACHE_DIR with the same path moves nothing anyway).
+# set CACHE_DIR with the same path moves nothing anyway). Without a terminal a
+# change the dry run refuses stops the step with its status, and a move that
+# fails stops it too (75 while another move holds the cache).
 _setup_cache_dir() {
     local cur="$1" def="$2" p rc again=0
     local -a fp=()
     while true; do
         if (( ! again )); then
-            _setup_ask "Cache directory (CACHE_DIR)" "$def" _setup_chk_abs || return 1
+            _setup_ask CACHE_DIR "Cache directory (CACHE_DIR)" "$def" _setup_chk_abs || return 1
             p="$_SV"; while [[ "$p" == */ && "$p" != / ]]; do p="${p%/}"; done
         fi
         again=0
@@ -825,20 +937,24 @@ _setup_cache_dir() {
             printf '  CACHE_DIR stays %s.\n' "$cur"
             return 0
         fi
+        # a plan: the change and its command; the shell follows it
+        if (( ${INIT_PLAN:-0} )); then _init_plan_cache_dir "$cur" "$p"; return 0; fi
         printf '  %sWhat changing CACHE_DIR to %s does (dry run, nothing changed yet):%s\n' "$C_B" "$p" "$C_0"
         _setup_pbo --dry-run config set CACHE_DIR "$p" --yes "${fp[@]+"${fp[@]}"}"; rc=$?
         if (( ${#fp[@]} == 0 )) && [[ "$_SETUP_OUT" == *--fix-parents* ]]; then
-            if _setup_yn "A directory above $p does not let an unprivileged CT through. Add a traverse-only ACL entry there (--fix-parents)?" y; then
+            if _setup_yn INIT_CACHE_FIX_PARENTS "A directory above $p does not let an unprivileged CT through. Add a traverse-only ACL entry there (--fix-parents)?" y; then
                 fp=(--fix-parents); again=1; continue
             fi
         fi
         if (( rc != 0 )); then
             printf '  %spbo would not change CACHE_DIR to %s (see above).%s\n' "$C_Y" "$p" "$C_0"
-            if _setup_yn "Choose another directory?" y; then fp=(); continue; fi
+            _setup_interactive || return "$rc"
+            if _setup_yn INIT_CACHE_RETRY "Choose another directory?" y; then fp=(); continue; fi
             printf '  CACHE_DIR stays %s.\n' "$cur"; return 0
         fi
-        if ! _setup_yn "Change CACHE_DIR to $p as shown?" y; then printf '  CACHE_DIR stays %s.\n' "$cur"; return 0; fi
-        if _setup_pbo config set CACHE_DIR "$p" --yes "${fp[@]+"${fp[@]}"}"; then
+        if ! _setup_yn INIT_CACHE_MOVE "Change CACHE_DIR to $p as shown?" y; then printf '  CACHE_DIR stays %s.\n' "$cur"; return 0; fi
+        rc=0
+        if _setup_pbo config set CACHE_DIR "$p" --yes "${fp[@]+"${fp[@]}"}" || { rc=$?; false; }; then
             # (an empty cache: the permission table may name a parent the
             # dry run did not check; doctor --fix offers it at the end)
             (( ${#fp[@]} )) || [[ "$_SETUP_OUT" != *--fix-parents* ]] || SETUP_PARENTS_HINT=1
@@ -850,7 +966,7 @@ _setup_cache_dir() {
             printf "  %sCACHE_DIR was not changed, or the move did not finish (see above: 'pbo config set CACHE_DIR %s --resume' or --abort).%s\n" "$C_Y" "$p" "$C_0"
         fi
         _setup_refresh
-        return 0
+        return "$rc"
     done
 }
 
@@ -1062,28 +1178,45 @@ _setup_repo_describe() {
 # _setup_offsite_step: the offsite target. A configured repo is shown and kept
 # (the next steps skipped) unless the operator chooses to change it; then the
 # type of target: SFTP, rest-server, a local or mounted directory, another
-# restic backend, or (with a local cache repo) none.
+# restic backend, or (with a local cache repo) none. The answers path: keep
+# unless the answers give a key of this step; the kind of target they name
+# (INIT_SFTP_HOST, INIT_REST_URL, RESTIC_OFFSITE_REPO) is then the default
+# type, else the configured one, whose values stay the defaults (a
+# RESTIC_CACERT or OFFSITE_APPEND_ONLY alone changes just that).
 _setup_offsite_step() {
     printf '\n%s— Offsite target —%s\n' "$C_B" "$C_0"
-    local cur="${RESTIC_OFFSITE_REPO:-}" kind def=1
+    local cur="${RESTIC_OFFSITE_REPO:-}" kind def=1 tdef=1 given=''
     local -a labels=()
     kind="$(_setup_repo_kind "$cur")"
+    if _setup_given INIT_TARGET_TYPE RESTIC_OFFSITE_REPO INIT_SFTP_HOST INIT_SFTP_PORT INIT_SFTP_USER INIT_SFTP_KEY INIT_SFTP_PATH \
+         INIT_REST_URL RESTIC_REST_USERNAME RESTIC_REST_PASSWORD_FILE INIT_REST_PASS_FILE RESTIC_CACERT OFFSITE_APPEND_ONLY \
+         STORAGE_BOX_SNAPSHOTS_CONFIRMED RESTIC_ENV_FILE INIT_ENV_FILE; then
+        tdef=2
+        if _setup_given INIT_SFTP_HOST; then given=sftp
+        elif _setup_given INIT_REST_URL; then given=rest
+        elif _setup_given RESTIC_OFFSITE_REPO; then given="$(_setup_repo_kind "$(_init_given_value RESTIC_OFFSITE_REPO)")"; fi
+    fi
     if [[ -n "$cur" ]]; then
         printf '  Configured: %s\n' "$(_setup_repo_describe)"
         [[ "${OFFSITE_ENABLED:-true}" == true ]] || printf '  %s(OFFSITE_ENABLED=false: nothing is copied there now)%s\n' "$C_Y" "$C_0"
-        _setup_pick "Offsite" 1 "keep it (the offsite steps are skipped)" "change the target" || _PI=1
-        if [[ "$_PI" == 1 ]]; then printf '  Keeping the offsite repo.\n'; return 0; fi
+        _setup_pick INIT_TARGET "Offsite" "$tdef" "keep|keep it (the offsite steps are skipped)" "change|change the target" || _PI=1
+        if [[ "$_PI" == 1 ]]; then
+            printf '  Keeping the offsite repo.\n'
+            declare -F _init_row >/dev/null && (( ${INIT_PLAN:-0} )) && _init_row keep "$(_setup_repo_describe)"
+            return 0
+        fi
     elif [[ "${OFFSITE_ENABLED:-true}" != true ]]; then
         printf '  None (OFFSITE_ENABLED=false: the local cache repo only).\n'
     fi
-    labels=("SFTP server (any host; the port, user and key you choose)"
-            "rest-server (restic's REST server, optionally append-only)"
-            "a local or mounted directory (a second disk, an NFS share)"
-            "another restic backend (s3:, b2:, azure:, gs:, swift:, rclone:)")
-    [[ "${LOCAL_REPO:-true}" == true ]] && labels+=("none: the local cache repo only")
-    case "$kind" in rest) def=2 ;; dir) def=3 ;; other) def=4 ;; esac
-    [[ -n "$cur" || "${OFFSITE_ENABLED:-true}" == true || "${LOCAL_REPO:-true}" != true ]] || def=5
-    if ! _setup_pick "Type of target" "$def" "${labels[@]}"; then
+    labels=("sftp|SFTP server (any host; the port, user and key you choose)"
+            "rest|rest-server (restic's REST server, optionally append-only)"
+            "dir|a local or mounted directory (a second disk, an NFS share)"
+            "other|another restic backend (s3:, b2:, azure:, gs:, swift:, rclone:)")
+    [[ "${LOCAL_REPO:-true}" == true ]] && labels+=("none|none: the local cache repo only")
+    case "${given:-$kind}" in rest) def=2 ;; dir) def=3 ;; other) def=4 ;; esac
+    [[ -n "$given" || -n "$cur" || "${OFFSITE_ENABLED:-true}" == true || "${LOCAL_REPO:-true}" != true ]] || def=5
+    if ! _setup_pick INIT_TARGET_TYPE "Type of target" "$def" "${labels[@]}"; then
+        _setup_interactive || { _setup_noanswer INIT_TARGET_TYPE "Type of target" "'$_A' is no type of target here (sftp, rest, dir, other$( [[ "${LOCAL_REPO:-true}" == true ]] && printf ', none'))"; return; }
         printf '  %sNo such choice: the offsite target is unchanged.%s\n' "$C_Y" "$C_0"; return 0
     fi
     case "$((10#$_PI))" in
@@ -1105,7 +1238,7 @@ _setup_offsite_confirm() {
     [[ -n "$cur" && "$1" != "$cur" && "$1" != "$bare" ]] || return 0
     printf '  The offsite repo changes: %s -> %s\n' "$(_mask_url "$cur")" "$(_mask_url "$1")"
     printf '  %spbo moves no snapshot: the ones in the old repo stay there.%s\n' "$C_D" "$C_0"
-    _setup_yn "Use the new repo?" y && return 0
+    _setup_yn INIT_REPLACE_REPO "Use the new repo?" y && return 0
     printf '  Kept %s.\n' "$(_mask_url "$cur")"
     return 1
 }
@@ -1128,13 +1261,27 @@ _setup_prev_unsets() {
 # and the question about its snapshots (STORAGE_BOX_SNAPSHOTS_CONFIRMED). The
 # other ssh options of the configured command (_SP_EXTRA) stay in the command
 # as long as the host stays: a ProxyJump or an -F config the wizard does not
-# ask about must not vanish because the operator pressed Enter.
+# ask about must not vanish because the operator pressed Enter. An SFTP repo
+# the answers give (RESTIC_OFFSITE_REPO) is the source of the defaults
+# instead; the configured command's port, key and options stay only while its
+# host is the same.
 _setup_offsite_sftp() {
-    local kind="$1" host port user key path repo sb=0 dport=22 duser='' sc=n kh
-    local -a extra=()
+    local kind="$1" host port user key path repo sb=0 dport=22 duser='' sc=n kh g ch='' cport='' ckey=''
+    local -a extra=() cextra=()
     _SP_USER='' _SP_HOST='' _SP_PORT='' _SP_KEY='' _SP_KH='' _SP_PATH='' _SP_LABEL='' _SP_EXTRA=()
     [[ "$kind" == sftp ]] && _setup_sftp_parse "$RESTIC_OFFSITE_REPO" "${RESTIC_SFTP_COMMAND:-}"
-    _setup_ask "SFTP server (host name, IPv4 or IPv6 address)" "$_SP_HOST" _setup_chk_host || return 1
+    g="$(_setup_given RESTIC_OFFSITE_REPO && _init_given_value RESTIC_OFFSITE_REPO)"
+    if [[ "$(_setup_repo_kind "$g")" == sftp ]]; then
+        ch="$_SP_HOST" cport="$_SP_PORT" ckey="$_SP_KEY" cextra=("${_SP_EXTRA[@]+"${_SP_EXTRA[@]}"}")
+        _setup_sftp_parse "$g" ''
+        if [[ -n "$ch" && "$_SP_HOST" == "$ch" ]]; then
+            [[ -n "$_SP_PORT" ]] || _SP_PORT="$cport"
+            _SP_KEY="$ckey" _SP_EXTRA=("${cextra[@]+"${cextra[@]}"}")
+        fi
+        # the answer is taken: its values are the defaults of the questions below
+        declare -F _init_consumed >/dev/null && _init_consumed RESTIC_OFFSITE_REPO
+    fi
+    _setup_ask INIT_SFTP_HOST "SFTP server (host name, IPv4 or IPv6 address)" "$_SP_HOST" _setup_chk_host || return 1
     host="$(_setup_unbracket "$_SV")"
     if (( ${#_SP_EXTRA[@]} )); then
         if [[ "$host" == "$_SP_HOST" ]]; then
@@ -1149,21 +1296,24 @@ _setup_offsite_sftp() {
         printf '  %sA Storage Box: port 23, the user is the (sub-)account, the path is relative (the box is chrooted).%s\n' "$C_D" "$C_0"
     fi
     if [[ "$host" == "$_SP_HOST" ]]; then dport="${_SP_PORT:-$dport}" duser="${_SP_USER:-$duser}"; fi
-    _setup_ask "SFTP port" "$dport" _setup_chk_port || return 1; port="$((10#$_SV))"
-    _setup_ask "SFTP user" "$duser" _setup_chk_user || return 1; user="$_SV"
-    _setup_ask "SSH key file on this host" "${_SP_KEY:-${HOME-}/.ssh/id_ed25519}" _setup_chk_abs_nb || return 1; key="$_SV"
-    _setup_ask "Repo path on the server$( (( sb )) && printf ' (relative)')" "${_SP_PATH:-pbo}" _setup_chk_rpath || return 1; path="$_SV"
+    _setup_ask INIT_SFTP_PORT "SFTP port" "$dport" _setup_chk_port || return 1; port="$((10#$_SV))"
+    _setup_ask INIT_SFTP_USER "SFTP user" "$duser" _setup_chk_user || return 1; user="$_SV"
+    _setup_ask INIT_SFTP_KEY "SSH key file on this host" "${_SP_KEY:-${HOME-}/.ssh/id_ed25519}" _setup_chk_abs_nb || return 1; key="$_SV"
+    _setup_ask INIT_SFTP_PATH "Repo path on the server$( (( sb )) && printf ' (relative)')" "${_SP_PATH:-pbo}" _setup_chk_rpath || return 1; path="$_SV"
     # restic takes an IPv6 host in brackets (the path follows a colon)
     if [[ "$host" == *:* ]]; then repo="sftp:${user}@[${host}]:${path}"; else repo="sftp:${user}@${host}:${path}"; fi
     _setup_offsite_confirm "$repo" || return 0
     _setup_sftp_key "$key" "$user" "$host" "$port" "$sb" || return 1
     _setup_sftp_pin "$host" "$port"
     kh="$_SETUP_KH"
-    _setup_sftp_test "$user" "$host" "$port" "$key" "$kh" "${extra[@]+"${extra[@]}"}"
+    # a failed login stops init here: the repo and its command are not written
+    _setup_sftp_test "$user" "$host" "$port" "$key" "$kh" "${extra[@]+"${extra[@]}"}" || return
     _SETUP_OPS=(set OFFSITE_ENABLED true set RESTIC_OFFSITE_REPO "$repo")
     # the kept options need the command even where the defaults would do
     if (( ${#extra[@]} )) || _setup_sftp_needs_cmd "$port" "$key" "$kh" "$host"; then
         _SETUP_OPS+=(set RESTIC_SFTP_COMMAND "$(_pbo_sftp_command "$user" "$host" "$port" "$key" "$kh" "${extra[@]+"${extra[@]}"}")")
+        # trust on first use: a probe would record the host key (accept-new)
+        [[ -n "$kh" ]] || _setup_plan_pending "its host key is trusted on first use (accept-new) only when init runs"
         printf '  RESTIC_SFTP_COMMAND: ssh with port %s, the key %s, %s%s.\n' "$port" "$key" \
             "$( [[ -n "$kh" ]] && printf 'the host key pinned in %s' "$kh" || printf 'the host key trusted on first use (accept-new)')" \
             "$( (( ${#extra[@]} )) && printf ', and %s' "${extra[*]}")"
@@ -1177,11 +1327,11 @@ _setup_offsite_sftp() {
     if (( sb )); then
         [[ "${STORAGE_BOX_SNAPSHOTS_CONFIRMED:-false}" == true ]] && sc=y
         printf '  %sThe snapshots the box takes itself (its snapshot plan) are the backstop against a host that deletes its backups: this host cannot remove them.%s\n' "$C_D" "$C_0"
-        if _setup_yn "Does the Storage Box take automatic snapshots?" "$sc"; then
+        if _setup_yn STORAGE_BOX_SNAPSHOTS_CONFIRMED "Does the Storage Box take automatic snapshots?" "$sc"; then
             _setup_set STORAGE_BOX_SNAPSHOTS_CONFIRMED true
         else
             _setup_set STORAGE_BOX_SNAPSHOTS_CONFIRMED false
-            printf '  %sTurn them on in the console of the provider, then run pbo setup again (doctor warns until then).%s\n' "$C_Y" "$C_0"
+            printf '  %sTurn them on in the console of the provider, then run pbo init again (doctor warns until then).%s\n' "$C_Y" "$C_0"
         fi
     fi
     return 0
@@ -1190,6 +1340,11 @@ _setup_offsite_sftp() {
 # _setup_keygen KEY TYPE: a new key pair at KEY (no passphrase: the timers use it).
 _setup_keygen() {
     local d; d="$(dirname -- "$1")"
+    if (( ${INIT_PLAN:-0} )); then
+        _init_row create "$1 (+ $1.pub): a new $2 key pair" "ssh-keygen -q -t $2 -N '' -f $1"
+        _setup_plan_pending "its SSH key $1 is only planned"
+        return 0
+    fi
     [[ -d "$d" ]] || ( umask 077; mkdir -p -- "$d" ) || return 1
     ssh-keygen -q -t "$2" -N '' -C "pbo@$(hostname -s 2>/dev/null || echo host)" -f "$1" </dev/null >/dev/null
 }
@@ -1201,15 +1356,16 @@ _setup_sftp_key() {
     printf '\n%s— SSH key —%s\n' "$C_B" "$C_0"
     if [[ ! -f "$key" ]]; then
         case "$key" in *rsa*) kt=rsa ;; *ecdsa*) kt=ecdsa ;; esac
-        if ! _setup_yn "No key at $key. Generate a new $kt key pair now?" y; then
-            printf '  %sPoint the wizard at an existing key, or generate one and run setup again.%s\n' "$C_Y" "$C_0"; return 1
+        if ! _setup_yn INIT_SFTP_KEYGEN "No key at $key. Generate a new $kt key pair now?" y; then
+            printf '  %sPoint pbo init at an existing key, or generate one and run pbo init again.%s\n' "$C_Y" "$C_0"; return 1
         fi
-        _setup_keygen "$key" "$kt" || { printf '  %sssh-keygen failed, setup stops here.%s\n' "$C_R" "$C_0"; return 1; }
+        _setup_keygen "$key" "$kt" || { printf '  %sssh-keygen failed, init stops here.%s\n' "$C_R" "$C_0"; return 1; }
         printf '  %screated %s (+ %s.pub)%s\n' "$C_G" "$key" "$key" "$C_0"
     else
         printf '  Using the existing key %s.\n' "$key"
     fi
     [[ -f "$key.pub" ]] || return 0
+    (( ! ${INIT_PLAN:-0} )) || return 0
     printf '\n  %sInstall this public key on the server, so that pbo logs in without a password:%s\n\n' "$C_B" "$C_0"
     printf '  %s%s%s\n\n' "$C_C" "$(cat -- "$key.pub")" "$C_0"
     if (( sb )); then
@@ -1220,8 +1376,9 @@ _setup_sftp_key() {
         printf '      ssh-copy-id -p %s -i %s.pub %s@%s\n' "$port" "$key" "$user" "$host"
         printf '  %sor append the line above to ~/.ssh/authorized_keys of %s on the server.%s\n' "$C_D" "$user" "$C_0"
     fi
-    # a person reads the key; scripted answers have no line for it
-    [[ ! -t 0 ]] || _pause
+    # a person reads the key; answers have no line for it
+    _setup_interactive && [[ -t 0 ]] && _pause
+    return 0
     return 0
 }
 
@@ -1239,8 +1396,15 @@ _setup_sftp_pin() {
     if [[ -s "$kh" ]] && command -v ssh-keygen >/dev/null 2>&1 && ssh-keygen -F "$hk" -f "$kh" </dev/null >/dev/null 2>&1; then
         printf '  The host key of %s is pinned in %s.\n' "$hk" "$kh"; _SETUP_KH="$kh"; return 0
     fi
-    if ! _setup_yn "Pin the server's host key (recommended: no trust on first use)?" y; then
+    if ! _setup_yn INIT_SFTP_PIN "Pin the server's host key (recommended: no trust on first use)?" y; then
         printf '  Not pinned: trust on first use (ssh accepts the key it sees first).\n'; return 0
+    fi
+    if (( ${INIT_PLAN:-0} )); then
+        # the command planned below names this file; the plan's probes leave
+        # the target out until init has written the key into it
+        _init_row change "$kh: the host key of $hk added (ssh-keyscan -p $port $host)"; _SETUP_KH="$kh"
+        _setup_plan_pending "its host key is pinned in $kh only when init runs"
+        return 0
     fi
     scan="$(ssh-keyscan -p "$port" -H "$host" </dev/null 2>/dev/null)"
     if [[ -z "$scan" ]]; then
@@ -1255,19 +1419,25 @@ _setup_sftp_pin() {
     return 0
 }
 
-# _setup_sftp_test USER HOST PORT KEY KHFILE [EXTRA...]: log in once with the sftp client,
-# before the repo is written (a failure is said and may be retried; setup goes
-# on without a verified connection on a no).
+# _setup_sftp_test USER HOST PORT KEY KHFILE [EXTRA...]: log in once with the
+# sftp client, before the repo is written. A failure may be retried on a
+# terminal; otherwise (a no, or no terminal) init stops here with 69 and
+# writes neither the repo nor its command: the server side needs fixing
+# first (INIT_STOP_MSG says so). A plan only lists the login it would try.
 _setup_sftp_test() {
     printf '\n%s— Connection test —%s\n' "$C_B" "$C_0"
+    if (( ${INIT_PLAN:-0} )); then
+        _init_row run "log in once to $2 (port $3) with the sftp client" "sftp -P $3 -i $4 $1@$2"; return 0
+    fi
     while true; do
         printf '  probing sftp://%s@%s:%s … ' "$1" "$( [[ "$2" != *:* ]] && printf '%s' "$2" || printf '[%s]' "$2")" "$3"
         if _pbo_sftp_probe "$@" </dev/null; then printf '%sOK%s\n' "$C_G" "$C_0"; return 0; fi
         printf '%sFAILED%s\n' "$C_R" "$C_0"
         printf '  The key is not accepted yet, or the host, port or key is wrong.\n'
-        if ! _setup_yn "Retry the connection?" y; then
-            printf '  %sGoing on without a verified connection: fix it before the first backup (pbo init, pbo doctor).%s\n' "$C_Y" "$C_0"
-            return 0
+        if ! _setup_interactive || ! _setup_yn INIT_SFTP_RETRY "Retry the connection?" y; then
+            INIT_STOP_MSG="the SFTP login to $2 (port $3) failed: fix the server side (the key in authorized_keys, the host, the port) and run pbo init again; the offsite repo was not written"
+            printf '  %s%s.%s\n' "$C_R" "$INIT_STOP_MSG" "$C_0"
+            return "${EX_UNAVAILABLE:-69}"
         fi
     done
 }
@@ -1276,9 +1446,16 @@ _setup_sftp_test() {
 # file (0600), a pinned certificate, and whether it is append-only (the host
 # then never forgets or prunes offsite; the janitor does).
 _setup_offsite_rest() {
-    local kind="$1" url user='' pf='' pw ca ao=n aov=false dpf
+    local kind="$1" url user='' pf='' pw ca ao=n aov=false dpf g
     local durl='' duser="${RESTIC_REST_USERNAME:-}" uuser='' dpw=''
     [[ "$kind" == rest ]] && durl="${RESTIC_OFFSITE_REPO#rest:}"
+    # a rest-server repo the answers give is the default URL (its login, if
+    # it has one, moves to the user and the password file as below)
+    g="$(_setup_given RESTIC_OFFSITE_REPO && _init_given_value RESTIC_OFFSITE_REPO)"
+    if [[ "$(_setup_repo_kind "$g")" == rest ]]; then
+        durl="${g#rest:}"
+        declare -F _init_consumed >/dev/null && _init_consumed RESTIC_OFFSITE_REPO
+    fi
     # a login written into the URL (restic's user:pass@ form) moves to the user
     # prompt and the password file: it is never shown as a default, and the
     # default passes the URL check
@@ -1289,39 +1466,53 @@ _setup_offsite_rest() {
         # restic reads the URL's login percent-decoded (%40 is @)
         if [[ "$dpw" == *%* ]]; then dpw="${dpw//\\/\\\\}"; printf -v dpw '%b' "${dpw//%/\\x}"; fi
     fi
-    _setup_ask "rest-server URL (https://<host>:<port>/<user>/<repo>)" "$durl" _setup_chk_rest_url || return 1
+    _setup_ask INIT_REST_URL "rest-server URL (https://<host>:<port>/<user>/<repo>)" "$durl" _setup_chk_rest_url || return 1
     url="$_SV"
     _setup_offsite_confirm "rest:$url" || return 0
-    _setup_ask "rest-server user (empty: none)" "$duser" _setup_chk_user_opt || return 1
+    _setup_ask RESTIC_REST_USERNAME "rest-server user (empty: none)" "$duser" _setup_chk_user_opt || return 1
     user="$_SV"
     if [[ -n "$user" ]]; then
         dpf="${RESTIC_REST_PASSWORD_FILE:-}"
         [[ -n "$dpf" ]] || dpf="$(dirname -- "${RESTIC_PASSWORD_FILE-}")/rest-pass"
-        _setup_ask "File with that user's password" "$dpf" _setup_chk_abs_nb || return 1
+        _setup_ask RESTIC_REST_PASSWORD_FILE "File with that user's password" "$dpf" _setup_chk_abs_nb || return 1
         pf="$_SV"
-        if [[ -s "$pf" ]]; then
+        # --rest-pass-file (INIT_REST_PASS_FILE): that password goes into the
+        # file, read by the shell, written only when it differs
+        if _setup_given INIT_REST_PASS_FILE; then
+            _setup_askpw INIT_REST_PASS "Password of $user on the rest-server (not shown)"; pw="$_A"
+            if [[ -s "$pf" && "$(head -n 1 -- "$pf" 2>/dev/null)" == "$pw" ]]; then
+                printf '  %s holds that password already.\n' "$pf"
+            elif [[ -n "$pw" ]] && _setup_write_file "$pf" 600 < <(printf '%s\n' "$pw"); then
+                printf '  %swritten: %s (0600)%s\n' "$C_G" "$pf" "$C_0"
+                _setup_plan_pending "the rest-server password file $pf is written only when init runs"
+            else
+                return 1
+            fi
+        elif [[ -s "$pf" ]]; then
             printf '  Using the password in %s.\n' "$pf"
         elif [[ -n "$dpw" && "$user" == "$uuser" ]] \
-             && _setup_yn "The configured URL holds the password of $user: move it to $pf (0600)?" y; then
+             && _setup_yn INIT_REST_MOVE_PASS "The configured URL holds the password of $user: move it to $pf (0600)?" y; then
             _setup_write_file "$pf" 600 < <(printf '%s\n' "$dpw") || return 1
             printf '  %swritten: %s (0600)%s\n' "$C_G" "$pf" "$C_0"
+            _setup_plan_pending "the rest-server password file $pf is written only when init runs"
         else
-            _setup_askpw "Password of $user on the rest-server (not shown)"; pw="$_A"
+            _setup_askpw INIT_REST_PASS "Password of $user on the rest-server (not shown)"; pw="$_A"
             if [[ -z "$pw" ]]; then
                 printf '  %sNo password given: put it in %s (0600) before the first backup.%s\n' "$C_Y" "$pf" "$C_0"
             elif _setup_write_file "$pf" 600 < <(printf '%s\n' "$pw"); then
                 printf '  %swritten: %s (0600)%s\n' "$C_G" "$pf" "$C_0"
+                _setup_plan_pending "the rest-server password file $pf is written only when init runs"
             else
                 return 1
             fi
         fi
     fi
-    _setup_ask "The server's certificate, for a self-signed one (RESTIC_CACERT; empty: none)" "${RESTIC_CACERT:-}" _setup_chk_abs_opt || return 1
+    _setup_ask RESTIC_CACERT "The server's certificate, for a self-signed one (RESTIC_CACERT; empty: none)" "${RESTIC_CACERT:-}" _setup_chk_abs_opt || return 1
     ca="$_SV"
     [[ -z "$ca" || -f "$ca" ]] || printf '  %s%s does not exist (yet): copy the certificate there before the first backup.%s\n' "$C_Y" "$ca" "$C_0"
     printf '  %sAppend-only (rest-server --append-only): this host can add snapshots but never delete them; retention runs on a janitor next to the repo (install.sh --janitor).%s\n' "$C_D" "$C_0"
     [[ "${OFFSITE_APPEND_ONLY:-false}" == true ]] && ao=y
-    _setup_yn "Is the server append-only?" "$ao" && aov=true
+    _setup_yn OFFSITE_APPEND_ONLY "Is the server append-only?" "$ao" && aov=true
     _SETUP_OPS=(set OFFSITE_ENABLED true set RESTIC_OFFSITE_REPO "rest:$url" set OFFSITE_APPEND_ONLY "$aov")
     if [[ -n "$user" ]]; then _SETUP_OPS+=(set RESTIC_REST_USERNAME "$user" set RESTIC_REST_PASSWORD_FILE "$pf")
     else _SETUP_OPS+=(unset RESTIC_REST_USERNAME unset RESTIC_REST_PASSWORD_FILE); fi
@@ -1345,7 +1536,7 @@ _setup_same_fs() {
 _setup_offsite_dir() {
     local kind="$1" d='' p
     [[ "$kind" == dir ]] && d="${RESTIC_OFFSITE_REPO#local:}"
-    _setup_ask "Repo directory (a second disk or a mounted share)" "$d" _setup_chk_abs || return 1
+    _setup_ask RESTIC_OFFSITE_REPO "Repo directory (a second disk or a mounted share)" "$d" _setup_chk_abs || return 1
     p="$_SV"
     _setup_offsite_confirm "$p" || return 0
     if _setup_same_fs "$p" "${CACHE_DIR-}"; then
@@ -1382,7 +1573,7 @@ _setup_offsite_other() {
     local kind="$1" d='' repo
     [[ "$kind" == other ]] && d="$RESTIC_OFFSITE_REPO"
     printf '  %sThe repository as restic takes it: s3:<endpoint>/<bucket>/<path>, b2:<bucket>:<path>, azure:<container>:/<path>, gs:<bucket>:/<path>, swift:<container>:/<path>, rclone:<remote>:<path>%s\n' "$C_D" "$C_0"
-    _setup_ask "Repository" "$d" _setup_chk_repo_other || return 1
+    _setup_ask RESTIC_OFFSITE_REPO "Repository" "$d" _setup_chk_repo_other || return 1
     repo="$_SV"
     _setup_offsite_confirm "$repo" || return 0
     _setup_envfile "${repo%%:*}" || return 1
@@ -1405,7 +1596,7 @@ _setup_envfile() {
     declare -gA _SETUP_ENV_WANT=()
     printf '\n%s— Backend credentials —%s\n' "$C_B" "$C_0"
     printf '  %srestic reads them from its environment. pbo keeps them in RESTIC_ENV_FILE (0600) and gives them to restic only.\n  Values are read without echo and never shown.%s\n' "$C_D" "$C_0"
-    _setup_ask "Credentials file (RESTIC_ENV_FILE)" "${RESTIC_ENV_FILE:-}" _setup_chk_abs_nb || return 1
+    _setup_ask RESTIC_ENV_FILE "Credentials file (RESTIC_ENV_FILE)" "${RESTIC_ENV_FILE:-}" _setup_chk_abs_nb || return 1
     f="$_SV"
     while IFS= read -r n; do [[ -z "$n" ]] || have[$n]=1; done < <(_setup_env_names "$f")
     (( ${#have[@]} == 0 )) || printf '  %s sets: %s\n' "$f" "$(printf '%s\n' "${!have[@]}" | sort | paste -sd' ' -)"
@@ -1418,24 +1609,37 @@ _setup_envfile() {
     fi
     for row in "${bvars[@]}"; do
         IFS='|' read -r n need what <<<"$row"
-        if [[ -n "${have[$n]+x}" ]]; then _setup_askpw "  $n (Enter keeps the value in the file)"
-        else _setup_askpw "  $n ($need)"; fi
+        # INIT_ENV_FILE:<name>: the answers path takes the value from the
+        # file --env-file names (lib/init.sh)
+        if [[ -n "${have[$n]+x}" ]]; then _setup_askpw "INIT_ENV_FILE:$n" "  $n (Enter keeps the value in the file)"
+        else _setup_askpw "INIT_ENV_FILE:$n" "  $n ($need)"; fi
         v="$_A"
         if [[ -n "$v" ]]; then
             [[ -n "${_SETUP_ENV_WANT[$n]+x}" ]] || order+=("$n")
             _SETUP_ENV_WANT[$n]="$v"
         elif [[ -z "${have[$n]+x}" && "$need" == required ]]; then
-            printf '  %s%s is not set: restic cannot open the repo without it (add it to %s, or run pbo setup again).%s\n' "$C_Y" "$n" "$f" "$C_0"
+            printf '  %s%s is not set: restic cannot open the repo without it (add it to %s, or run pbo init again).%s\n' "$C_Y" "$n" "$f" "$C_0"
         fi
     done
-    while true; do
-        _setup_read "Another variable for restic (its name; Enter when done)" ""
+    # without a terminal the other variables are those of the --env-file
+    if ! _setup_interactive; then
+        for n in $(declare -F _init_env_names >/dev/null && _init_env_names); do
+            [[ " ${bvars[*]%%|*} " != *" $n "* ]] && _setup_chk_envname "$n" >/dev/null || continue
+            _setup_askpw "INIT_ENV_FILE:$n" "  $n"; v="$_A"
+            if [[ -n "$v" ]]; then
+                [[ -n "${_SETUP_ENV_WANT[$n]+x}" ]] || order+=("$n")
+                _SETUP_ENV_WANT[$n]="$v"
+            fi
+        done
+    fi
+    while _setup_interactive; do
+        _setup_read INIT_ENV_VAR "Another variable for restic (its name; Enter when done)" ""
         n="$_A"
         [[ -n "$n" ]] || break
         if ! msg="$(_setup_chk_envname "$n")"; then
             printf '  %s%s%s\n' "$C_Y" "$msg" "$C_0"
         else
-            _setup_askpw "  $n"; v="$_A"
+            _setup_askpw "INIT_ENV_FILE:$n" "  $n"; v="$_A"
             if [[ -n "$v" ]]; then
                 [[ -n "${_SETUP_ENV_WANT[$n]+x}" ]] || order+=("$n")
                 _SETUP_ENV_WANT[$n]="$v"
@@ -1452,11 +1656,12 @@ _setup_envfile() {
                 lines+=("$l")
             done < "$f"
         else
-            lines+=("# restic's environment (pbo setup): KEY=VALUE lines pbo gives to restic only, 0600")
+            lines+=("# restic's environment (pbo init): KEY=VALUE lines pbo gives to restic only, 0600")
         fi
         for n in "${order[@]}"; do _cfg_qval "${_SETUP_ENV_WANT[$n]}"; lines+=("$n=$_CFG_Q"); done
         _setup_write_file "$f" 600 _setup_envfile_check < <(printf '%s\n' "${lines[@]}") || { _SETUP_ENV_WANT=(); return 1; }
         printf '  %swritten: %s (0600): %s%s\n' "$C_G" "$f" "${order[*]}" "$C_0"
+        _setup_plan_pending "RESTIC_ENV_FILE $f is written only when init runs"
     fi
     _SETUP_ENV_WANT=()
     _setup_set RESTIC_ENV_FILE "$f"
@@ -1491,13 +1696,24 @@ _setup_repo_targets() {
 # in no file). SETUP_PROBE is wrongkey (the key does not open a repo there:
 # SETUP_PROBE_BAD names it), exists (a repo is there; with a key: each one
 # opens with it), unknown (a target cannot be checked: SETUP_PROBE_MSG), or
-# absent (no repo anywhere).
+# absent (no repo anywhere). A plan whose target step only plans a file the
+# new offsite target needs (INIT_PLAN_PENDING, _setup_plan_pending) leaves
+# that target out, and lists once that init probes it when it runs: there
+# the DR key step stops if a repo there needs a key it was not given.
 _setup_probe_all() {
     local mode="$1" val="${2:-}" tier repo any=0 unk='' bad='' what
     SETUP_PROBE=absent SETUP_PROBE_MSG='' SETUP_PROBE_BAD=''
     if ! declare -F _restic_probe >/dev/null; then SETUP_PROBE=unknown SETUP_PROBE_MSG='no probe loaded'; return 0; fi
     while IFS=$'\t' read -r tier repo; do
         [[ -n "$repo" ]] || continue
+        if [[ "$tier" == offsite && -n "${INIT_PLAN_PENDING:-}" ]] && (( ${INIT_PLAN:-0} )); then
+            printf '  %s repo %s: not probed in the plan (%s)\n' "$tier" "$(_mask_url "$repo")" "$INIT_PLAN_PENDING"
+            if (( ! ${INIT_PLAN_PENDING_SAID:-0} )); then
+                INIT_PLAN_PENDING_SAID=1
+                _init_row skip "the offsite repo $(_mask_url "$repo"): not probed in the plan ($INIT_PLAN_PENDING); init probes it when it runs, before it writes a DR key, and stops there if a repo there needs its own key"
+            fi
+            continue
+        fi
         case "$mode" in
             file) _restic_probe "$repo" "$val" </dev/null ;;
             key)  _restic_probe "$repo" <(printf '%s\n' "$val") </dev/null ;;
@@ -1540,40 +1756,61 @@ _setup_key_from_file() {
 # operator picks that (init then checks it before it creates anything).
 # _setup_drkey_existing unknown: called after the operator said a target that
 # cannot be checked holds a repo; a key that cannot be checked then also
-# offers the way back ("there is no repo there"), returning 2 with nothing
-# written so the caller generates a key. Without it (a repo was found) a new
-# key is never offered: no new key opens that repo.
+# offers the way back ("there is no repo there"), returning 3 with nothing
+# written so the caller generates a key (3, not 2: a plan's question that
+# needs an answer returns 2, _setup_noanswer, and must never lead to a new
+# key). Without it (a repo was found) a new key is never offered: no new key
+# opens that repo.
 _setup_drkey_existing() {
     local pf="${RESTIC_PASSWORD_FILE:-}" src key how="${1:-}"
     printf '  %sGive the DR key that repo was made with (the export of the first host, or its password file).%s\n' "$C_D" "$C_0"
     while true; do
-        _setup_ask "File with the DR key (Enter: type the key instead)" "" _setup_chk_abs_opt
+        _setup_ask INIT_DR_KEY_FILE "File with the DR key (Enter: type the key instead)" "" _setup_chk_abs_opt || return 1
         src="$_SV"
-        if [[ -n "$src" ]]; then
-            if [[ ! -f "$src" || ! -r "$src" ]]; then printf '  %s%s is not a readable file: try again%s\n' "$C_Y" "$src" "$C_0"; continue; fi
+        if [[ -n "$src" && ( "$_A_SRC" == answers* || "$_A_SRC" == flag* ) ]] && declare -F _init_secret_of >/dev/null \
+           && _init_secret_of INIT_DR_KEY_FILE; then
+            # the file of the answers: read once when they were loaded, its
+            # path never opened again (lib/init.sh _init_secret_read)
+            key="$_ISV"
+        elif [[ -n "$src" ]]; then
+            if [[ ! -f "$src" || ! -r "$src" ]]; then
+                _setup_interactive || { _setup_noanswer INIT_DR_KEY_FILE "File with the DR key" "$src is not a readable file"; return; }
+                printf '  %s%s is not a readable file: try again%s\n' "$C_Y" "$src" "$C_0"; continue
+            fi
             key="$(_setup_key_from_file "$src")"
         else
-            _setup_askpw "The DR key (the repo password; not shown)"; key="$_A"
+            _setup_askpw INIT_DR_KEY "The DR key (the repo password; not shown)"; key="$_A"
         fi
-        [[ -n "$key" ]] || { printf '  %san empty key: try again%s\n' "$C_Y" "$C_0"; continue; }
+        if [[ -z "$key" ]]; then
+            _setup_interactive || { _setup_noanswer INIT_DR_KEY "The DR key" "a repo exists there, and only its own DR key opens it: give it with --password-file FILE or --dr-key-stdin"; return; }
+            printf '  %san empty key: try again%s\n' "$C_Y" "$C_0"; continue
+        fi
         _setup_probe_all key "$key"
         case "$SETUP_PROBE" in
             exists|absent) break ;;
-            wrongkey) printf '  %sThat key does not open %s: not written, try again.%s\n' "$C_Y" "$SETUP_PROBE_BAD" "$C_0" ;;
+            wrongkey)
+                _setup_interactive || { _setup_noanswer INIT_DR_KEY "The DR key" "the key given does not open $SETUP_PROBE_BAD"; return; }
+                printf '  %sThat key does not open %s: not written, try again.%s\n' "$C_Y" "$SETUP_PROBE_BAD" "$C_0" ;;
             *)
-                if [[ "$how" != unknown ]]; then
-                    if _setup_yn "The key cannot be checked now ($SETUP_PROBE_MSG). Use it unchecked (pbo init checks it before it creates anything)?" n; then break; fi
+                if [[ "$how" != unknown ]] || ! _setup_interactive; then
+                    if _setup_yn INIT_DR_KEY_UNCHECKED "The key cannot be checked now ($SETUP_PROBE_MSG). Use it unchecked (pbo init checks it before it creates anything)?" n; then break; fi
+                    _setup_interactive || { _setup_noanswer INIT_DR_KEY_UNCHECKED "Use the key unchecked" "the key cannot be checked now ($SETUP_PROBE_MSG)"; return; }
                     continue
                 fi
                 printf '  %sThe key cannot be checked now (%s).%s\n' "$C_Y" "$SETUP_PROBE_MSG" "$C_0"
-                _setup_pick "What now" 1 "give another key" "use this key unchecked (pbo init checks it before it creates anything)" \
-                    "there is no repo there: make a new key instead" || _PI=1
+                _setup_pick INIT_DR_KEY_UNKNOWN "What now" 1 "another|give another key" "unchecked|use this key unchecked (pbo init checks it before it creates anything)" \
+                    "new|there is no repo there: make a new key instead" || _PI=1
                 case "$_PI" in
                     2) break ;;
-                    3) return 2 ;;
+                    3) return 3 ;;
                 esac ;;
         esac
     done
+    if (( ${INIT_PLAN:-0} )); then
+        INIT_PLAN_KEY="$key"
+        _init_row create "$pf (0600): the DR key given, which opens the repo there"
+        return 0
+    fi
     _setup_write_file "$pf" 600 < <(printf '%s\n' "$key") || return 1
     printf '  %swritten: %s (0600)%s\n' "$C_G" "$pf" "$C_0"
 }
@@ -1581,25 +1818,28 @@ _setup_drkey_existing() {
 # _setup_drkey_step: the repo password (DR key). The targets are probed first
 # (read only): a repo that is there already has a key, and only that key opens
 # it, so a new one is never offered for it (the second node of a cluster, a
-# host restoring after a loss); the wizard asks for that key and checks it.
-# A new target: generating one is the default. A probe that cannot tell (the
-# target unreachable) asks whether a repo is there, yes by default; a key
-# that cannot be checked there either can still be dropped for a new one
-# (the operator says there is no repo after all). An
-# existing key file is never replaced (the repos it opens would be lost
-# without it; menu → Rotate DR key changes it); setup stops when it does not
-# open a repo the target holds.
+# host restoring after a loss); the guide asks for that key and checks it.
+# A new target: generating one is the default (not when the answers give a
+# key: --password-file, --dr-key-stdin). A probe that cannot tell (the target
+# unreachable) asks whether a repo is there, yes by default; a key that cannot
+# be checked there either can still be dropped for a new one (the operator
+# says there is no repo after all). An existing key file is never replaced
+# (the repos it opens would be lost without it; menu → Rotate DR key changes
+# it); init stops (78) when it does not open a repo the target holds.
 _setup_drkey_step() {
     printf '\n%s— DR key (repo password) —%s\n' "$C_B" "$C_0"
-    local pass='' pf="${RESTIC_PASSWORD_FILE:-}"
+    local pass='' pf="${RESTIC_PASSWORD_FILE:-}" gdef=y
     if [[ -s "$pf" ]]; then
         _setup_probe_all file "$pf"
         if [[ "$SETUP_PROBE" == wrongkey ]]; then
+            INIT_STOP_MSG="the DR key in $pf does not open $SETUP_PROBE_BAD: only the key it was made with does. Put that key in $pf, or choose the target this key belongs to; nothing was changed"
             printf '  %sThe DR key in %s does not open %s: only the key it was made with does. Put that key in %s, or choose the target this key belongs to; nothing was changed.%s\n' \
                 "$C_R" "$pf" "$SETUP_PROBE_BAD" "$pf" "$C_0"
-            return 1
+            return "${EX_CONFIG:-78}"
         fi
-        printf '  %sKeeping the existing DR key in %s%s (to change it: menu → Rotate DR key).\n' "$C_G" "$pf" "$C_0"; return 0
+        printf '  %sKeeping the existing DR key in %s%s (to change it: menu → Rotate DR key).\n' "$C_G" "$pf" "$C_0"
+        (( ! ${INIT_PLAN:-0} )) || _init_row keep "the DR key in $pf$( [[ "$SETUP_PROBE" == exists ]] && printf ' (it opens the repo there)')"
+        return 0
     fi
     _setup_probe_all none
     case "$SETUP_PROBE" in
@@ -1608,22 +1848,36 @@ _setup_drkey_step() {
             _setup_drkey_existing; return ;;
         unknown)
             printf '  %sWhether a repo exists there cannot be told now (%s).%s\n' "$C_Y" "$SETUP_PROBE_MSG" "$C_0"
-            if _setup_yn "Does the target hold a repo already (made by another node, or an earlier install)?" y; then
-                # 2: the operator took that back (no repo there): a new key below
+            if _setup_yn INIT_REPO_EXISTS "Does the target hold a repo already (made by another node, or an earlier install)?" y; then
+                # 3: the operator took that back (no repo there): a new key
+                # below; anything else (2: a plan's question without an
+                # answer) ends the step here
                 local rc=0
                 _setup_drkey_existing unknown || rc=$?
-                (( rc == 2 )) || return "$rc"
+                (( rc == 3 )) || return "$rc"
             fi ;;
     esac
-    if _setup_yn "Generate a random repo password (recommended)?" y; then
+    _setup_given INIT_DR_KEY_FILE INIT_DR_KEY && gdef=n
+    if _setup_yn INIT_DR_KEY_GENERATE "Generate a random repo password (recommended)?" "$gdef"; then
+        if (( ${INIT_PLAN:-0} )); then
+            INIT_PLAN_KEY="pbo-plan-new-key-$$"
+            _init_row create "$pf (0600): a new random DR key" "openssl rand -base64 30"
+            return 0
+        fi
         pass="$(openssl rand -base64 30 2>/dev/null || head -c22 /dev/urandom | base64)"
-        printf '  Generated: export it afterwards (pbo key export --to FILE, or menu → Export DR key) and store it safely.\n'
+        printf '  Generated: export it afterwards (the export step below, pbo key export --to FILE, or menu → Export DR key) and store it safely.\n'
     else
         while true; do
-            _setup_askpw "Enter the restic repo password (this IS your DR key)"; pass="$_A"
+            _setup_askpw INIT_DR_KEY "Enter the restic repo password (this IS your DR key)"; pass="$_A"
             [[ -z "$pass" ]] || break
+            _setup_interactive || { _setup_noanswer INIT_DR_KEY "the DR key" "no key given: --password-file FILE or --dr-key-stdin (or INIT_DR_KEY_GENERATE=y)"; return; }
             printf '  %san empty password: try again%s\n' "$C_Y" "$C_0"
         done
+        if (( ${INIT_PLAN:-0} )); then
+            INIT_PLAN_KEY="$pass"
+            _init_row create "$pf (0600): the DR key given"
+            return 0
+        fi
     fi
     _setup_write_file "$pf" 600 < <(printf '%s\n' "$pass") || return 1
     printf '  %swritten: %s (0600)%s\n' "$C_G" "$pf" "$C_0"
@@ -1636,15 +1890,17 @@ _setup_mode_step() {
 }
 
 # _setup_retention_step: the KEEP_* keys of the tiers in use, each checked
-# against the schema and asked again until valid.
+# against the schema and asked again until valid. "Change it?" is yes by
+# default when the answers give a KEEP_* key.
 _setup_retention_step() {
     printf '\n%s— Retention —%s (what prune keeps, per guest)\n' "$C_B" "$C_0"
-    local k
+    local k def=n
     local -a ops=() keys=()
     [[ "${LOCAL_REPO:-true}" == true ]] && printf '  local cache repo: the last %s\n' "${KEEP_LOCAL:-}"
     [[ "${OFFSITE_ENABLED:-true}" == true ]] && printf '  offsite: %s daily, %s weekly, %s monthly, %s yearly\n' \
         "${KEEP_OFFSITE_DAILY:-}" "${KEEP_OFFSITE_WEEKLY:-}" "${KEEP_OFFSITE_MONTHLY:-}" "${KEEP_OFFSITE_YEARLY:-}"
-    _setup_yn "Change it?" n || return 0
+    _setup_given KEEP_LOCAL KEEP_OFFSITE_DAILY KEEP_OFFSITE_WEEKLY KEEP_OFFSITE_MONTHLY KEEP_OFFSITE_YEARLY && def=y
+    _setup_yn INIT_RETENTION "Change it?" "$def" || return 0
     [[ "${LOCAL_REPO:-true}" == true ]] && keys+=(KEEP_LOCAL)
     [[ "${OFFSITE_ENABLED:-true}" == true ]] && keys+=(KEEP_OFFSITE_DAILY KEEP_OFFSITE_WEEKLY KEEP_OFFSITE_MONTHLY KEEP_OFFSITE_YEARLY)
     for k in "${keys[@]}"; do
@@ -1661,7 +1917,12 @@ _setup_retention_step() {
 }
 
 # _setup_ntfy_step: ntfy. A configured server is shown (masked) and kept,
-# changed or turned off; nothing is written when the operator keeps it.
+# changed or turned off; nothing is written when the operator keeps it. The
+# server and the topic are secrets (on a public server the topic is the
+# password): read without echo, never shown, and never an answer of a file
+# or a flag. So the answers path keeps ntfy or turns it off (INIT_NTFY=off),
+# and sets NOTIFY_LEVEL; a server is set up on a terminal, or in
+# NTFY_CREDS_FILE (0600), which pbo reads as well.
 _setup_ntfy_step() {
     printf '\n%s— Notifications —%s\n' "$C_B" "$C_0"
     local url topic lvl="${NOTIFY_LEVEL-}"
@@ -1670,35 +1931,48 @@ _setup_ntfy_step() {
     if [[ -n "${NTFY_URL:-}" ]]; then
         printf '  ntfy: %s, topic %s, notify on: %s\n' "$(_mask_url "$NTFY_URL")" \
             "$( [[ -n "${NTFY_TOPIC:-}" ]] && printf '<set>' || printf '<none>')" "$lvl"
-        _setup_pick "ntfy" 1 "keep it" "change it" "turn ntfy off" || _PI=1
+        _setup_pick INIT_NTFY "ntfy" 1 "keep|keep it" "on|change it" "off|turn ntfy off" || _PI=1
         case "$((10#$_PI))" in
-            1) return 0 ;;
+            1) _setup_ntfy_level "$lvl"; return ;;
             3) _setup_change unset NTFY_URL unset NTFY_TOPIC || return 1; printf '  ntfy off.\n'; return 0 ;;
         esac
     else
         [[ ! -f "${NTFY_CREDS_FILE:-}" ]] || printf '  (pbo reads ntfy settings from %s too.)\n' "$NTFY_CREDS_FILE"
-        _setup_yn "Enable ntfy notifications (an alert on failure)?" n || { printf '  ntfy stays off.\n'; return 0; }
+        if ! _setup_yn INIT_NTFY=on "Enable ntfy notifications (an alert on failure)?" n; then
+            printf '  ntfy stays off.\n'; _setup_ntfy_level "$lvl"; return
+        fi
     fi
-    _setup_ask_keep "ntfy server (https://<server>)" "${NTFY_URL:-}" _setup_chk_ntfy_url || return 1; url="$_SV"
-    _setup_ask_keep "ntfy topic" "${NTFY_TOPIC:-}" _setup_chk_set || return 1; topic="$_SV"
+    if ! _setup_interactive; then
+        _setup_noanswer INIT_NTFY "ntfy" "the ntfy server and topic are secrets, which no answer carries: set ntfy up on a terminal (pbo init), or put NTFY_URL and NTFY_TOPIC in NTFY_CREDS_FILE (0600)"
+        return
+    fi
+    _setup_ask_keep NTFY_URL "ntfy server (https://<server>)" "${NTFY_URL:-}" _setup_chk_ntfy_url || return 1; url="$_SV"
+    _setup_ask_keep NTFY_TOPIC "ntfy topic" "${NTFY_TOPIC:-}" _setup_chk_set || return 1; topic="$_SV"
     _setup_ask_key NOTIFY_LEVEL "Notify on: fail, warn (and warnings) or all (and every success)" "$lvl" || return 1
     _setup_set NTFY_URL "$url" NTFY_TOPIC "$topic" NOTIFY_LEVEL "$_SV" || return 1
     printf '  ntfy on (a server that needs a token: NTFY_TOKEN, or NTFY_CREDS_FILE).\n'
 }
+# _setup_ntfy_level LEVEL: NOTIFY_LEVEL from the answers, when they give one
+# (ntfy kept or off: it also says what Proxmox notifications pbo sends)
+_setup_ntfy_level() {
+    _setup_given NOTIFY_LEVEL || return 0
+    _setup_ask_key NOTIFY_LEVEL "Notify on: fail, warn (and warnings) or all (and every success)" "$1" || return 1
+    _setup_set NOTIFY_LEVEL "$_SV"
+}
 
-# _setup_guests_step: BACKUP_ORDER.
+# _setup_guests_step: BACKUP_ORDER (the answer BACKUP_ORDER=auto, or a list).
 _setup_guests_step() {
     printf '\n%s— Guests —%s (this node backs up its own guests into the shared repo)\n' "$C_B" "$C_0"
     local ln ao=y; ln="$(_local_node 2>/dev/null)"
     printf '  Discovered on %s:\n' "${ln:-this node}"
     _menu_guests_tsv | awk -F'\t' -v n="$ln" 'n=="" || $4==n {printf "    %-6s %-22s %-4s %s\n",$1,$2,$3,$5}'
     [[ "${BACKUP_ORDER:-auto}" == auto ]] || ao=n
-    if _setup_yn "Back up ALL of this node's guests automatically (BACKUP_ORDER=auto)?" "$ao"; then
+    if _setup_yn BACKUP_ORDER=auto "Back up ALL of this node's guests automatically (BACKUP_ORDER=auto)?" "$ao"; then
         _setup_set BACKUP_ORDER auto || return 1
         printf '  %sBACKUP_ORDER=auto%s (new guests are picked up automatically).\n' "$C_G" "$C_0"
     else
         _SETUP_K=BACKUP_ORDER
-        _setup_ask "Explicit vmid list (comma-separated, critical first)" "$( [[ "${BACKUP_ORDER:-auto}" == auto ]] || printf '%s' "$BACKUP_ORDER")" _setup_chk_key_set || return 1
+        _setup_ask BACKUP_ORDER "Explicit vmid list (comma-separated, critical first)" "$( [[ "${BACKUP_ORDER:-auto}" == auto ]] || printf '%s' "$BACKUP_ORDER")" _setup_chk_key_set || return 1
         _setup_set BACKUP_ORDER "$_SV" || return 1
         printf '  BACKUP_ORDER=%s\n' "$_SV"
     fi
@@ -1706,20 +1980,18 @@ _setup_guests_step() {
 
 # _setup_schedule_step: the timer schedules (SCHEDULE_*, systemd calendar
 # expressions checked by the schema and asked again until valid; the writer's
-# apply-schedule hook writes the drop-ins), then the timers that are not
-# enabled yet, each with the schedule it runs on: yes by default on a first
-# setup, no on a re-run.
+# apply-schedule hook writes the drop-ins). "Change when the timers run?" is
+# yes by default when the answers give a SCHEDULE_* key. Which timers run is
+# init's timers step (lib/init.sh, `pbo timers enable`).
 _setup_schedule_step() {
     printf '\n%s— Schedule —%s\n' "$C_B" "$C_0"
-    local k u what mode def=y
+    local k mode def=n
     local -a ops=()
-    # a re-run: a timer that is off was left off (Enter must not start a
-    # restore test the operator declined on the first run)
-    (( ! SETUP_RERUN )) || def=n
     mode="$(_integration_mode 2>/dev/null)"
     printf '  nightly backup %s · prune %s · verify %s · restore test %s\n' \
         "${SCHEDULE_BACKUP:-}" "${SCHEDULE_PRUNE:-}" "${SCHEDULE_VERIFY:-}" "${SCHEDULE_TEST_RESTORE:-}"
-    if _setup_yn "Change when the timers run (systemd calendar expressions, man systemd.time)?" n; then
+    _setup_given SCHEDULE_BACKUP SCHEDULE_PRUNE SCHEDULE_VERIFY SCHEDULE_TEST_RESTORE && def=y
+    if _setup_yn INIT_SCHEDULE "Change when the timers run (systemd calendar expressions, man systemd.time)?" "$def"; then
         for k in SCHEDULE_BACKUP SCHEDULE_PRUNE SCHEDULE_VERIFY SCHEDULE_TEST_RESTORE; do
             _setup_ask_key "$k" "  $k" || return 1
             ops+=("$k" "$_SV")
@@ -1727,25 +1999,10 @@ _setup_schedule_step() {
         _setup_set "${ops[@]}" || return 1
     fi
     if [[ "$mode" == integrated ]]; then
-        printf '  %sIntegrated mode: PVE backup jobs back up the guests. pbo.timer backs up nothing itself;\n  it only retries spool leftovers (ingest --pending) and refreshes the catalogue.%s\n' "$C_D" "$C_0"
+        printf '  %sIntegrated mode: PVE backup jobs back up the guests. pbo.timer backs up nothing itself;\n  it runs the only scheduled sweep of spool leftovers (ingest --pending) and refreshes the catalogue, so it stays on.%s\n' "$C_D" "$C_0"
     elif [[ "$mode" == both ]]; then
         printf '  %sBoth: pbo.timer backs up the guests no PVE backup job to pbo selects.%s\n' "$C_D" "$C_0"
     fi
-    for u in pbo.timer pbo-prune.timer pbo-verify.timer pbo-test-restore.timer; do
-        case "$u" in
-            pbo.timer) k=SCHEDULE_BACKUP what='the nightly backup'
-                       [[ "$mode" != integrated ]] || what='spool leftovers and the catalogue, no backups of its own' ;;
-            pbo-prune.timer) k=SCHEDULE_PRUNE what='retention' ;;
-            pbo-verify.timer) k=SCHEDULE_VERIFY what="the integrity check, 1/${VERIFY_ROTATE:-12} of the data per run" ;;
-            pbo-test-restore.timer) k=SCHEDULE_TEST_RESTORE what='the restore test: restores and boots one guest' ;;
-        esac
-        if systemctl is-enabled --quiet "$u" </dev/null >/dev/null 2>&1; then
-            printf '  %s is enabled (%s, %s).\n' "$u" "$what" "${!k-}"; continue
-        fi
-        _setup_yn "Enable $u ($what, ${!k-})?" "$def" || continue
-        if systemctl enable --now "$u" </dev/null >/dev/null 2>&1; then printf '  %s%s enabled%s\n' "$C_G" "$u" "$C_0"
-        else printf '  %scould not enable %s (systemctl enable --now %s).%s\n' "$C_Y" "$u" "$u" "$C_0"; fi
-    done
     return 0
 }
 
@@ -1756,95 +2013,13 @@ _setup_doctor_step() {
     printf '\n%s— Health check (pbo doctor --fix) —%s\n' "$C_B" "$C_0"
     local -a fp=()
     if (( SETUP_FIX_PARENTS )); then fp=(--fix-parents)
-    elif (( SETUP_PARENTS_HINT )) && _setup_yn "Let doctor add the traverse-only ACL entries the cache step named (--fix-parents)?" y; then fp=(--fix-parents); fi
-    "$PBO_BIN" doctor --fix "${fp[@]+"${fp[@]}"}" </dev/null
+    elif (( SETUP_PARENTS_HINT )) && _setup_yn INIT_CACHE_FIX_PARENTS "Let doctor add the traverse-only ACL entries the cache step named (--fix-parents)?" y; then fp=(--fix-parents); fi
+    if (( ${INIT_PLAN:-0} )); then _init_row run "the health check, the permission table applied" "pbo doctor --fix${fp[*]:+ ${fp[*]}}"; return 0; fi
+    _setup_pbo_run doctor --fix "${fp[@]+"${fp[@]}"}" </dev/null
 }
 
-# --- SETUP WIZARD (used by `pbo setup`, install.sh, and the menu) ---
-# One pass sets up everything needed to back up: the cache, the offsite target
-# (SFTP with a key, a pinned host key and a tested connection; a rest-server; a
-# directory; another restic backend with its credentials), the DR key, the
-# backup mode, retention, ntfy, the repos, the guest set, the Proxmox
-# integration, the schedule and the timers, and last `pbo doctor --fix`. Run
-# again, it changes only what the operator changes.
-# Exit status: 0 only when every step worked. A step that cannot go on stops
-# the wizard (1, the init's own status when the repos cannot be made, 64 when
-# the input ends); a failed integration step or a doctor that found problems
-# lets the steps after it run, and the wizard ends with the status of the
-# first of them and says what failed instead of "Setup complete".
-run_setup_wizard() {
-    set +e +u
-    SETUP_EOF=0 SETUP_FIX_PARENTS=0 SETUP_PARENTS_HINT=0 SETUP_RERUN=0 SETUP_STEP='' SETUP_RC=0
-    SETUP_FAILS=()
-    # the steps run pbo of their own (the cache move, init, doctor --fix) and
-    # write files: a global --dry-run would reach none of them
-    if [[ "${DRY_RUN:-0}" == 1 ]]; then
-        printf "pbo: setup has no --dry-run: it shows what each step changes and asks first (or try a change with 'pbo --dry-run config set KEY VALUE', and 'pbo --dry-run init' for the repos)\n" >&2
-        return "$EX_USAGE"
-    fi
-    command -v jq >/dev/null 2>&1 || { printf 'jq is required for the setup (apt install jq)\n' >&2; return 1; }
-    _cfg_write_ensure
-    _setup_rerun_check && SETUP_RERUN=1
-    printf '\n%s=== PBO · Proxmox Backup Offsite, setup ===%s\n' "$C_B" "$C_0"
-    printf '%sEvery question offers the current setting: Enter keeps it, so running setup again changes only what you change.%s\n' "$C_D" "$C_0"
-    local step rc
-    for step in cache offsite; do
-        SETUP_STEP="$step"
-        "_setup_${step}_step" || { _setup_stopped "$step"; return 1; }
-    done
-    if [[ "${LOCAL_REPO:-true}" != true && ( "${OFFSITE_ENABLED:-true}" != true || -z "${RESTIC_OFFSITE_REPO:-}" ) ]]; then
-        printf '  %sNo local cache repo and no offsite repo: there is nothing to back up into.%s\n' "$C_R" "$C_0"
-        _setup_stopped offsite; return 1
-    fi
-    for step in drkey mode retention ntfy; do
-        SETUP_STEP="$step"
-        "_setup_${step}_step" || { _setup_stopped "$step"; return 1; }
-    done
-
-    SETUP_STEP=init
-    printf '\n%s— Repo init —%s\n' "$C_B" "$C_0"
-    printf '  Creating/verifying the restic repo(s)…\n'
-    _setup_pbo init; rc=$?
-    if (( rc != 0 )); then
-        printf '  %sinit failed (exit %s): fix the target above and run pbo setup again (it keeps what is set).%s\n' "$C_R" "$rc" "$C_0"
-        _setup_stopped init; return "$rc"
-    fi
-
-    SETUP_STEP=guests
-    _setup_guests_step || { _setup_stopped guests; return 1; }
-    # --- Proxmox integration (ADR 0007) ---
-    SETUP_STEP=integration
-    _setup_integration_step; rc=$?
-    (( rc == 0 )) || _setup_fail "$rc" "the Proxmox integration: ${SETUP_INTEG_FAIL:-the step failed} (exit $rc)"
-    SETUP_STEP=schedule
-    _setup_schedule_step || { _setup_stopped schedule; return 1; }
-    SETUP_STEP=doctor
-    _setup_doctor_step; rc=$?
-    if (( rc != 0 )); then
-        local why="pbo doctor found problems (exit $rc, the FAIL lines above)"
-        # (a guest is a FAIL until its first snapshot: expected right after a first setup)
-        (( SETUP_RERUN )) || why+="; a guest with no snapshot yet stays a FAIL until the first backup ran"
-        _setup_fail "$rc" "the health check: $why"
-    fi
-
-    if (( ${#SETUP_FAILS[@]} )); then
-        printf '\n  %sSetup ran to the end, but not everything worked:%s\n' "$C_R" "$C_0"
-        local f; for f in "${SETUP_FAILS[@]}"; do printf '    - %s\n' "$f"; done
-        printf '  Fix that, then run pbo setup again (it keeps what is set) or pbo doctor.\n'
-        printf '  %sExport your DR key%s → password manager (pbo key export --to FILE, or menu → Export DR key): without it, a restore on a new host is impossible.\n' "$C_B" "$C_0"
-        # the list above says what failed: no "stopped unexpectedly" from
-        # pbo's exit on top (and no alert); in the menu the session goes on
-        [[ "${PBO_COMMAND:-}" != setup ]] || PBO_ERROR_LOGGED=1
-        return "$SETUP_RC"
-    fi
-    printf '\n%s  Setup complete.%s Recommended next step:\n' "$C_G" "$C_0"
-    printf '    %sExport your DR key%s → password manager (pbo key export --to FILE, or menu → Export DR key).\n' "$C_B" "$C_0"
-    printf '    Without it, a restore on a new host is impossible.\n'
-    return 0
-}
-
-# _setup_fail RC WHAT: a step that failed but let the wizard go on: named in
-# the closing text, and the wizard's exit status is the first such RC.
+# _setup_fail RC WHAT: a step that failed but let init go on: named in the
+# closing text, and init's exit status is the first such RC.
 _setup_fail() {
     (( SETUP_RC != 0 )) || SETUP_RC="$1"
     SETUP_FAILS+=("$2")
@@ -1853,70 +2028,128 @@ _setup_fail() {
 # _setup_stopped STEP: what a stop in STEP leaves (each step wrote its own
 # changes, nothing after it ran).
 _setup_stopped() {
-    printf '\n  %sSetup stopped in the %s step: what the steps before it set is written, nothing after it changed. Run pbo setup again to go on.%s\n' "$C_R" "$1" "$C_0"
+    printf '\n  %sinit stopped in the %s step: what the steps before it set is written, nothing after it changed. Run pbo init again to go on.%s\n' "$C_R" "$1" "$C_0"
 }
 
-# _setup_integration_step: the wizard's "Proxmox integration" step. Choose
-# standalone | both | integrated (default: the current mode, or the one install.sh
-# was given, PBO_SETUP_INTEGRATION). Without the storage plugin it says how to
-# install it on this layout (_integ_install_hint) and stays as it is.
-# Otherwise it shows the dry run of `pbo integrate enable|disable` and
-# applies it after a yes. Returns non-zero (SETUP_INTEG_FAIL says what) when
-# the mode chosen could not be set: the plugin is missing, or enable or
-# disable failed; a no to the dry run is no failure.
+# _setup_integration_step: init's Proxmox integration step (ADR 0007), in the
+# mode standalone | both | integrated. It is offered when the storage plugin
+# is installed; without it the step says how to install it on this layout
+# (_integ_install_hint) and standalone stays (a host on both or integrated
+# whose plugin is gone is still offered the way back). The default: on a
+# first setup both when the plugin is there, else the mode in use. both and
+# integrated go in two sub-steps through `pbo integrate`: prepare (its dry run
+# shown, then `pbo integrate prepare <mode> [--catalog-only] --yes` on a yes),
+# then register: the storage added now (`pbo integrate register`: pvesm add)
+# or in the GUI (`--gui`: what to enter there); register prints the PVE backup
+# job to create. A node prepared and registered for that mode already is left
+# as it is, and no command runs. standalone from another mode: `pbo integrate
+# disable` after its dry run and a yes (no by default). Returns non-zero
+# (SETUP_INTEG_FAIL says which sub-step) when a sub-step failed, or the plugin
+# is missing for the mode chosen; a no is no failure.
 _setup_integration_step() {
     printf '\n%s— Proxmox integration —%s\n' "$C_B" "$C_0"
     printf '%sstandalone: pbo.timer backs up every guest (as before).\n' "$C_D"
     printf 'both:       a PVE backup job (Datacenter -> Backup) to the pbo storage owns the guests it selects, pbo.timer backs up the rest.\n'
     printf 'integrated: only PVE backup jobs back up guests; pbo still prunes, verifies and tests restores.%s\n' "$C_0"
-    local cur want def=1 m rc
+    local cur want def=1 m rc plugin=1 co=0 codef=n sid stok=0 present=0 pdef=y rdef=1 sj
+    local -a cof=() gui=()
     SETUP_INTEG_FAIL=''
-    cur="$(_integration_mode)"; want="${PBO_SETUP_INTEGRATION:-$cur}"
+    cur="$(_integration_mode)"
+    [[ -f "$(_integ_plugin_path)" ]] || plugin=0
+    if (( ! plugin )) && [[ "$cur" == standalone ]]; then
+        echo "  The pbo storage plugin is not installed ($(_integ_plugin_path)): standalone, pbo.timer backs up every guest."
+        echo "  For the Proxmox integration install it ($(_integ_install_hint both)), then run pbo init again."
+        (( ! ${INIT_PLAN:-0} )) || _init_row skip "standalone: the storage plugin is not installed ($(_integ_install_hint both))"
+        return 0
+    fi
+    want="$cur"
+    (( SETUP_RERUN )) || [[ "$cur" != standalone ]] || want=both
     case "$want" in both) def=2 ;; integrated) def=3 ;; esac
-    if ! _setup_pick "Mode" "$def" "standalone$([[ $cur == standalone ]] && echo ' (current)')" \
-            "both$([[ $cur == both ]] && echo ' (current)')" "integrated$([[ $cur == integrated ]] && echo ' (current)')"; then
+    if ! _setup_pick INIT_INTEGRATION "Mode" "$def" "standalone|standalone$([[ $cur == standalone ]] && echo ' (current)')" \
+            "both|both$([[ $cur == both ]] && echo ' (current)')" "integrated|integrated$([[ $cur == integrated ]] && echo ' (current)')"; then
+        _setup_interactive || { _setup_noanswer INIT_INTEGRATION "Mode" "'$_A' is no mode (standalone, both, integrated)"; return; }
         echo "  ${C_Y}No such choice, keeping $cur.${C_0}"; return 0
     fi
     case "$((10#$_PI))" in 1) m=standalone ;; 2) m=both ;; *) m=integrated ;; esac
     if [[ "$m" == standalone ]]; then
-        if [[ "$cur" == standalone ]]; then echo "  Standalone: pbo.timer backs up every guest."; return 0; fi
-        "$PBO_BIN" --dry-run integrate disable </dev/null
-        if _setup_yn "Turn the Proxmox integration off (as shown above)?" n; then
-            "$PBO_BIN" integrate disable --yes </dev/null; rc=$?
+        if [[ "$cur" == standalone ]]; then
+            echo "  Standalone: pbo.timer backs up every guest."
+            (( ! ${INIT_PLAN:-0} )) || _init_row keep "standalone"
+            return 0
+        fi
+        _setup_pbo --dry-run integrate disable
+        if _setup_yn INIT_DISABLE "Turn the Proxmox integration off (as shown above)?" n; then
+            _setup_pbo integrate disable --yes; rc=$?
             if (( rc == 0 )); then PBO_INTEGRATION=standalone; echo "  ${C_G}Standalone.${C_0}"
             else
                 echo "  ${C_Y}'pbo integrate disable' did not finish, still $cur (see above).${C_0}"
                 SETUP_INTEG_FAIL="'pbo integrate disable' did not finish, still $cur"; return "$rc"
             fi
+        else
+            echo "  Still $cur."
         fi
         return 0
     fi
-    if [[ ! -f "$(_integ_plugin_path)" ]]; then
+    if (( ! plugin )); then
         echo "  ${C_Y}The pbo storage plugin is not installed ($(_integ_plugin_path)), staying $cur.${C_0}"
-        echo "  Install it, then run 'pbo setup' or 'pbo integrate enable $m':"
-        if declare -F _integ_install_hint >/dev/null; then echo "    $(_integ_install_hint "$m")"
-        else echo "    install.sh --integration $m (an install.sh host), or apt install pbo-pve-storage (a package host)"; fi
+        echo "  Install it, then run 'pbo init' again:"
+        echo "    $(_integ_install_hint "$m")"
         SETUP_INTEG_FAIL="the storage plugin is not installed, still $cur"
         return "${EX_UNAVAILABLE:-69}"
     fi
-    "$PBO_BIN" --dry-run integrate enable "$m" </dev/null
-    if _setup_yn "Apply this (adds the pbo storage to PVE, the hook to /etc/vzdump.conf, pbo-catalog.timer)?" y; then
-        "$PBO_BIN" integrate enable "$m" --yes </dev/null; rc=$?
-        if (( rc == 0 )); then
-            PBO_INTEGRATION="$m"
-            echo "  ${C_G}Proxmox integration: $m.${C_0} Add backup jobs to the storage '${PVE_STORAGE_ID:-pbo}' in Datacenter -> Backup (compression none)."
-        else
-            echo "  ${C_Y}'pbo integrate enable $m' did not finish, still $cur (see above).${C_0}"
-            SETUP_INTEG_FAIL="'pbo integrate enable $m' did not finish, still $cur"; return "$rc"
-        fi
-    else
-        echo "  Not applied, still $cur."
+    # what is in place: this node's readiness stamp and the storage in storage.cfg
+    sid="$(_pve_storage_id)"
+    sj="$(_integ_storage_json "$sid" 2>/dev/null)"
+    [[ "$(jq -r '.present and .type == "pbo"' <<<"$sj" 2>/dev/null)" == true ]] && present=1
+    if [[ "$m" == both ]]; then
+        # a storage without a path is catalogue only (`enable both --catalog-only`)
+        if (( present )) && [[ "$(jq -r '(.path // "") == ""' <<<"$sj")" == true ]]; then codef=y
+        elif _integ_stamp_read "$(_integ_stamp_file "$sid")" && [[ "${_IST[catalog_only]:-}" == true ]]; then codef=y; fi
+        _setup_yn INIT_CATALOG_ONLY "Catalogue only (browse and restore pbo's snapshots in the GUI; no PVE backup job writes to it)?" "$codef" && co=1
     fi
+    (( co )) && cof=(--catalog-only)
+    if _integ_stamp_check "$sid" && [[ "${_IST[mode]:-}" == "$m" && "${_IST[catalog_only]:-}" == "$( (( co )) && echo true || echo false)" ]]; then stok=1; fi
+    if (( stok && present )) && [[ "$cur" == "$m" ]]; then
+        echo "  $m: this node is prepared and the storage '$sid' is in storage.cfg; nothing to change."
+        (( ! ${INIT_PLAN:-0} )) || _init_row keep "$m: this node is prepared, the storage '$sid' is in storage.cfg"
+        return 0
+    fi
+    # a re-run that keeps the mode in use changes nothing unless asked
+    if (( SETUP_RERUN )) && [[ "$cur" == "$m" ]]; then pdef=n rdef=2; fi
+    if (( stok )); then
+        echo "  Sub-step 1 of 2, prepare: this node is prepared for the storage '$sid' ($m) already."
+    else
+        echo "  Sub-step 1 of 2, prepare (dry run, nothing changed yet):"
+        _setup_pbo --dry-run integrate prepare "$m" "${cof[@]+"${cof[@]}"}"
+        if ! _setup_yn INIT_PREPARE "Prepare this node as shown (the catalogue, the spool, the vzdump hook line, pbo-catalog.timer, the readiness stamp)?" "$pdef"; then
+            echo "  Not prepared: still $cur."; return 0
+        fi
+        _setup_pbo integrate prepare "$m" "${cof[@]+"${cof[@]}"}" --yes; rc=$?
+        if (( rc )); then
+            echo "  ${C_Y}Sub-step prepare: 'pbo integrate prepare $m' did not finish, still $cur (see above); the storage is not added.${C_0}"
+            SETUP_INTEG_FAIL="sub-step prepare: 'pbo integrate prepare $m' did not finish (exit $rc), still $cur"; return "$rc"
+        fi
+    fi
+    echo "  Sub-step 2 of 2, register: the storage '$sid' in Proxmox VE."
+    if ! _setup_pick INIT_REGISTER "Add the storage now, or in the GUI" "$rdef" "now|now: pbo integrate register (pvesm add)" \
+            "gui|in the GUI (Datacenter -> Storage -> Add -> pbo): pbo integrate register --gui prints what to enter"; then
+        _setup_interactive || { _setup_noanswer INIT_REGISTER "Add the storage" "'$_A' is no choice (now, gui)"; return; }
+        echo "  ${C_Y}No such choice: the storage is not added (pbo integrate register).${C_0}"; return 0
+    fi
+    [[ "$_PI" == 2 ]] && gui=(--gui)
+    _setup_pbo integrate register "${gui[@]+"${gui[@]}"}" --yes; rc=$?
+    if (( rc )); then
+        echo "  ${C_Y}Sub-step register: 'pbo integrate register${gui[*]:+ ${gui[*]}}' did not finish, still $cur (see above).${C_0}"
+        SETUP_INTEG_FAIL="sub-step register: 'pbo integrate register${gui[*]:+ ${gui[*]}}' did not finish (exit $rc), still $cur"; return "$rc"
+    fi
+    PBO_INTEGRATION="$m"
+    echo "  ${C_G}Proxmox integration: $m.${C_0} Create the backup job shown above (Datacenter -> Backup, storage '$sid', compression none)."
     return 0
 }
 
-# Menu choice 1 → same wizard (+ pause)
-menu_setup() { run_setup_wizard; _pause; }
+# Menu choice 1 → `pbo init`: the guide on this terminal (its own lock,
+# its own exit status), then back to the menu
+menu_setup() { "$PBO_BIN" init; _pause; }
 
 # --- 4. EXPORT DR KEY ---
 # The menu's face of `pbo key export` (lib/key.sh), which decides what goes in
@@ -2099,10 +2332,11 @@ menu_help() {
     printf '              overwrite: a guest is always restored to a NEW vmid.\n\n'
 
     printf '  %sMain menu%s\n' "$B" "$Z"
-    printf '    %s1 Setup%s        Guided wizard: cache, offsite target (SFTP, rest-server, a directory\n' "$B" "$Z"
-    printf '                  or another restic backend), DR key (the key of a repo that exists\n'
-    printf '                  already), mode, retention, ntfy, the repos, guests, the Proxmox\n'
-    printf '                  integration, schedule, doctor --fix. Safe to run again: Enter keeps each setting.\n'
+    printf '    %s1 Setup%s        pbo init, the guided setup: the offsite target (SFTP, rest-server, a\n' "$B" "$Z"
+    printf '                  directory or another restic backend), the DR key (the key of a repo that\n'
+    printf '                  exists already), the cache, the repos, guests, mode, retention and ntfy,\n'
+    printf '                  the Proxmox integration, the timers, the DR key export, a first backup,\n'
+    printf '                  doctor --fix. Safe to run again: Enter keeps each setting.\n'
     printf '    %s2 Guests%s       Scan the cluster and choose which guests are backed up\n' "$B" "$Z"
     printf '                  (writes BACKUP_ORDER). "protected" = included in the nightly run.\n'
     printf '    %s3 Back up%s      Run a backup now: all protected guests (stream/batch), a single\n' "$B" "$Z"

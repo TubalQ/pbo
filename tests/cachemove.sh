@@ -602,6 +602,12 @@ cp "$CFG" "$RUN/etc/config.lib"; sed -i "s|^CACHE_DIR=.*|CACHE_DIR=$RUN/c/fresh|
 out="$(env TEST_RUN="$RUN" TEST_NODE=pve1 PBO_CONFIG="$RUN/etc/config.lib" bash "$RUN/lib-ensure.sh" 2>&1)"
 grep -q 'rc=4 the config no longer names' <<<"$out" && [[ ! -e "$RUN/c/fresh/repo/config" ]] \
     && ok "_restic_ensure: a repo the config no longer names (it changed after the start) is not created" || bad "ensure fresh: $out"
+# CM_INIT_PLANNED (and RIP_KEY) are set by the plan of `pbo init` only: from
+# the environment they change nothing, the check above still refuses
+cp "$CFG" "$RUN/etc/config.lib"; sed -i "s|^CACHE_DIR=.*|CACHE_DIR=$RUN/c/fresh2|" "$RUN/etc/config.lib"
+out="$(env TEST_RUN="$RUN" TEST_NODE=pve1 CM_INIT_PLANNED=1 RIP_KEY=from-the-environment PBO_CONFIG="$RUN/etc/config.lib" bash "$RUN/lib-ensure.sh" 2>&1)"
+grep -q 'rc=4 the config no longer names' <<<"$out" && [[ ! -e "$RUN/c/fresh2/repo/config" ]] \
+    && ok "_restic_ensure: CM_INIT_PLANNED=1 from the environment does not turn the check off (only init's plan sets it)" || bad "ensure env CM_INIT_PLANNED: $out"
 
 # --- a cache repo pinned outside the cache stays where it is: it may be created again -------------------
 reset "RESTIC_CACHE_REPO=$RUN/pinned/repo"

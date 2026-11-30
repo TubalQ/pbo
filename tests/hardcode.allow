@@ -5,6 +5,7 @@
 
 # --- what the system and Proxmox VE fix ----------------------------------------------
 :/dev/(null|urandom)$                                     the kernel's devices
+^lib/init.sh:/dev/fd/$                                    a file init opened once, read again through its descriptor (/dev/fd/N: the same file, whatever happens to its path)
 :/proc(/|$)                                               procfs: the mount table, open file descriptors, process command lines
 ^lib/jobs.sh:/run/systemd/system$                         systemd's own marker that it runs as init (sd_booted)
 :/etc/os-release$                                         the os-release(5) file every systemd distribution has

@@ -310,7 +310,7 @@ _perm_entry() {
     # and every backup fails without the key
     if [[ "$n" == RESTIC_PASSWORD_FILE && ! -r "$p" ]]; then
         if (( PERM_KEY_MISSING_OK )) && [[ ! -e "$p" && ! -L "$p" ]]; then
-            _perm_find warn "$p" "DR key $p not created yet ('pbo setup' creates it)"
+            _perm_find warn "$p" "DR key $p not created yet ('pbo init' creates it)"
         else
             _perm_find fail "$p" "DR key $p missing or unreadable"
         fi
@@ -602,7 +602,7 @@ _perm_change_text() {
 # doctor's own flags (_doctor_args), 0 for a caller that never parsed them.
 DOCTOR_FIX=0 DOCTOR_FIX_PARENTS=0 DOCTOR_PERMS_ONLY=0 DOCTOR_REPORT=0 DP_CHANGES_JSON=null
 # PERM_KEY_MISSING_OK=1 (doctor --perms-only): a DR key that does not exist yet
-# is a warning, not a failure. install.sh runs --perms-only before `pbo setup`
+# is a warning, not a failure. install.sh runs --perms-only before `pbo init`
 # made the key, and no permission fix can create it; full doctor still fails.
 PERM_KEY_MISSING_OK=0
 

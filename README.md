@@ -359,9 +359,15 @@ Global flags:
   -V, --version       the version
 
 Commands:
-  setup                       setup wizard (safe to re-run: Enter keeps each setting)
+  init [--repos-only] [--plan]
+                              the whole setup, step by step on a terminal (safe to re-run: Enter
+                              keeps each setting); without one, with --json or --repos-only: create
+                              or verify the repos only; --plan: what each step would do, nothing written
+  init --answers <file>|- [--set <KEY>=<value>] [--yes]
+  init --set <KEY>=<value>... [--password-file <file>] [--rest-pass-file <file>] [--env-file <file>] [--ssh-key <file>] [--dr-key-stdin] [--yes]
+                              the same steps without questions; a secret only by path (or stdin)
+  setup                       the same as init (an alias)
   menu                        interactive prompt
-  init                        create or verify the repo
   backup [--queue] <vmid>     back up one guest (--queue: wait for the lock instead of failing)
   preflight <vmid>            run the preflight checks only
   run-schedule [--stream|--batch]   back up this node's guests

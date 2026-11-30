@@ -32,7 +32,7 @@
 #    every node of the cluster: its public half is in pmxcfs' authorized_keys).
 #    One default key left is exported as one that may be the login; several
 #    stop the export (78, nothing written): pbo does not guess which one logs
-#    in, the command (-i, as `pbo setup` writes it) or --ssh-key names it. A
+#    in, the command (-i, as `pbo init` writes it) or --ssh-key names it. A
 #    command that does not run ssh, or one with quotes or a backslash (restic
 #    splits it as a shell does, pbo's reader by blanks, so a quoted password
 #    would come out as a host or a port), is not read: a note says so. Where
@@ -383,7 +383,7 @@ _key_sftp() {
             KX_NOTES+=("$f is this Proxmox node's cluster key (root login on the nodes of the cluster): not in it; if the SFTP server logs in with it, name it with -i in RESTIC_SFTP_COMMAND, or 'pbo key export --ssh-key $f' (or --no-ssh-key, and copy it yourself)")
         done
         if (( ${#cand[@]} > 1 )); then
-            (( nokey )) || die "$EX_CONFIG" "key export: RESTIC_SFTP_COMMAND names no key (-i) and ssh's default keys ${cand[*]} exist here: pbo does not guess which one logs in to the SFTP server. Name it with -i in RESTIC_SFTP_COMMAND ('pbo setup' writes it), or export that one with --ssh-key FILE (or --no-ssh-key); nothing was written"
+            (( nokey )) || die "$EX_CONFIG" "key export: RESTIC_SFTP_COMMAND names no key (-i) and ssh's default keys ${cand[*]} exist here: pbo does not guess which one logs in to the SFTP server. Name it with -i in RESTIC_SFTP_COMMAND ('pbo init' writes it), or export that one with --ssh-key FILE (or --no-ssh-key); nothing was written"
             knote="ssh's default keys ${cand[*]} (the command names none: put -i <key> in RESTIC_SFTP_COMMAND)"
         fi
         pick=("${cand[@]+"${cand[@]}"}")
@@ -498,7 +498,7 @@ _key_build() {
     KX_ITEMS=() KX_NOTES=() KX_BLOCKS='' KX_TEXT='' KX_CRED='' KX_ENV_NAMES=''
     # the DR key
     [[ -n "${RESTIC_PASSWORD_FILE:-}" ]] || die "$EX_CONFIG" "key export: RESTIC_PASSWORD_FILE is not set: there is no DR key to export"
-    _key_read "$RESTIC_PASSWORD_FILE" || die "$EX_CONFIG" "key export: the DR key $RESTIC_PASSWORD_FILE is missing or unreadable: nothing to export ('pbo setup' makes one)"
+    _key_read "$RESTIC_PASSWORD_FILE" || die "$EX_CONFIG" "key export: the DR key $RESTIC_PASSWORD_FILE is missing or unreadable: nothing to export ('pbo init' makes one)"
     pw="$_KR"; _KR=''
     while [[ "$pw" == *$'\n' ]]; do pw="${pw%$'\n'}"; done
     [[ -n "$pw" ]] || die "$EX_CONFIG" "key export: the DR key $RESTIC_PASSWORD_FILE is empty"
@@ -571,7 +571,7 @@ _key_build() {
     KX_TEXT="# pbo DR export of node $(_local_node) (pbo ${VERSION:-}, $(date --iso-8601=seconds)). SECRET: whoever holds it can read every backup.
 # Store it off this host (a password manager, offline media), then delete it here.
 # KEY=value lines: the value is the rest of the line as it is (copy it; do not source this file).
-# A new host: install pbo, give 'pbo setup' this file at the DR key step, and put each
+# A new host: install pbo, give 'pbo init' this file at the DR key step, and put each
 # block below where its BEGIN line says. Without pbo: RUNBOOK.md, \"Recovery without the tool\".
 $(printf '%s\n' "${lines[@]}")
 ${KX_BLOCKS}"

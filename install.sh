@@ -2,24 +2,26 @@
 # install.sh: installs pbo on a Proxmox host. Idempotent.
 # NEVER enables the timer automatically (it prints how to do that yourself).
 # A host install writes no /etc/pbo/config: pbo runs on the schema defaults
-# until `pbo setup` writes one (the example config stays in SHAREDIR, see
+# until `pbo init` writes one (the example config stays in SHAREDIR, see
 # inst_program). A janitor gets its config from the janitor example, whose
 # repo path is commented out, so nothing points at a repo until it is set.
 #
 # Run as root on the host:  ./install.sh [--integration standalone|both|integrated] [--force]
 #                           ./install.sh --janitor [--user <name>] [--force]
 #
-# --integration (ADR 0007): how pbo works with Proxmox VE.
+# --integration (ADR 0007): which files of the Proxmox integration go in.
 #   standalone  pbo.timer backs up every guest (the default, as before 0.5)
 #   both        PVE backup jobs to the `pbo` storage own the guests they select,
 #               pbo.timer backs up the rest
 #   integrated  only PVE backup jobs back up guests
 # Resolution: the flag, else PBO_INTEGRATION in the existing config (kept), else
-# a question on a terminal, else standalone. For both/integrated the PVE
-# versions are checked before any file is copied; then the storage plugin, the
-# vzdump hook and the catalogue/mount units are installed (not enabled). The
-# storage itself is never created here: `pbo integrate enable` (or `pbo setup`)
-# does that once the repo exists. An explicit `--integration standalone` on a
+# standalone. install.sh asks nothing about it: the mode is chosen in pbo
+# init's integration step (only where the plugin is installed). For
+# both/integrated the PVE versions are checked before any file is copied; then
+# the storage plugin, the vzdump hook and the catalogue/mount units are
+# installed (not enabled). The storage itself is never created here: `pbo init`
+# (or `pbo integrate prepare` and `register`) does that once the repo exists.
+# An explicit `--integration standalone` on a
 # host whose config is both/integrated runs `pbo integrate disable` first, then
 # removes the plugin.
 #
@@ -236,8 +238,10 @@ inst_is_tty() {
     [[ -t 0 && -t 1 ]]
 }
 
-# inst_resolve_mode: MODE, MODE_SOURCE (flag|config|prompt|default), MODE_NOTE,
-# CFG_MODE (what the config says). Host only.
+# inst_resolve_mode: MODE, MODE_SOURCE (flag|config|default), MODE_NOTE,
+# CFG_MODE (what the config says). Host only. No question, terminal or not:
+# the mode is chosen in pbo init's integration step, the one place for it
+# (--integration installs the files a mode needs).
 inst_resolve_mode() {
     CFG_MODE="$(inst_config_mode "$CFGDIR/config")"
     MODE_NOTE=""
@@ -246,19 +250,6 @@ inst_resolve_mode() {
     elif [[ -n "$CFG_MODE" ]]; then
         MODE="$CFG_MODE"; MODE_SOURCE=config
         MODE_NOTE="keeping PBO_INTEGRATION=$CFG_MODE from $CFGDIR/config (change it with --integration)"
-    elif inst_is_tty; then
-        printf '\nHow should pbo work with Proxmox VE?\n'
-        printf '  [1] standalone (default): pbo.timer backs up every guest, as before\n'
-        printf '  [2] both: PVE backup jobs to the pbo storage own their guests, pbo.timer the rest\n'
-        printf '  [3] integrated: only PVE backup jobs back up guests\n'
-        local a; read -r -p "Choice [1]: " a || a=""
-        case "${a:-1}" in
-            1|standalone) MODE=standalone ;;
-            2|both) MODE=both ;;
-            3|integrated) MODE=integrated ;;
-            *) die "no such choice: '$a' (1, 2 or 3)" ;;
-        esac
-        MODE_SOURCE=prompt
     else
         MODE=standalone; MODE_SOURCE=default
     fi
@@ -418,7 +409,7 @@ inst_integration_files() {
 
 inst_deps() {
     echo "==> Dependencies"
-    # restic jq zstd flock curl openssl: the tool + the setup wizard (openssl mints
+    # restic jq zstd flock curl openssl: the tool + pbo init (openssl mints
     # the DR key). ssh/sftp/ssh-keygen/ssh-keyscan come from openssh-client, which
     # the wizard uses to make and pin an SSH key and to test the connection.
     # setfacl/getfacl (acl): the CACHE_DIR entry an unprivileged CT's vzdump
@@ -516,7 +507,7 @@ inst_program() {
 # copied from the example it would pin every key the example sets (the
 # CACHE_DIR line among them, which the wizard then keeps as "configured")
 # and look like a finished setup; pbo runs on the schema defaults without
-# one, and `pbo setup` writes the keys the operator chooses. An example an
+# one, and `pbo init` writes the keys the operator chooses. An example an
 # older install.sh left in $CFGDIR is refreshed, so it never goes stale.
 inst_config() {
     echo "==> Config"
@@ -532,7 +523,7 @@ inst_config() {
         chown "root:$JUSER" "$CFGDIR/config"; chmod 0640 "$CFGDIR/config"
         echo "    created $CFGDIR/config (0640 root:$JUSER) from $SHAREDIR/$name: set RESTIC_OFFSITE_REPO (commented out) and the password file."
     else
-        echo "    no $CFGDIR/config yet: '$BIN setup' writes it (an annotated example: $SHAREDIR/$name)."
+        echo "    no $CFGDIR/config yet: '$BIN init' writes it (an annotated example: $SHAREDIR/$name)."
     fi
 }
 
@@ -647,8 +638,10 @@ inst_integration() {
     inst_integration_files
 }
 
-# The host's timers and what each does, in the order the closing message lists them.
+# The host's timers and what each does, in the order the closing message lists them;
+# the name `pbo timers enable` takes for each.
 HOST_TIMERS=(pbo.timer pbo-prune.timer pbo-verify.timer pbo-test-restore.timer)
+declare -A HOST_TIMER_NAME=([pbo.timer]=backup [pbo-prune.timer]=prune [pbo-verify.timer]=verify [pbo-test-restore.timer]=test-restore)
 declare -A HOST_TIMER_DESC=(
     [pbo.timer]="backups, nightly: SCHEDULE_BACKUP"
     [pbo-prune.timer]="prune, weekly: SCHEDULE_PRUNE"
@@ -657,21 +650,22 @@ declare -A HOST_TIMER_DESC=(
 )
 
 # inst_final_timers: the timers part of the closing message. None enabled (a
-# fresh install): how to enable them. Otherwise each timer's state, and the
-# command for each one that is not enabled.
+# fresh install): pbo init offers them, and how to enable them by hand
+# (`pbo timers enable`, never systemctl itself). Otherwise each timer's state,
+# and the command for each one that is not enabled.
 inst_final_timers() {
     local t on=() off=()
     for t in "${HOST_TIMERS[@]}"; do
         if inst_unit_enabled "$t"; then on+=("$t"); else off+=("$t"); fi
     done
     if (( ${#on[@]} == 0 )); then
-        printf '\nThe wizard offers to enable the schedule at the end. To do it by hand instead:\n'
-        for t in "${HOST_TIMERS[@]}"; do printf '  %-39s  (%s)\n' "systemctl enable --now $t" "${HOST_TIMER_DESC[$t]}"; done
+        printf '\npbo init offers to enable the timers (the restore test only on a yes). By hand instead:\n'
+        for t in "${HOST_TIMERS[@]}"; do printf '  %-39s  (%s)\n' "pbo timers enable ${HOST_TIMER_NAME[$t]}" "${HOST_TIMER_DESC[$t]}"; done
     else
         printf '\nTimers (install.sh never enables or disables one):\n'
         for t in "${HOST_TIMERS[@]}"; do
             if [[ " ${on[*]} " == *" $t "* ]]; then printf '  %-24s %-12s (%s)\n' "$t" enabled "${HOST_TIMER_DESC[$t]}"
-            else printf '  %-24s %-12s (%s): systemctl enable --now %s\n' "$t" "NOT enabled" "${HOST_TIMER_DESC[$t]}" "$t"; fi
+            else printf '  %-24s %-12s (%s): pbo timers enable %s\n' "$t" "NOT enabled" "${HOST_TIMER_DESC[$t]}" "${HOST_TIMER_NAME[$t]}"; fi
         done
     fi
     cat <<EOF
@@ -719,7 +713,8 @@ inst_final_integration() {
     if (( ${#have[@]} == 0 )); then cat <<EOF
 
 Proxmox integration: $MODE. The storage plugin, the vzdump hook and the units are
-in place; the storage itself is not created yet. Once the repo exists:
+in place; the storage itself is not created yet. pbo init sets it up (its
+Proxmox integration step), or by hand once the repo exists:
   $BIN --dry-run integrate enable $MODE    (what it would change)
   $BIN integrate enable $MODE              (adds the pbo storage, the hook line in
                                          $VZDUMP_CONF, pbo-catalog.timer)
@@ -747,9 +742,9 @@ inst_final_message() {
 
 Installed: pbo (Proxmox Backup Offsite).
 
-  Setup:      $BIN setup      guided wizard: SSH key, SFTP target, repo, DR key,
-                              retention, guests, Proxmox integration and (offered)
-                              the timers — everything.
+  Setup:      $BIN init       the guided setup: the offsite target, the DR key, the
+                              cache, the repos, guests, the Proxmox integration, the
+                              timers, the DR key export, a first backup (safe to rerun)
   Interface:  $BIN menu       open the interactive prompt
   Health:     $BIN doctor     check repo, timer, key perms, per-guest age
 EOF
@@ -809,25 +804,24 @@ main() {
     inst_offer_setup
 }
 
-# inst_offer_setup: the interactive first-run setup, offered on a terminal
-# only. Its exit status is about the configuration, not the install, which is
-# complete by now: it is reported, never returned (under set -e a plain call
-# would end install.sh with it; right after a first setup that is doctor's
-# 69, since no guest has a snapshot before the first backup).
+# inst_offer_setup: `pbo init`, offered on a terminal only. Its exit status is
+# about the configuration, not the install, which is complete by now: it is
+# reported, never returned (under set -e a plain call would end install.sh
+# with it).
 inst_offer_setup() {
     local _ans setup_rc=0
     if inst_is_tty; then
         printf '\n'
-        read -r -p "Run the interactive setup wizard now? [Y/n] " _ans
+        read -r -p "Run pbo init now? [Y/n] " _ans
         if [[ -z "$_ans" || "$_ans" == [Yy]* ]]; then
-            PBO_SETUP_INTEGRATION="$MODE" "$BIN" setup || setup_rc=$?
-            (( setup_rc == 0 )) || echo "    '$BIN setup' ended with exit $setup_rc (its closing text above says what); the install itself is complete. Fix what it named, then run '$BIN setup' again, or '$BIN doctor' after the first backup."
+            "$BIN" init || setup_rc=$?
+            (( setup_rc == 0 )) || echo "    '$BIN init' ended with exit $setup_rc (its closing text above says what); the install itself is complete. Fix what it named, then run '$BIN init' again (it keeps what is set)."
         else
-            echo "OK, run '$BIN setup' whenever you're ready."
+            echo "OK, run '$BIN init' whenever you're ready."
         fi
     else
-        if [[ -f "$CFGDIR/config" ]]; then echo "Non-interactive install: '$BIN setup' changes the configuration, '$BIN doctor' checks it."
-        else echo "Non-interactive install, not configured yet: run '$BIN setup'."; fi
+        if [[ -f "$CFGDIR/config" ]]; then echo "Non-interactive install: '$BIN init' changes the configuration (a terminal, or --answers FILE --yes), '$BIN doctor' checks it."
+        else echo "Non-interactive install, not configured yet: run '$BIN init' (on a terminal, or with --answers FILE --yes)."; fi
     fi
     return 0
 }

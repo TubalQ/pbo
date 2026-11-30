@@ -31,6 +31,10 @@
 #   TEST_GUARD_DEFAULTS  the same for other keys: "KEY=PATH ..." (space-
 #               separated, each PATH below TEST_RUN), e.g. NTFY_CREDS_FILE for
 #               a test of what pbo does when nothing sets it
+#   TEST_INIT_TTY  1: `pbo init` (and setup) take stdin and stdout for a
+#               terminal, so the guide runs on piped answers; 0: neither is
+#               one. Unset: the real test (lib/init.sh _init_tty), which no
+#               environment variable of production code bypasses
 # The wrappers replace functions pbo sourced at start; none of them is loaded
 # lazily again later (each loader checks that its function exists first).
 [[ "${TEST_RUN:-}" == /*/run* ]] || { echo "run_dir_guard: TEST_RUN must be set to the suite's run directory" >&2; exit 99; }
@@ -80,6 +84,12 @@ if [[ -n "${TEST_GUARD_DEFAULTS:-}" ]]; then
         done
     }
 fi
+case "${TEST_INIT_TTY:-}" in
+    1) _init_tty() { return 0; } ;;
+    0) _init_tty() { return 1; } ;;
+    '') ;;
+    *) echo "run_dir_guard: TEST_INIT_TTY must be 1, 0 or unset" >&2; exit 99 ;;
+esac
 GUARD_KEYS='LOCK_DIR STATE_DIR LOG_DIR CACHE_DIR RESTIC_CACHE_DIR RESTIC_PASSWORD_FILE RESTIC_ENV_FILE NTFY_CREDS_FILE
     PBO_SYSTEMD_DIR PBO_PVE_CFS_DIR PVE_STORAGE_CFG PBO_PVE_STORAGE_CFG VZDUMP_CONF VZDUMP_LOCK PBO_PVE_LXC_DIR
     PBO_PVE_QEMU_DIR PBO_CATALOG PVE_SPOOL_DIR PVE_STAGING_DIR PVE_CATALOG_MOUNT_DIR PBO_PERMS_CONFIG_DIR
@@ -151,21 +161,26 @@ _setup_keygen() { _guard_ok "$1" || _guard_stop "the key $1"; _guard_real_setup_
 # (`pbo --dry-run init`): each of pbo's writers stops pbo (99) when it runs:
 # the directories it makes at start, a missing CACHE_DIR a command makes, a
 # repo init, the locks, the config, the drop-ins, the wizard's files, the
-# cache move's journal, the metrics, init's completion stamp, the
-# integration's readiness stamp, and a
+# cache move's journal, the metrics, init's completion stamp, its marker of a
+# first setup and its lock, the integration's readiness stamp, and a
 # log, audit or JSON marker file that is set (an empty one writes nothing).
 # The test compares the run directory before and after as well: this only
 # names the writer.
 if [[ "${TEST_GUARD_NO_WRITE:-0}" == 1 ]]; then
     _guard_wrote() { echo "run_dir_guard: $1 ran, but this command must write nothing" >&2; exit 99; }
     for _guard_f in ensure_dirs restic_init _restic_ensure acquire_global_lock acquire_vmid_lock acquire_schedule_lock \
-                    acquire_cache_lock _integ_lock _cfg_write_locked _sched_write _sched_remove _setup_write_file \
-                    _setup_keygen _integ_write_file _integ_stamp_write _integ_stamp_remove _cm_jsave \
-                    _metrics_write _metrics_event json_open _cache_dir_ensure _init_mark_completed; do
+                    acquire_cache_lock _integ_lock _cfg_write_locked _sched_write _sched_remove \
+                    _integ_write_file _integ_stamp_write _integ_stamp_remove _cm_jsave \
+                    _metrics_write _metrics_event json_open _cache_dir_ensure _init_mark_completed _init_mark_pending _init_lock; do
         declare -F "$_guard_f" >/dev/null || continue
         eval "$_guard_f() { _guard_wrote $_guard_f; }"
     done
     unset _guard_f
+    # the setup's own writers list a row in a plan (INIT_PLAN=1) and write
+    # nothing there: that branch may run (a rest-server password file, the
+    # credentials file, a key pair the plan shows), any other stops pbo
+    _setup_write_file() { (( ${INIT_PLAN:-0} )) || _guard_wrote _setup_write_file; _guard_ok "$1" || _guard_stop "the file $1"; _guard_real_setup_write_file "$@"; }
+    _setup_keygen() { (( ${INIT_PLAN:-0} )) || _guard_wrote _setup_keygen; _guard_ok "$1" || _guard_stop "the key $1"; _guard_real_setup_keygen "$@"; }
     eval "_guard_real_audit_json() $(declare -f _audit_json | tail -n +2)"
     _audit_json() { [[ -z "${AUDIT_JSON:-}" ]] || _guard_wrote "_audit_json ($AUDIT_JSON)"; _guard_real_audit_json "$@"; }
     eval "_guard_real_log() $(declare -f _log | tail -n +2)"
