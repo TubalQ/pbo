@@ -359,8 +359,8 @@ K --dry-run key export --to -
 [[ $rc == 0 && -z "$out" ]] && ok "dry run --to -: no secret shown either" || bad "dry run stdout: rc=$rc $(head -c 200 <<<"$out")"
 K --json key export --to "$RUN/out/json.txt"
 if [[ $rc == 0 && "$(grep -c . <<<"$out")" == 1 ]] && jq -e --arg p "$RUN/out/json.txt" '.schema == 1 and .command == "key" and .ok and .status == "ok"
-        and .path == $p and .written and .mode == "0600" and .ssh_key and (.contents | map(.item)) as $i
-        | ($i | index("dr-key")) and ($i | index("offsite-repo")) and ($i | index("ssh-key")) and ($i | index("sftp-command"))
+        and .path == $p and .written and .mode == "0600" and .ssh_key
+        and ((.contents | map(.item)) as $i | ["dr-key", "offsite-repo", "ssh-key", "sftp-command"] | all(. as $k | $i | index($k) != null))
         and all(.contents[]; (.detail | type) == "string")' >/dev/null 2>&1 <<<"$out"; then
     ok "--json: one object with the path, written, the mode and the contents (item, detail)"
 else bad "--json: rc=$rc $out"; fi
