@@ -122,7 +122,11 @@ rdo_metrics() {
 # --- JSON audit log ---------------------------------------------------------
 _audit_json() {                       # <json-object>
     local f="${AUDIT_JSON:-}"
-    [[ -n "$f" ]] || return 0
+    if [[ -z "$f" ]]; then
+        # a janitor command that stays root: kept for JANITOR_USER (audit_log)
+        [[ -z "${_PBO_JA_JSON:-}" || -z "$1" ]] || _PBO_JA_JLINES+=("$1")
+        return 0
+    fi
     ( umask 077; printf '%s\n' "$1" >> "$f" ) 2>/dev/null || true
 }
 # PBO_AUDIT_USER: set by the job runner or a wrapper to the person who asked for the

@@ -827,7 +827,13 @@ integrate_enable() {
         (( rc == 0 )) || die "$EX_UNAVAILABLE" "integrate enable: the catalogue refresh failed (exit $rc), nothing in PVE was changed"
     fi
 
-    # 3. directories (before the storage: activate_storage needs its path)
+    # 3. directories (before the storage: activate_storage needs its path); the
+    # spool and staging lie in the cache: a missing CACHE_DIR first, with its
+    # permissions, not as a parent install -d makes on the way
+    if [[ "${DRY_RUN:-0}" == 1 && ! -d "$CACHE_DIR" ]]; then
+        log_info "[dry-run] would create CACHE_DIR $CACHE_DIR (the permission table's mode)"
+    fi
+    _cache_dir_ensure "integrate enable"
     if (( ! co )) && [[ ! -d "$spool/dump" ]]; then
         _integ_run install -d -m 0755 "$spool" "$spool/dump" || die "$EX_CANTCREAT" "integrate: cannot create $spool/dump"
         [[ "${DRY_RUN:-0}" == 1 ]] || _cache_dir_protect

@@ -125,6 +125,8 @@ ingest_archive() {
     # another ingest (the hook or --pending) may have taken it between the check and the lock
     [[ -f "$src" && ! -L "$src" ]] || die "$EX_DATAERR" "ingest: $base is no longer in the spool (ingested by another run?)"
     [[ -r "$RESTIC_PASSWORD_FILE" ]] || die "$EX_CONFIG" "ingest: missing password file $RESTIC_PASSWORD_FILE (the archive stays in the spool)"
+    # a spool elsewhere on its filesystem leaves CACHE_DIR to be made here, with its permissions
+    _cache_dir_ensure ingest
     mkdir -p "$dumpdir" "$JOBS_DIR" || die "$EX_CANTCREAT" "ingest: cannot create $dumpdir (the archive stays in the spool)"
     # a rename, never a copy: the spool must be on the cache's filesystem (doctor checks it too)
     _ingest_same_fs "$(dirname -- "$src")" "$dumpdir" \

@@ -77,8 +77,10 @@ source "${SELF_DIR}/lib/perms.sh"
 source "${SELF_DIR}/lib/cachemove.sh"
 # shellcheck source=lib/report.sh
 source "${SELF_DIR}/lib/report.sh"
+# shellcheck source=lib/init.sh
+source "${SELF_DIR}/lib/init.sh"
 
-readonly VERSION="0.6.2"
+readonly VERSION="0.7.0-dev"
 
 # ---------------------------------------------------------------------------
 # Global flags (before the subcommand). --json and --dry-run are global and
@@ -140,6 +142,16 @@ Commands:
   timers apply                write the timers' schedule drop-ins from the config (<timer>.d/
                               schedule.conf; none for a default), daemon-reload, restart the
                               enabled ones whose schedule changed (install.sh and the .deb run it)
+  timers enable default|<name>...
+                              enable and start timers: default is pbo.timer, pbo-prune.timer and
+                              pbo-verify.timer (on a janitor pbo-janitor.timer, which first gets
+                              User=/Group= JANITOR_USER in a drop-in); a name is backup, prune,
+                              verify, test-restore, catalog, janitor or the unit. The restore
+                              test boots guests: it is enabled only by name. The schedule
+                              drop-ins are written first (as timers apply); a timer already
+                              enabled and running is left alone; --dry-run shows the plan
+  timers disable all|default|<name>...
+                              disable and stop timers (all: every pbo timer of this role)
   config [show]               the effective configuration (secrets never shown)
   config list [--all]         the keys for this role: value, source, type (--all: test hooks and
                               the other role's keys too)
@@ -274,6 +286,9 @@ cmd_backup() {
     acquire_vmid_lock "$vmid"
     acquire_global_lock "$mode" "backup" "$vmid"
     acquire_cache_lock backup
+    # the dump goes below CACHE_DIR: made here when it is missing (a dry run
+    # makes nothing; its preflight says it would be made)
+    _cache_dir_ensure backup
 
     # Preflight. FAIL → abort before any dump.
     local rc=0
@@ -451,6 +466,7 @@ cmd_test_restore() {
 cmd_backup_host() {
     acquire_global_lock "now" "backup-host" "$(_local_node)"
     acquire_cache_lock backup-host
+    _cache_dir_ensure backup-host   # the metadata is staged below CACHE_DIR
     rdo_backup_host
 }
 
@@ -506,6 +522,9 @@ _pbo_on_exit() {
         fi
     fi
     audit_command_end "$rc"
+    # a janitor command that stayed root: its audit lines, this record too,
+    # go to the janitor's log as JANITOR_USER (lib/appendonly.sh)
+    _janitor_audit_flush
 }
 
 # _pbo_stateless <args after the command>: `help` and `config template`, run
@@ -554,6 +573,15 @@ main() {
     if [[ "$PBO_COMMAND" == help || ( "$PBO_COMMAND" == config && "${1:-}" == template ) ]]; then
         _pbo_stateless "$@"; exit "$EX_OK"
     fi
+    # `_post-install` (hidden: install.sh and the packages' postinst run it)
+    # runs before load_config too: it must report a config pbo refuses instead
+    # of stopping on it, and it writes nothing of its own. Each of its steps is
+    # a pbo of its own, which loads the config, logs and audits as usual. It
+    # never fails: a postinst that exits non-zero breaks apt (lib/init.sh).
+    if [[ "$PBO_COMMAND" == _post-install ]]; then
+        _post_install "$@" || true
+        exit "$EX_OK"
+    fi
 
     # PBO_SUBCOMMAND: `config check|set|unset` stay root on a janitor
     # (_role_check). PBO_CFG_LENIENT: `config check` must report a config pbo
@@ -576,7 +604,8 @@ main() {
         PBO_SUBCOMMAND="${1:-}"
         [[ "$PBO_SUBCOMMAND" == _umount ]] && PBO_CFG_LENIENT=1
     elif [[ "$PBO_COMMAND" == timers ]]; then
-        # `timers apply` stays root on a janitor: the drop-ins are root's
+        # `timers apply|enable|disable` stay root on a janitor: the drop-ins
+        # and the units are root's
         PBO_SUBCOMMAND="${1:-}"
     fi
     load_config

@@ -377,6 +377,11 @@ Commands:
   guests                      every guest: policy, newest snapshot, staleness, last restore test
   timers                      the pbo timers: enabled, schedule and its source, next and last run
   timers apply                write the timers' schedule drop-ins from the config (SCHEDULE_*)
+  timers enable default|<name>...
+                              enable and start timers: default is backup, prune and verify (on a
+                              janitor its own timer, run as JANITOR_USER); the restore test only by name
+  timers disable all|default|<name>...
+                              disable and stop timers
   config [show]               the effective configuration (secrets never shown)
   config list [--all] | get <KEY> | template [--role host|janitor]
   config check [--file F [--shared]] [--role host|janitor] [--compare-bash]

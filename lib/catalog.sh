@@ -358,6 +358,8 @@ catalog_materialize() {
     acquire_cache_lock "catalog materialize"
     local dir="$PVE_STAGING_DIR" dest
     if [[ ! -d "$dir" ]]; then
+        # staging below a missing CACHE_DIR: the cache with its permissions first
+        [[ "$dir" != "${CACHE_DIR%/}"/* ]] || _cache_dir_ensure "catalog materialize"
         ( umask 077; mkdir -p -- "$dir" ) 2>/dev/null || die "$EX_CANTCREAT" "catalog: cannot create $dir"
     fi
     [[ -L "$dir" ]] && die "$EX_CONFIG" "catalog: PVE_STAGING_DIR $dir is a symlink"

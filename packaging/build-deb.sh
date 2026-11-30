@@ -60,44 +60,31 @@ set -e
 if [ "$1" = configure ]; then
     install -d -m 0700 /etc/pbo
     install -d -m 0755 /var/log/pbo /var/lib/pbo /var/lib/pbo/jobs
-    # pbo 0.6 reads the config instead of sourcing it: name the lines it
-    # refuses (every command then stops with 78) or warns about. Reported only:
-    # dpkg cannot stop an upgrade that is already unpacked (install.sh refuses
-    # before changing anything).
-    if [ -f /etc/pbo/config ]; then
-        rc=0; out="$(/usr/sbin/pbo config check 2>&1)" || rc=$?
-        if [ "$rc" != 0 ] || printf '%s\n' "$out" | grep -q -e ': warning: '; then
-            echo "pbo: 'pbo config check' on /etc/pbo/config (exit $rc):"
-            printf '%s\n' "$out" | sed 's/^/    /'
-        fi
-    fi
     command -v systemctl >/dev/null 2>&1 && systemctl daemon-reload || true
-    # the timer schedules of an existing config (SCHEDULE_*) as drop-ins next to
-    # the units: drop-ins in /etc survive an upgrade, this re-applies a config
-    # edited by hand. Reported only, like the config check.
-    if [ -f /etc/pbo/config ]; then
-        rc=0; out="$(/usr/sbin/pbo timers apply 2>&1)" || rc=$?
-        [ "$rc" = 0 ] || { echo "pbo: 'pbo timers apply' (exit $rc):"; printf '%s\n' "$out" | sed 's/^/    /'; }
-    fi
-    # the permission table on the files an earlier install left (an existing
-    # config, the DR key, the directories), as install.sh does: through
-    # `pbo doctor --fix --perms-only`, only when a config exists (without one
-    # there is nothing of the operator's to fix yet). Reported only: it never
-    # fails the install (pbo doctor --fix can run any time).
-    if [ -f /etc/pbo/config ]; then
-        rc=0; out="$(/usr/sbin/pbo doctor --fix --perms-only 2>&1)" || rc=$?
-        [ -z "$out" ] || { echo "pbo: 'pbo doctor --fix --perms-only':"; printf '%s\n' "$out" | sed 's/^/    /'; }
-        [ "$rc" = 0 ] || echo "pbo: the permission check reported problems (exit $rc); fix them, then run 'pbo doctor --fix'."
-    fi
     # Proxmox notification templates, cluster-wide via pmxcfs (plain cp, no chmod)
     if [ -d /etc/pve ]; then
         mkdir -p /etc/pve/notification-templates/default 2>/dev/null \
             && cp /usr/share/pbo/templates/pbo-*.hbs /etc/pve/notification-templates/default/ 2>/dev/null \
             || echo "pbo: could not install notification templates into /etc/pve (no quorum?)"
     fi
-    echo "pbo: run 'pbo setup' (PVE host) or see /usr/share/doc/pbo/examples/config.janitor.example (janitor). Timers are not enabled."
-    echo "pbo: on a janitor, ./install.sh --janitor --user <rest-server user> sets the unit's User= and the state/log ownership;"
-    echo "     with only this package, do it by hand (systemctl edit pbo-janitor.service; chown <user> /var/lib/pbo /var/log/pbo)."
+    # what every installation ends with, as install.sh does (lib/init.sh): the
+    # config check (pbo 0.6 reads the config instead of sourcing it; a refused
+    # line is reported, dpkg cannot stop an upgrade that is already unpacked),
+    # the permission table when a config exists, the timer schedules of the
+    # config as drop-ins when a config exists (they survive an upgrade in /etc;
+    # this re-applies a config edited by hand), the template check and the
+    # status block. It asks nothing, never enables or disables a timer, never
+    # touches the Proxmox integration, and never fails configure.
+    /usr/sbin/pbo _post-install --layout deb --quiet </dev/null || true
+    if [ ! -f /etc/pbo/config ]; then
+        # The status block names 'pbo init' as the next step, but init still
+        # sets up the repos only and stops without a DR key: until it is the
+        # whole setup, a fresh host is pointed at the wizard as well. This line
+        # goes when cmd_init runs the full flow.
+        echo "pbo: on a PVE host, 'pbo setup' is the guided setup for now ('pbo init' becomes the whole setup in 0.7.0)."
+        echo "pbo: a janitor (next to an append-only repo): /etc/pbo/config from /usr/share/doc/pbo/examples/config.janitor.example,"
+        echo "     then 'pbo doctor --fix' (its directories become JANITOR_USER's) and 'pbo timers enable default' (it runs as JANITOR_USER)."
+    fi
 fi
 PI
 cat > "$ROOT/DEBIAN/postrm" <<'PR'
@@ -157,6 +144,10 @@ if [ "$1" = configure ]; then
     command -v systemctl >/dev/null 2>&1 && systemctl daemon-reload || true
     echo "pbo-pve-storage: plugin installed; storage.cfg was not changed."
     echo "pbo-pve-storage: run 'pbo integrate enable both' (or integrated) to add the pbo storage."
+    # the same end as pbo's own postinst (lib/init.sh): the catalogue and mount
+    # units are new here, and the status block names the timers that run. It
+    # never enables a timer, never adds the storage, never fails configure.
+    /usr/sbin/pbo _post-install --layout deb --quiet </dev/null || true
 fi
 PI
 cat > "$PROOT/DEBIAN/prerm" <<'PR'

@@ -3,6 +3,118 @@
 Versions follow [semver](https://semver.org/). Until 1.0, a minor bump can change
 behaviour; the entry says so when it does.
 
+## 0.7.0 (unreleased)
+
+The building blocks of the new `pbo init`, the one entry point of 0.7: which
+timers run, a cache directory that appears only once it is used, a doctor
+that does not fail a setup that has not had its first backup yet, and one
+common end for every installation. `pbo init`, `pbo setup` and the wizard
+work as in 0.6.2 for now.
+
+### Added
+
+- **`pbo timers enable <set>` and `pbo timers disable <set>`.** A set is
+  `default`, `all` (disable only) or names: `backup`, `prune`, `verify`,
+  `test-restore`, `catalog`, `janitor`, or the unit names. `default` is
+  pbo.timer, pbo-prune.timer and pbo-verify.timer on a host and
+  pbo-janitor.timer on a janitor. pbo-test-restore.timer boots a throwaway
+  copy of a guest, so no implicit set enables it: only its name does. Enable
+  writes the schedule drop-ins the way `timers apply` does first, so a timer
+  starts on the schedule the config says (a value pbo refuses for a timer of
+  the set: 78, nothing enabled), then runs `systemctl enable --now` (a timer
+  that is enabled but stopped is only started). A timer that is not running
+  gets its last-trigger stamp cleared first (`systemctl clean --what=state`):
+  every pbo timer has `Persistent=true`, so a run its calendar had while it
+  was off would otherwise start the job at once. Its first run is the next
+  one of its calendar from now; a run missed while it was off is not caught
+  up. Where systemd cannot clear the stamp (before 247) the timer is still
+  enabled and the output, the JSON (`stamp_reset`, `note`) and the audit line
+  say it may start at once. Disable runs `systemctl disable --now`. A timer already in the wanted state is left alone: no
+  systemctl call changes anything. The global `--dry-run` prints the plan,
+  `--json` one object (each timer's change, state and next run), the text
+  output each timer, its new state and its next run; every change gets an
+  audit line. Exit codes: 64 for a name that is no timer of this role, 69 when
+  systemctl fails.
+- **The janitor's timer runs as JANITOR_USER without `systemctl edit`.**
+  `pbo timers enable default` on a janitor writes the drop-in
+  `pbo-janitor.service.d/user.conf` with `User=` and `Group=` from
+  JANITOR_USER before it enables pbo-janitor.timer; root, a user that does
+  not exist, a user without a group of its own name, or a value that is no
+  user name is refused with 78 before anything changes. A janitor started as
+  root stays root for `timers enable|disable`, as for `timers apply`; the
+  audit lines of these three commands go into the janitor's own audit log,
+  appended by JANITOR_USER and tagged `(as root)` (root writes nothing in that
+  user's log directory). Before, `timers apply` as root only printed them.
+- **A grace period in doctor after a new setup.** When
+  `STATE_DIR/init_completed_at` exists (the new `pbo init` writes it at the
+  end of a successful first setup), a guest without a snapshot is a WARN
+  `not backed up yet (next run: <time>)` instead of a FAIL until pbo.timer's
+  first scheduled run after that moment plus 12 hours: that first run uploads
+  every guest in full, the longest run there is, and a host that was off at
+  the time runs it at boot. The run comes from the calendar systemd runs
+  pbo.timer on (else SCHEDULE_BACKUP), worked out with `systemd-analyze
+  calendar`; without it only a plain daily time is worked out, anything else
+  is not guessed. A guest that a PVE backup job backs up (integrated mode,
+  or a guest a job owns in both mode), and a calendar pbo cannot work out,
+  get a fixed window instead, DOCTOR_MAX_AGE after the setup (48 h by
+  default), and the message says so. After the window it is a FAIL, as
+  before. A doctor run that used the grace period says until when.
+- **"No verify recorded yet" and "no restore test recorded yet" name the next
+  run** of pbo-verify.timer or pbo-test-restore.timer, or, when the timer is
+  not enabled, the `pbo timers enable` command that enables it. Both stay
+  warnings.
+- **`pbo _post-install [--layout deb|source] [--quiet]`**, a hidden command
+  that ends every installation. It checks the config (report only), applies
+  the permission table when a config exists (`doctor --fix --perms-only`),
+  writes the timer schedules as drop-ins when a config exists (`timers
+  apply`, also when only the cluster-shared config does; without any, as when
+  pmxcfs is not mounted, the drop-ins are left alone), checks the
+  notification templates, and
+  prints a status block: the version and layout, whether this node is
+  configured, the timers that run and the next command (`pbo init` on a host
+  without a config, `pbo doctor` on a configured one). It writes nothing of
+  its own, asks nothing, never enables or disables a timer, never touches the
+  Proxmox integration, and always exits 0: a problem in a step is reported.
+- **doctor names a missing CACHE_DIR**: the default one not made yet points
+  at `pbo init`, one the config sets asks whether its disk is mounted.
+
+### Changed
+
+- **CACHE_DIR is no longer created on every start.** It used to appear
+  (`/var/cache/pbo` by default) as soon as any pbo command ran, before anyone
+  chose where the cache should live. Now only a command that writes below it
+  makes a missing one: backup, run-schedule, backup-host, ingest, fetch,
+  restore, test-restore, catalog materialize, `pbo init` for a cache repo
+  below it, and `integrate enable`. It gets the permission table's mode
+  (closed to other users, an ACL entry per unprivileged CT) and an audit
+  line. A directory that cannot be made stops the command with 73 and names
+  `pbo init` and `pbo config set CACHE_DIR`. Prune and verify of a cache repo
+  whose CACHE_DIR is missing say so instead of restic's "unable to open", and
+  make nothing. `pbo preflight` no longer creates it either: a missing one
+  passes when the backup could make it. STATE_DIR, LOCK_DIR and LOG_DIR are
+  made at every start as before.
+- **install.sh and both packages end with `pbo _post-install`.** install.sh
+  runs it in place of its own permission pass and `timers apply`
+  (`--layout source`); the postinst of `pbo` and of `pbo-pve-storage` run it
+  with `--layout deb --quiet`, so the package's output is the status block
+  plus any problem. On a host without a config the `pbo` package also names
+  `pbo setup`, the guided setup while `pbo init` still sets up the repos
+  only. install.sh's question about the integration mode and its offer to
+  run the setup wizard are as before.
+- install.sh's closing text for a janitor enables the timer with
+  `pbo timers enable default`.
+
+### Unchanged
+
+- **A host set up before 0.7 sees no difference.** Its CACHE_DIR exists, so
+  no command makes one; without `init_completed_at` doctor reports a guest
+  without a snapshot as a FAIL, exactly as in 0.6.2.
+- Every JSON field, exit code and flag of 0.6.2. `pbo init`, `pbo --dry-run
+  init`, `pbo setup` and `timers apply` behave as before (the dry run's plan
+  adds that CACHE_DIR would be made first, where that is so).
+- Installing or upgrading never enables or disables a timer and never
+  touches the Proxmox integration.
+
 ## 0.6.2 (2026-11-26)
 
 Additions only: every JSON field, exit code, flag and config key of 0.6.1

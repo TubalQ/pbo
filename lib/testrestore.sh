@@ -353,7 +353,9 @@ _doctor_testrestore() {
     local j; j="$(_tr_report_json "${TR_REPORT_DAYS:-90}" 2>/dev/null)" || j='{}'
     local newest; newest="$(_tr_records | jq -c 'max_by(.epoch) // empty' 2>/dev/null)" || newest=""
     if [[ -z "$newest" ]]; then
-        TRD_LINES+=("$warn  no restore test recorded yet (pbo test-restore <vmid>, or enable pbo-test-restore.timer)"); TRD_WARNS=1
+        # the timer boots a throwaway copy of a guest: it is enabled only by name
+        _sched_ensure
+        TRD_LINES+=("$warn  no restore test recorded yet ($(_sched_next_text pbo-test-restore.timer test-restore 'pbo test-restore <vmid>'))"); TRD_WARNS=1
     else
         local ep days max="${TR_MAX_AGE:-1814400}"   # 21 days
         ep="$(jq -r '.epoch' <<<"$newest")"; days=$(( ( $(date +%s) - ep ) / 86400 ))

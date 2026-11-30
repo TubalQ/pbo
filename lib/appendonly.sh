@@ -38,8 +38,9 @@ _role_check() {
             # PBO_JANITOR_ALLOW_ROOT=1 exists for the test suite only.
             local stay=0
             [[ "$cmd" == config ]] && case "${PBO_SUBCOMMAND:-}" in check|set|unset) stay=1 ;; esac
-            # the timer drop-ins are root's files in the systemd directory
-            [[ "$cmd" == timers && "${PBO_SUBCOMMAND:-}" == apply ]] && stay=1
+            # the timer drop-ins are root's files in the systemd directory, and
+            # only root enables, disables, starts or stops a unit
+            [[ "$cmd" == timers ]] && case "${PBO_SUBCOMMAND:-}" in apply|enable|disable) stay=1 ;; esac
             if [[ "$EUID" == 0 && "${PBO_JANITOR_ALLOW_ROOT:-0}" != 1 ]]; then
                 # root writes nothing into the janitor user's LOG_DIR: not the
                 # audit line of a command that stays root (the EXIT trap), not
@@ -47,6 +48,10 @@ _role_check() {
                 # janitor user planted, and one root creates locks that user out
                 # of its own log (the appends fail silently). stdout and stderr
                 # only; the re-exec'd pbo sets its own. (ensure_dirs created none.)
+                # `timers apply|enable|disable` change units as root and must
+                # leave a record: they keep their audit lines (audit_log), and
+                # JANITOR_USER appends them at the exit (_janitor_audit_flush).
+                [[ "$cmd" == timers && "$stay" == 1 ]] && _PBO_JA_FILE="${AUDIT_FILE:-}" _PBO_JA_JSON="${AUDIT_JSON:-}"
                 LOG_FILE='' AUDIT_FILE='' AUDIT_JSON=''
             fi
             if [[ "$EUID" == 0 && "${PBO_JANITOR_ALLOW_ROOT:-0}" != 1 && "$stay" == 0 ]]; then
@@ -71,6 +76,32 @@ _role_check() {
             if [[ "${PBO_CFG_LENIENT:-0}" == 1 ]]; then return 0; fi
             die "$EX_CONFIG" "PBO_ROLE must be 'host' or 'janitor', got '${PBO_ROLE}'" ;;
     esac
+}
+
+# _janitor_audit_flush: the audit lines a janitor command that stayed root
+# kept (_role_check, audit_log) go into the janitor's own audit files,
+# appended by JANITOR_USER through runuser: root never opens a file in that
+# user's LOG_DIR (a symlink planted there steers nothing), and the user writes
+# only where it can write anyway. Run at the exit (_pbo_on_exit), after the
+# command's own record, so a command that stops in die() leaves its lines too.
+# A JANITOR_USER that does not exist or is root gets none (the lines were
+# printed already); an append that fails is said on stderr.
+_janitor_audit_flush() {
+    local ju="${JANITOR_USER:-restic}" rb="${PBO_RUNUSER_BIN:-runuser}" uid miss=''
+    (( ${#_PBO_JA_TEXT[@]} + ${#_PBO_JA_JLINES[@]} )) || return 0
+    if uid="$(id -u -- "$ju" 2>/dev/null)" && [[ "$uid" != 0 ]]; then
+        if [[ -n "${_PBO_JA_FILE:-}" ]] && (( ${#_PBO_JA_TEXT[@]} )); then
+            printf '%s\n' "${_PBO_JA_TEXT[@]}" | "$rb" -u "$ju" -- sh -c 'umask 077; cat >> "$1"' _ "$_PBO_JA_FILE" >/dev/null 2>&1 \
+                || miss+=" $_PBO_JA_FILE"
+        fi
+        if [[ -n "${_PBO_JA_JSON:-}" ]] && (( ${#_PBO_JA_JLINES[@]} )); then
+            printf '%s\n' "${_PBO_JA_JLINES[@]}" | "$rb" -u "$ju" -- sh -c 'umask 077; cat >> "$1"' _ "$_PBO_JA_JSON" >/dev/null 2>&1 \
+                || miss+=" $_PBO_JA_JSON"
+        fi
+        [[ -z "$miss" ]] || printf 'pbo: JANITOR_USER %s could not append the audit lines of this run to%s: they were printed only\n' "$ju" "$miss" >&2
+    fi
+    _PBO_JA_TEXT=() _PBO_JA_JLINES=()
+    return 0
 }
 
 _is_janitor() { [[ "${PBO_ROLE:-host}" == "janitor" ]]; }

@@ -128,14 +128,14 @@ _restic_env_read() {
 # loaded). It keeps the key names and the findings and drops the values, which
 # only the restic subshells read again. A bad file stops pbo like a config line
 # it refuses (78), except for the commands that diagnose it (config, doctor,
-# version, help) and `catalog _umount`, pbo-mount.service's cleanup, which runs
+# version, help, the status block of _post-install) and `catalog _umount`, pbo-mount.service's cleanup, which runs
 # no restic and must lazily unmount a dead FUSE mount whatever the file says:
 # they run, and _restic_pf refuses to start restic.
 _restic_env_check() {
     _restic_env_read || true
     _RENV_VAL=()
     (( ${#RENV_ERRORS[@]} )) || return 0
-    case "${PBO_COMMAND:-}" in config|doctor|version|help) return 0 ;; esac
+    case "${PBO_COMMAND:-}" in config|doctor|version|help|_post-install) return 0 ;; esac
     [[ "${PBO_COMMAND:-}" == catalog && "${PBO_SUBCOMMAND:-}" == _umount ]] && return 0
     local e n=0
     printf 'pbo: RESTIC_ENV_FILE cannot be used:\n' >&2
@@ -365,6 +365,10 @@ _restic_init_plan() {
             wrongkey) act="init would fail: a repo exists there, and the DR key in $pf does not open it"; rc=$EX_CONFIG ;;
             absent)
                 act="would be created ($how)"
+                # restic_init makes a missing CACHE_DIR first (_cache_dir_ensure)
+                if [[ "$tier" == cache && "${repo#local:}" == "${CACHE_DIR%/}"/* && ! -d "$CACHE_DIR" ]]; then
+                    act+=", after CACHE_DIR $CACHE_DIR (with the permission table's mode)"
+                fi
                 if declare -F _cm_init_guard >/dev/null && ! _cm_init_guard "$repo" >/dev/null 2>&1; then
                     act="would not be created: ${CM_INIT_MSG:-refused}"; st=refused; rc=$EX_TEMPFAIL
                 fi ;;
@@ -503,6 +507,10 @@ restic_init() {
     declare -F _cm_block >/dev/null && _cm_block "restic init"
     [[ -r "$RESTIC_PASSWORD_FILE" ]] || die "$EX_CONFIG" "restic: missing password file $RESTIC_PASSWORD_FILE (0600)"
     if [[ "${LOCAL_REPO:-true}" == "true" ]]; then
+        # a cache repo below CACHE_DIR: the cache with its permissions first,
+        # not one restic would make on the way (0700, no ACL entry for a CT)
+        local cr="${RESTIC_CACHE_REPO#local:}"
+        [[ "$cr" != "${CACHE_DIR%/}"/* ]] || _cache_dir_ensure init
         _restic_ensure "$RESTIC_CACHE_REPO" || _restic_init_die cache $?
     fi
     if [[ "${OFFSITE_ENABLED:-true}" == "true" && -n "${RESTIC_OFFSITE_REPO:-}" ]]; then
@@ -883,6 +891,7 @@ rdo_restore() {
         [[ "${JSON_OUTPUT:-0}" == 1 ]] && json_result "dry_run" "true" "vmid" "$src" "target_vmid" "$newid"
         return "$EX_OK"
     fi
+    _cache_dir_ensure restore   # the archive is extracted below it (also for the preview)
     local rdir="${CACHE_DIR}/restore-${newid}"; rm -rf "$rdir"
     _restic_extract "$src" "$ts" "$rdir" || die "$EX_DATAERR" "restic extraction failed"
     local tar="$RX_TAR"
@@ -967,7 +976,7 @@ rdo_test_restore() {
         return "$EX_OK"
     fi
     acquire_cache_lock test-restore
-    mkdir -p "$CACHE_DIR"
+    _cache_dir_ensure test-restore
     local rdir; rdir="$(mktemp -d "${CACHE_DIR}/testrestore-XXXXXX")" || die "$EX_CANTCREAT" "test-restore: no temp dir in $CACHE_DIR"
     local jobfile; jobfile="${JOBS_DIR}/testrestore-${vmid}-$(date +%Y%m%d-%H%M%S).log"
     local t_start t ok=1 stage="" rcmd=() storage="" bytes=0 created=0
@@ -1145,7 +1154,10 @@ rdo_prune() {
     local cache_removed='[]' offsite_removed='[]'
     local failed=()
     # Local cache repo: keep-last (fast restore tier).
-    if [[ "${LOCAL_REPO:-true}" == "true" ]]; then
+    local gone; gone="$(_cache_repo_gone_msg "$RESTIC_CACHE_REPO")"
+    if [[ "${LOCAL_REPO:-true}" == "true" && -n "$gone" ]]; then
+        log_warn "prune: $gone"; failed+=("cache")
+    elif [[ "${LOCAL_REPO:-true}" == "true" ]]; then
         _restic_stale_unlock "$RESTIC_CACHE_REPO"
         cache_removed="$(_tier_forget "$RESTIC_CACHE_REPO" "${RESTIC_KEEP_LAST}")" || failed+=("cache")
     fi
@@ -1288,7 +1300,9 @@ rdo_usage() {
 # every pack (expensive over SFTP), VERIFY_SUBSET=<n%|size> reads a cheap sample
 # (e.g. VERIFY_SUBSET=5% for an affordable periodic deep check).
 _rdo_verify_one() {                # <repo> → 0 ok, 1 fail (empty repo = skip, ok)
-    local repo="$1"
+    local repo="$1" gone
+    gone="$(_cache_repo_gone_msg "$repo")"
+    [[ -z "$gone" ]] || { log_error "verify: $gone"; return 1; }
     # unreachable or the wrong password is a failed verify, never a skipped one
     # (a skip made the rotating deep read silently pass over offsite)
     _restic "$repo" --no-lock cat config >/dev/null 2>&1 || { log_error "verify: $(_mask_url "$repo") could not be opened (unreachable or wrong password)"; return 1; }
@@ -1349,7 +1363,12 @@ _doctor_verify() {
     local ok="$1" bad="$2" warn="$3" f="${STATE_DIR}/verify.last"
     DV_LINE=""; DV_PROBLEM=0; DV_WARN=0
     local max="${VERIFY_MAX_AGE:-3456000}"   # 40 days
-    if [[ ! -r "$f" ]]; then DV_LINE="$warn  no verify recorded yet (pbo verify, or enable pbo-verify.timer)"; DV_WARN=1; return; fi
+    if [[ ! -r "$f" ]]; then
+        _sched_ensure
+        # a janitor verifies in its own timer's run
+        local vt=pbo-verify.timer vn=verify; _is_janitor && { vt=pbo-janitor.timer; vn=default; }
+        DV_LINE="$warn  no verify recorded yet ($(_sched_next_text "$vt" "$vn" 'pbo verify'))"; DV_WARN=1; return
+    fi
     local ep vok sub days; ep="$(jq -r '.epoch//0' "$f" 2>/dev/null)"; vok="$(jq -r '.ok' "$f" 2>/dev/null)"; sub="$(jq -r '.subset//""' "$f" 2>/dev/null)"
     days=$(( ( $(date +%s) - ${ep:-0} ) / 86400 ))
     if [[ "$vok" != true ]]; then DV_LINE="$bad  last verify FAILED ${days}d ago (data read: $sub)"; DV_PROBLEM=1
@@ -1382,6 +1401,7 @@ rdo_fetch() {
         [[ "${JSON_OUTPUT:-0}" == 1 ]] && json_result "dry_run" "true" "vmid" "$vmid"
         return "$EX_OK"
     fi
+    _cache_dir_ensure fetch
     _restic_extract "$vmid" "$ts" "$target" || die "$EX_DATAERR" "fetch failed for vmid $vmid ts $ts"
     if [[ "${JSON_OUTPUT:-0}" == 1 ]]; then
         json_result "fetched" "true" "vmid" "$vmid" "ts" "$ts" "archive" "$RX_TAR" "verified" "restic"
@@ -1557,6 +1577,9 @@ rdo_doctor() {
     # The other permission findings: CACHE_DIR closed with an ACL entry per
     # unprivileged CT, the directories above it, LOCK_DIR, logs, state, config.
     lines+=("${DP_LINES[@]+"${DP_LINES[@]}"}")
+    # A CACHE_DIR that does not exist (no rule above checks a missing path)
+    _doctor_cache_dir "$warn"
+    [[ -z "$DCD_LINE" ]] || { lines+=("$DCD_LINE"); warns=$((warns+1)); }
 
     # Config: unknown keys (typos) and a config newer than this pbo. Before
     # the ntfy blocks below: _ntfy_configured fills NTFY_URL, NTFY_TOKEN and
@@ -1665,10 +1688,17 @@ rdo_doctor() {
             [[ -n "$low" ]] && { lines+=("$warn  guest $g keeps less than the default ($low; tag pbo-keep-*)"); warns=$((warns+1)); }
         done <<<"$guests"
     fi
+    # a new setup (lib/init.sh): no snapshot yet is a WARN until the first
+    # scheduled backup was due; without the stamp a FAIL, as it always was
+    _doctor_grace_init
     while read -r id; do
         [[ -n "$id" ]] || continue
         newest="$(printf '%s' "$snaps" | jq -r --arg v "$id" '[ .[] | select((.tags//[])|any(.=="vmid=\($v)")) | .time ] | sort | last // empty' 2>/dev/null)"
-        if [[ -z "$newest" ]]; then lines+=("$bad  guest $id has NO snapshot in the repo"); problems=$((problems+1)); continue; fi
+        if [[ -z "$newest" ]]; then
+            if _doctor_grace_r "$id"; then lines+=("$warn  $DG_LINE"); warns=$((warns+1))
+            else lines+=("$bad  guest $id has NO snapshot in the repo"); problems=$((problems+1)); fi
+            continue
+        fi
         age=$(( now - $(date -d "$newest" +%s 2>/dev/null || echo "$now") )); hrs=$(( age/3600 ))
         if (( age > ${DOCTOR_MAX_AGE:-172800} )) && _is_janitor; then
             # on the janitor this is the only sign that a host stopped sending: a problem, and an alert
@@ -1677,6 +1707,8 @@ rdo_doctor() {
         elif (( age > ${DOCTOR_MAX_AGE:-172800} )); then lines+=("$warn  guest $id newest snapshot ${hrs}h old (> $(( ${DOCTOR_MAX_AGE:-172800}/3600 ))h)"); warns=$((warns+1))
         else lines+=("$ok  guest $id newest snapshot ${hrs}h old"); fi
     done <<<"$guests"
+    _doctor_grace_note
+    [[ -z "$DG_NOTE" ]] || lines+=("$ok  $DG_NOTE")
 
     if [[ "${JSON_OUTPUT:-0}" == 1 ]]; then
         _doctor_json "$problems" "$warns" "${lines[@]}"
@@ -1757,6 +1789,8 @@ _batch_vmid_unlock() { local fd="${1:-}"; [[ "$fd" =~ ^[0-9]+$ ]] && exec {fd}>&
 # rdo_run_batch <vmid...> → 0 ok/partial, 2 = doesn't fit (ask caller to run stream).
 rdo_run_batch() {
     local vmids=("$@")
+    # before the fit check, which measures the free space of CACHE_DIR's filesystem
+    _cache_dir_ensure batch
     restic_init
     if ! _batch_fits "${vmids[@]}"; then
         log_warn "batch: dumps don't fit in CACHE_DIR ($CACHE_DIR) → falling back to stream (one-by-one)"

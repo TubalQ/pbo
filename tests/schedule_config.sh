@@ -350,16 +350,16 @@ rm -rf "$RUN/units.before"
 cfg --no-sysdir 'SCHEDULE_BACKUP="*-*-* 02:15:00"'
 IU="$RUN/inst/units"; mkdir -p "$IU"
 out="$(PBO_INSTALL_TEST=1 PBO_INSTALL_UNITDIR="$IU" PBO_INSTALL_PBO="$BIN" PBO_INSTALL_CFGDIR="$RUN/inst" PBO_INSTALL_SYSTEMCTL=systemctl \
-    bash -c 'set -Eeuo pipefail; source ./install.sh; inst_host_units; inst_schedules' 2>&1)"; rc=$?
+    bash -c 'set -Eeuo pipefail; source ./install.sh; inst_host_units; inst_post_install' 2>&1)"; rc=$?
 [[ $rc == 0 && -f "$IU/pbo.timer" && "$(tail -1 "$IU/pbo.timer.d/schedule.conf" 2>/dev/null)" == 'OnCalendar=*-*-* 02:15:00' ]] \
     && grep -q 'Timer schedules' <<<"$out" && grep -q 'pbo.timer: .*written' <<<"$out" \
     && ok "install.sh: the units installed, then the config's schedule as a drop-in next to them (a reinstall keeps it)" || bad "install: rc=$rc $out"
 out="$(PBO_INSTALL_TEST=1 PBO_INSTALL_UNITDIR="$IU" PBO_INSTALL_PBO="$BIN" PBO_INSTALL_CFGDIR="$RUN/inst" PBO_INSTALL_SYSTEMCTL=systemctl \
-    bash -c 'set -Eeuo pipefail; source ./install.sh; inst_host_units; inst_schedules' 2>&1)"; rc=$?
+    bash -c 'set -Eeuo pipefail; source ./install.sh; inst_host_units; inst_post_install' 2>&1)"; rc=$?
 [[ $rc == 0 ]] && grep -q 'pbo.timer: \*-\*-\* 02:15:00 (drop-in)' <<<"$out" && ok "install.sh again: the drop-in is already as the config says" || bad "install again: rc=$rc $out"
 body="$(bash -c 'source ./install.sh; declare -f main')"
-grep -A1 'inst_janitor_units;' <<<"$body" | grep -q 'inst_schedules;' && [[ "$(grep -n 'inst_schedules' <<<"$body" | tail -1 | cut -d: -f1)" -gt "$(grep -n 'inst_host_units' <<<"$body" | head -1 | cut -d: -f1)" ]] \
-    && ok "install.sh main: inst_schedules after the units, for a host and a janitor" || bad "main order: $body"
+grep -A1 'inst_janitor_units;' <<<"$body" | grep -q 'inst_post_install;' && [[ "$(grep -n 'inst_post_install' <<<"$body" | tail -1 | cut -d: -f1)" -gt "$(grep -n 'inst_host_units' <<<"$body" | head -1 | cut -d: -f1)" ]] \
+    && ok "install.sh main: _post-install (timers apply among its steps) after the units, for a host and a janitor" || bad "main order: $body"
 grep -qE '(05:00|06:30|10:00|12:30)' install.sh && bad "install.sh still names fixed timer times: $(grep -nE '(05:00|06:30|10:00|12:30)' install.sh)" \
     || ok "install.sh names the keys, not fixed times"
 
@@ -387,7 +387,8 @@ P config set SCHEDULE_JANITOR '*-*-* 13:00:00'
 # a janitor started as root: doctor --fix applies the drop-ins as root, then
 # drops to JANITOR_USER (a fake runuser that only re-execs, with the root
 # guard lifted), whose doctor reports and audit-logs them; timers apply stays
-# root. The janitor's own tree below $RUN/j: the permission pass changes its
+# root, and JANITOR_USER (the same fake runuser) appends its audit lines.
+# The janitor's own tree below $RUN/j: the permission pass changes its
 # owners.
 jusr=""; for c in daemon backup bin nobody; do id "$c" >/dev/null 2>&1 && [[ "$(id -u "$c")" != 0 ]] && { jusr="$c"; break; }; done
 if [[ "$(id -u)" == 0 && -n "$jusr" ]]; then
@@ -410,8 +411,13 @@ if [[ "$(id -u)" == 0 && -n "$jusr" ]]; then
         && ok "janitor: the root pass's drop-in change is audit-logged by the re-exec'd doctor" || bad "janitor sched audit: $(grep timers "$J/log/audit.log" 2>&1)"
     printf '[Timer]\nOnCalendar=\nOnCalendar=*-*-* 01:00:00\n' > "$(DI pbo-janitor.timer)"; rm -f "$J/runuser.argv"
     PBO_JANITOR_ALLOW_ROOT=0 PBO_RUNUSER_BIN="$RUN/bin/fake-runuser" PBO_CONFIG="$J/etc/config" P timers apply
-    [[ $rc == 0 && ! -e "$J/runuser.argv" && "$(tail -1 "$(DI pbo-janitor.timer)")" == 'OnCalendar=*-*-* 13:45:00' ]] \
+    # runuser only for the audit lines (JANITOR_USER appends them), never a re-exec of pbo
+    [[ $rc == 0 && "$(tail -1 "$(DI pbo-janitor.timer)")" == 'OnCalendar=*-*-* 13:45:00' ]] && ! grep -qE '/pbo( |$)' "$J/runuser.argv" 2>/dev/null \
         && ok "janitor started as root: timers apply stays root (no re-exec) and writes the drop-in" || bad "janitor apply as root: rc=$rc $(cat "$J/runuser.argv" 2>&1) $out"
+    grep -qF "timers: pbo-janitor.timer schedule drop-in written ($(DI pbo-janitor.timer)) (as root)" "$J/log/audit.log" 2>/dev/null \
+        && grep -q -- "^-u $jusr -- sh -c " "$J/runuser.argv" 2>/dev/null \
+        && ok "janitor started as root: timers apply's drop-in change reaches the janitor's audit.log, appended as JANITOR_USER, tagged 'as root'" \
+        || bad "janitor apply audit: $(grep timers "$J/log/audit.log" 2>&1 | tail -3) / $(cat "$J/runuser.argv" 2>&1)"
 else
     skip "janitor root pass (needs root and a system user)"
 fi

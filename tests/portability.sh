@@ -357,38 +357,51 @@ if (( deb_ok )); then
     out="$("$LD/usr/sbin/pbo" -V 2>&1)"; [[ "$out" == "pbo "* ]] && ok "deb: /usr/sbin/pbo runs from its symlink" || bad "deb sbin: $out"
 fi
 
-# the .deb's postinst runs the permission pass, as install.sh does: taken
-# from the built package (dpkg-deb -e), else from build-deb.sh's text, with
-# its absolute paths moved below the run directory and pbo a stub that
-# records how it was called (STUB_RC: its exit status)
+# the .deb's postinst ends the way install.sh does: `pbo _post-install
+# --layout deb --quiet` (the config check, the permission pass, timers apply,
+# the template check and the status block are its steps, tests/init_blocks.sh).
+# Taken from the built package (dpkg-deb -e), else from build-deb.sh's text,
+# with its absolute paths moved below the run directory and pbo a stub that
+# records how it was called (STUB_RC: its exit status). The same for the
+# postinst of pbo-pve-storage.
 PI="$RUN/postinst"; mkdir -p "$PI/bin"
 if command -v dpkg-deb >/dev/null 2>&1 && compgen -G "$RUN/dist/pbo_*_all.deb" >/dev/null; then
     dpkg-deb -e "$(compgen -G "$RUN/dist/pbo_*_all.deb" | head -1)" "$PI/ctl" && cp "$PI/ctl/postinst" "$PI/postinst.orig"
+    dpkg-deb -e "$(compgen -G "$RUN/dist/pbo-pve-storage_*_all.deb" | head -1)" "$PI/pctl" && cp "$PI/pctl/postinst" "$PI/ppostinst.orig"
 else
     sed -n "/^cat > \"\$ROOT\/DEBIAN\/postinst\" <<'PI'\$/,/^PI\$/p" packaging/build-deb.sh | sed '1d;$d' > "$PI/postinst.orig"
+    sed -n "/^cat > \"\$PROOT\/DEBIAN\/postinst\" <<'PI'\$/,/^PI\$/p" packaging/build-deb.sh | sed '1d;$d' > "$PI/ppostinst.orig"
 fi
-sed -e "s#/usr/sbin/pbo#$PI/bin/pbo#g; s#/etc/pbo#$PI/etc#g; s#/var/log/pbo#$PI/log#g; s#/var/lib/pbo#$PI/state#g" \
-    -e "s#/etc/pve#$PI/pve#g; s#/usr/share/pbo#$PI/share#g" "$PI/postinst.orig" > "$PI/postinst"
+for f in postinst ppostinst; do
+    sed -e "s#/usr/sbin/pbo#$PI/bin/pbo#g; s#/etc/pbo#$PI/etc#g; s#/var/log/pbo#$PI/log#g; s#/var/lib/pbo#$PI/state#g" \
+        -e "s#/etc/pve#$PI/pve#g; s#/usr/share/pbo#$PI/share#g" "$PI/$f.orig" > "$PI/$f"
+done
 printf '%s\n' '#!/usr/bin/env bash' "printf '%s\n' \"\$*\" >> \"$PI/pbo.calls\"" 'exit "${STUB_RC:-0}"' > "$PI/bin/pbo"
 chmod 755 "$PI/bin/pbo"
 # systemctl is the mock, first on PATH: the postinst's daemon-reload never reaches the host
 install -m 0755 tests/mocks/systemctl "$PI/bin/systemctl"
-left="$(grep -v '^[[:space:]]*#' "$PI/postinst" | sed "s#$PI#<run>#g" | grep -v '/usr/share/doc' | grep -nE '(^|[^>[:alnum:]])/(usr|etc|var)/' || true)"
-if [[ -n "$left" || "$(PATH="$PI/bin:$PATH" command -v systemctl)" != "$PI/bin/systemctl" ]]; then
-    bad "postinst: a host path is left after the rewrite, or systemctl is not the mock: $(head -3 <<<"$left")"
+left="$(cat "$PI/postinst" "$PI/ppostinst" | grep -v '^[[:space:]]*#' | sed "s#$PI#<run>#g" | grep -v '/usr/share/doc' | grep -nE '(^|[^>[:alnum:]])/(usr|etc|var)/' || true)"
+if [[ -n "$left" || "$(PATH="$PI/bin:$PATH" command -v systemctl)" != "$PI/bin/systemctl" || ! -s "$PI/postinst" || ! -s "$PI/ppostinst" ]]; then
+    bad "postinst: a host path is left after the rewrite, a postinst is missing, or systemctl is not the mock: $(head -3 <<<"$left")"
 else
     : > "$PI/pbo.calls"
-    out="$(PATH="$PI/bin:$RUN/bin:$PATH" MOCK_LOG="$PI/systemctl.calls" sh "$PI/postinst" configure 2>&1)"; rc=$?
-    [[ $rc == 0 ]] && ! grep -q 'perms-only' "$PI/pbo.calls" && [[ -d "$PI/etc" && ! -e "$PI/etc/config" ]] \
-        && ok "deb postinst without a config: no permission pass (nothing of the operator's to fix), no config written" || bad "postinst no config: rc=$rc $(cat "$PI/pbo.calls") $out"
+    out="$(PATH="$PI/bin:$RUN/bin:$PATH" MOCK_LOG="$PI/systemctl.calls" sh "$PI/postinst" configure </dev/null 2>&1)"; rc=$?
+    [[ $rc == 0 && "$(cat "$PI/pbo.calls")" == '_post-install --layout deb --quiet' && -d "$PI/etc" && ! -e "$PI/etc/config" ]] \
+        && grep -q 'config.janitor.example' <<<"$out" && grep -q "pbo timers enable default" <<<"$out" \
+        && grep -qx "pbo: on a PVE host, 'pbo setup' is the guided setup for now ('pbo init' becomes the whole setup in 0.7.0)." <<<"$out" \
+        && ok "deb postinst without a config: calls pbo _post-install --layout deb --quiet only (its own permission pass and timers apply are gone), writes no config, names 'pbo setup' (init is repos only yet) and the janitor's way" \
+        || bad "postinst no config: rc=$rc $(cat "$PI/pbo.calls") $out"
     printf 'KEEP_LOCAL=2\n' > "$PI/etc/config"; : > "$PI/pbo.calls"
-    out="$(PATH="$PI/bin:$RUN/bin:$PATH" MOCK_LOG="$PI/systemctl.calls" sh "$PI/postinst" configure 2>&1)"; rc=$?
-    [[ $rc == 0 ]] && grep -qx 'doctor --fix --perms-only' "$PI/pbo.calls" \
-        && ok "deb postinst with a config: runs pbo doctor --fix --perms-only, as install.sh does" || bad "postinst perms: rc=$rc $(cat "$PI/pbo.calls") $out"
+    out="$(PATH="$PI/bin:$RUN/bin:$PATH" MOCK_LOG="$PI/systemctl.calls" sh "$PI/postinst" configure </dev/null 2>&1)"; rc=$?
+    [[ $rc == 0 && "$(cat "$PI/pbo.calls")" == '_post-install --layout deb --quiet' ]] && ! grep -q 'config.janitor.example' <<<"$out" && ! grep -q "'pbo setup'" <<<"$out" \
+        && ok "deb postinst with a config: pbo _post-install (the config check, the permission pass and timers apply are its steps, as install.sh's)" || bad "postinst config: rc=$rc $(cat "$PI/pbo.calls") $out"
     : > "$PI/pbo.calls"
-    out="$(STUB_RC=69 PATH="$PI/bin:$RUN/bin:$PATH" MOCK_LOG="$PI/systemctl.calls" sh "$PI/postinst" configure 2>&1)"; rc=$?
-    [[ $rc == 0 && "$out" == *"the permission check reported problems (exit 69)"* ]] \
-        && ok "deb postinst: a permission pass that fails is reported and never fails the install" || bad "postinst perms fail: rc=$rc $out"
+    out="$(STUB_RC=69 PATH="$PI/bin:$RUN/bin:$PATH" MOCK_LOG="$PI/systemctl.calls" sh "$PI/postinst" configure </dev/null 2>&1)"; rc=$?
+    [[ $rc == 0 && -s "$PI/pbo.calls" ]] && ok "deb postinst: a pbo _post-install that fails never fails configure" || bad "postinst fail: rc=$rc $out"
+    : > "$PI/pbo.calls"
+    out="$(STUB_RC=1 PATH="$PI/bin:$RUN/bin:$PATH" MOCK_LOG="$PI/systemctl.calls" sh "$PI/ppostinst" configure </dev/null 2>&1)"; rc=$?
+    [[ $rc == 0 && "$(cat "$PI/pbo.calls")" == '_post-install --layout deb --quiet' ]] && grep -q 'storage.cfg was not changed' <<<"$out" \
+        && ok "pbo-pve-storage's postinst calls pbo _post-install --layout deb --quiet too, and never fails configure on it" || bad "ppostinst: rc=$rc $(cat "$PI/pbo.calls") $out"
 fi
 
 # ============================================================================

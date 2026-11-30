@@ -29,8 +29,8 @@
 # PBO_INSTALL_DPKG_QUERY, PBO_INSTALL_PLUGIN_CHECK, PBO_INSTALL_TTY (0|1),
 # PBO_INSTALL_LIBDIR, PBO_INSTALL_UNITDIR, PBO_INSTALL_SHAREDIR, PBO_INSTALL_BIN (the pbo symlink;
 # the compat alias goes next to it), PBO_INSTALL_SHARED_CFG (the cluster-shared
-# config; none in test mode unless set), PBO_INSTALL_PBO (the pbo inst_perms
-# runs), PBO_INSTALL_CFS_DIR (pmxcfs, for the member list) and
+# config; none in test mode unless set), PBO_INSTALL_PBO (the pbo
+# inst_post_install runs), PBO_INSTALL_CFS_DIR (pmxcfs, for the member list) and
 # PBO_INSTALL_VZDUMP_CONF (both: none in test mode unless set). In test mode
 # inst_host_units writes no notification templates (/etc/pve), so
 # tests/portability.sh can install the units into a tree.
@@ -536,37 +536,24 @@ inst_config() {
     fi
 }
 
-# inst_perms: the permission table (lib/perms.sh) applied once the files are in
-# place, through the pbo just installed (`doctor --fix --perms-only`): the
-# directories made above and whatever an older version left too open. On a
-# janitor that pbo fixes as root and reports as the janitor user. Its findings
-# are shown; it never fails the install (doctor can run again any time).
-inst_perms() {
-    echo "==> Permissions ($BIN doctor --fix --perms-only)"
-    local pbo="$BIN" out rc=0
+# inst_post_install: what every installation ends with, the same for install.sh
+# and the packages' postinst: `pbo _post-install --layout source` through the
+# pbo just installed (lib/init.sh). It checks the config (report only),
+# applies the permission table when a config exists (the directories made
+# above and whatever an older version left too open; on a janitor as root,
+# reported as the janitor user), writes the timer schedules of the config as
+# drop-ins next to the units just installed when a config exists (the units
+# carry the defaults, so a reinstall over a custom schedule keeps it), checks
+# the notification templates and prints the status block. It never enables or disables a
+# timer, and it never fails the install: problems are reported, and doctor
+# or timers apply can run again any time. PBO_SYSTEMD_DIR: the drop-ins go
+# next to the units this install wrote.
+inst_post_install() {
+    local pbo="$BIN" rc=0
     [[ "${PBO_INSTALL_TEST:-0}" == 1 && -n "${PBO_INSTALL_PBO:-}" ]] && pbo="$PBO_INSTALL_PBO"
-    out="$("$pbo" doctor --fix --perms-only 2>&1)" || rc=$?
-    [[ -z "$out" ]] || printf '%s\n' "$out" | sed 's/^/    /'
+    PBO_SYSTEMD_DIR="$UNITDIR" "$pbo" _post-install --layout source </dev/null || rc=$?
     if (( rc != 0 )); then
-        echo "    WARNING: the permission check reported problems or failed (exit $rc); fix them, then run '$BIN doctor --fix'."
-    fi
-    return 0
-}
-
-# inst_schedules: the timer schedules of the config (SCHEDULE_*, lib/timers.sh)
-# as drop-ins next to the units just installed, through the pbo just installed
-# (`pbo timers apply`): the units carry the defaults, so a reinstall over a
-# config with a custom schedule keeps it. A drop-in the config no longer wants
-# goes. Its output is shown; it never fails the install (doctor names a drift,
-# `pbo doctor --fix` applies it again).
-inst_schedules() {
-    echo "==> Timer schedules ($BIN timers apply)"
-    local pbo="$BIN" out rc=0
-    [[ "${PBO_INSTALL_TEST:-0}" == 1 && -n "${PBO_INSTALL_PBO:-}" ]] && pbo="$PBO_INSTALL_PBO"
-    out="$(PBO_SYSTEMD_DIR="$UNITDIR" "$pbo" timers apply 2>&1)" || rc=$?
-    [[ -z "$out" ]] || printf '%s\n' "$out" | sed 's/^/    /'
-    if (( rc != 0 )); then
-        echo "    WARNING: the timer schedules could not all be applied (exit $rc); fix the config, then run '$BIN timers apply'."
+        echo "    WARNING: '$BIN _post-install' did not run (exit $rc); run '$BIN doctor --fix' and '$BIN timers apply'."
     fi
     return 0
 }
@@ -585,7 +572,7 @@ Installed: pbo janitor (runs as $JUSER).
      directory on this disk.
   2. Put the repo password in $CFGDIR/restic-pass, chown $JUSER, chmod 0400.
   3. Check it:   $BIN doctor        (drops to $JUSER by itself)
-  4. Enable it:  systemctl enable --now pbo-janitor.timer   (daily, SCHEDULE_JANITOR)
+  4. Enable it:  $BIN timers enable default   (pbo-janitor.timer, daily: SCHEDULE_JANITOR)
 
 Started as root, pbo re-execs itself as $JUSER (JANITOR_USER in the config), so
 plain "$BIN doctor" is fine.
@@ -812,13 +799,12 @@ main() {
     inst_deps
     inst_restic_check
     inst_program
-    if [[ "$ROLE" == janitor ]]; then inst_perms; inst_janitor_units; inst_schedules; exit 0; fi
+    if [[ "$ROLE" == janitor ]]; then inst_janitor_units; inst_post_install; exit 0; fi
     inst_web_remove
     inst_host_units
     inst_integration
     "$SYSTEMCTL" daemon-reload
-    inst_perms
-    inst_schedules
+    inst_post_install
     inst_final_message
     inst_offer_setup
 }

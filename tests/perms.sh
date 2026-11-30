@@ -410,16 +410,16 @@ etc/restic-pass $jusr:root 400"
         && ok "janitor started as root, --dry-run: nothing changed, the plan reported" || bad "janitor dry: $(stat -c %U "$jdir/cache") $(cat "$RUN/jdry.json")"
 else skip "janitor owners (needs root and a system user with a group of its name)"; fi
 
-# --- install.sh runs it, and never fails on it ---------------------------------------
+# --- install.sh runs it (through pbo _post-install), and never fails on it -------------
 printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" > "%s"\necho "  WARN  something"\nexit 69\n' "$RUN/pbo.argv" > "$RUN/bin/fake-pbo"; chmod 755 "$RUN/bin/fake-pbo"
-out="$(PBO_INSTALL_TEST=1 PBO_INSTALL_PBO="$RUN/bin/fake-pbo" bash -c 'source ./install.sh; set -Eeuo pipefail; inst_perms; echo "survived"' 2>&1)"; rc=$?
-[[ $rc == 0 ]] && grep -qx 'doctor --fix --perms-only' "$RUN/pbo.argv" && grep -q '^      WARN  something' <<<"$out" && grep -q 'WARNING: the permission check reported problems' <<<"$out" && grep -qx survived <<<"$out" \
-    && ok "install.sh: inst_perms runs 'pbo doctor --fix --perms-only', shows it, and a failure does not stop the install" || bad "inst_perms: rc=$rc $out"
+out="$(PBO_INSTALL_TEST=1 PBO_INSTALL_PBO="$RUN/bin/fake-pbo" bash -c 'source ./install.sh; set -Eeuo pipefail; inst_post_install; echo "survived"' 2>&1)"; rc=$?
+[[ $rc == 0 ]] && grep -qx '_post-install --layout source' "$RUN/pbo.argv" && grep -q '^  WARN  something' <<<"$out" && grep -q "_post-install' did not run (exit 69)" <<<"$out" && grep -qx survived <<<"$out" \
+    && ok "install.sh: inst_post_install runs 'pbo _post-install' (whose steps include doctor --fix --perms-only), shows it, and a failure does not stop the install" || bad "inst_post_install: rc=$rc $out"
 body="$(bash -c 'source ./install.sh; declare -f main')"
-jl="$(grep -n 'inst_perms;' <<<"$body" | cut -d: -f1 | paste -sd' ' -)"
-[[ "$jl" =~ ^([0-9]+)\ ([0-9]+)$ ]] && (( BASH_REMATCH[1] + 1 == $(grep -n 'inst_janitor_units;' <<<"$body" | cut -d: -f1) )) \
-    && (( BASH_REMATCH[2] > $(grep -n 'inst_integration;' <<<"$body" | cut -d: -f1) )) \
-    && ok "install.sh: inst_perms after the files are in place (host and janitor)" || bad "install main order"
+jl="$(grep -n 'inst_post_install;' <<<"$body" | cut -d: -f1 | paste -sd' ' -)"
+[[ "$jl" =~ ^([0-9]+)\ ([0-9]+)$ ]] && (( BASH_REMATCH[1] == $(grep -n 'inst_janitor_units;' <<<"$body" | cut -d: -f1) + 1 )) \
+    && (( BASH_REMATCH[2] > $(grep -n 'inst_integration;' <<<"$body" | cut -d: -f1) )) && ! grep -q 'inst_perms' <<<"$body" \
+    && ok "install.sh: _post-install (the permission pass) after the files are in place (host and janitor)" || bad "install main order: $jl"
 
 [[ "$(hostfp)" == "$host_before" ]] && ok "nothing above the checkout and no secret file at its default path was changed" || bad "host files changed: $(diff <(echo "$host_before") <(hostfp))"
 printf '\nperms: %d passed, %d failed\n' "$pass" "$fail"

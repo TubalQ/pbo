@@ -17,6 +17,12 @@
 #   TEST_GUARD_SHARED  a file below TEST_RUN that pbo reads as the
 #               cluster-shared config, before PBO_CONFIG (which still has to
 #               be set: it is the local file)
+#   TEST_GUARD_LOCAL  a file below TEST_RUN that pbo reads as the local
+#               config in place of /etc/pbo/config, with PBO_CONFIG unset: it
+#               may be missing (a host without a config, which an explicit
+#               PBO_CONFIG cannot be); TEST_GUARD_SHARED, when set, is the
+#               cluster-shared one, else a path below TEST_RUN that does not
+#               exist
 #   TEST_GUARD_CACHE_DEFAULT  a directory below TEST_RUN that is the schema
 #               default of CACHE_DIR, so a test config can leave CACHE_DIR out
 #               without pbo resolving the host's own cache directory
@@ -26,7 +32,15 @@
 # The wrappers replace functions pbo sourced at start; none of them is loaded
 # lazily again later (each loader checks that its function exists first).
 [[ "${TEST_RUN:-}" == /*/run* ]] || { echo "run_dir_guard: TEST_RUN must be set to the suite's run directory" >&2; exit 99; }
-if [[ -n "${TEST_GUARD_SHARED:-}" ]]; then
+if [[ -n "${TEST_GUARD_LOCAL:-}" ]]; then
+    [[ "$TEST_GUARD_LOCAL" == "$TEST_RUN"/* && -z "${PBO_CONFIG:-}" ]] \
+        || { echo "run_dir_guard: TEST_GUARD_LOCAL must lie below $TEST_RUN, and PBO_CONFIG must be unset" >&2; exit 99; }
+    [[ -z "${TEST_GUARD_SHARED:-}" || "$TEST_GUARD_SHARED" == "$TEST_RUN"/* ]] \
+        || { echo "run_dir_guard: TEST_GUARD_SHARED must lie below $TEST_RUN" >&2; exit 99; }
+    # shellcheck source=lib/config_parse.sh
+    source "${SELF_DIR}/lib/config_parse.sh"
+    _cfg_config_files() { _CFG_FPATH=("${TEST_GUARD_SHARED:-$TEST_RUN/no-shared-config}" "$TEST_GUARD_LOCAL"); _CFG_FORIGIN=(shared local); }
+elif [[ -n "${TEST_GUARD_SHARED:-}" ]]; then
     [[ "$TEST_GUARD_SHARED" == "$TEST_RUN"/* && -n "${PBO_CONFIG:-}" ]] \
         || { echo "run_dir_guard: TEST_GUARD_SHARED must lie below $TEST_RUN, and PBO_CONFIG must be set" >&2; exit 99; }
     # the reader first: load_config sources it only when it is not loaded
@@ -111,8 +125,9 @@ eval "_guard_real_setup_keygen() $(declare -f _setup_keygen | tail -n +2)"
 _setup_keygen() { _guard_ok "$1" || _guard_stop "the key $1"; _guard_real_setup_keygen "$@"; }
 # TEST_GUARD_NO_WRITE=1: the command under test must write nothing at all
 # (`pbo --dry-run init`): each of pbo's writers stops pbo (99) when it runs:
-# the directories it makes at start, a repo init, the locks, the config, the
-# drop-ins, the wizard's files, the cache move's journal, the metrics, and a
+# the directories it makes at start, a missing CACHE_DIR a command makes, a
+# repo init, the locks, the config, the drop-ins, the wizard's files, the
+# cache move's journal, the metrics, init's completion stamp, and a
 # log, audit or JSON marker file that is set (an empty one writes nothing).
 # The test compares the run directory before and after as well: this only
 # names the writer.
@@ -120,7 +135,8 @@ if [[ "${TEST_GUARD_NO_WRITE:-0}" == 1 ]]; then
     _guard_wrote() { echo "run_dir_guard: $1 ran, but this command must write nothing" >&2; exit 99; }
     for _guard_f in ensure_dirs restic_init _restic_ensure acquire_global_lock acquire_vmid_lock acquire_schedule_lock \
                     acquire_cache_lock _integ_lock _cfg_write_locked _sched_write _sched_remove _setup_write_file \
-                    _setup_keygen _integ_write_file _cm_jsave _metrics_write _metrics_event json_open; do
+                    _setup_keygen _integ_write_file _cm_jsave _metrics_write _metrics_event json_open \
+                    _cache_dir_ensure _init_mark_completed; do
         declare -F "$_guard_f" >/dev/null || continue
         eval "$_guard_f() { _guard_wrote $_guard_f; }"
     done

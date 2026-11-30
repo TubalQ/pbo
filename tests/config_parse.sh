@@ -644,7 +644,7 @@ if [[ "$(id -u)" == 0 ]] && id nobody >/dev/null 2>&1 && command -v setpriv >/de
     printf 'KEEP_LOCAL=5\n' > "$nt/c-shared"; chown root:root "$nt/c-shared"; chmod 0640 "$nt/c-shared"
     NB() { (cd /tmp && setpriv --reuid=nobody --regid="$(id -g nobody)" --clear-groups env -u PBO_CONFIG STATE_DIR="$nt/state" LOG_DIR="$nt/state/log" CACHE_DIR="$nt/state/cache" RESTIC_PASSWORD_FILE="$nt/restic-pass" "$nt/pbo" "$@"); }
     out="$(NB version 2>&1)"; rc=$?
-    [[ $rc == 0 && "$out" == *"pbo: note: $nt/c-shared is not readable by uid $(id -u nobody)"*"skipped"* && "$out" == *"pbo 0.6"* ]] \
+    [[ $rc == 0 && "$out" == *"pbo: note: $nt/c-shared is not readable by uid $(id -u nobody)"*"skipped"* && "$out" == *"pbo $ver"* ]] \
         && ok "a non-root caller that cannot read the shared file: a note, pbo runs on the rest (exit 0)" || bad "unreadable shared as nobody: rc=$rc $out"
     out="$(NB --json config get KEEP_LOCAL 2>/dev/null)"
     jq -e '.value == "2" and .source == "default"' >/dev/null <<<"$out" && ok "... the skipped file's keys are the defaults" || bad "unreadable shared get: $out"

@@ -175,7 +175,7 @@ ph=(--abs="$RUN/abs"
     'N=8101' "F=$CFG" 'S=local' '<pool>=local' '<id>=42' 'args=' '<command>=verify'
     '<KEY>=KEEP_LOCAL' '<KEY>=KEEP_OFFSITE_DAILY' '<VALUE>=3' '<VALUE>=7'
     "<file>=$RUN/newpass" "<dir>=$RUN/abs/newcache" "<new>=$RUN/abs/newcache" "<old>=$RUN/cache"
-    '<p>=/etc/hostname' '<archive>=vzdump-lxc-8001-2026_01_15-05_00_00.tar'
+    '<p>=/etc/hostname' '<archive>=vzdump-lxc-8001-2026_01_15-05_00_00.tar' '<name>=backup'
     "<path>=$RUN/spool/dump/vzdump-lxc-8001-2026_01_15-05_00_00.tar")
 # A 64 that is a state check, not the parser: FORM-ERE <tab> STDERR-ERE <tab> why
 # setup is the one command without a dry run: it refuses one with 64 in its

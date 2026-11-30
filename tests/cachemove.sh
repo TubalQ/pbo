@@ -582,7 +582,10 @@ out="$(P init 2>&1)"; rc=$?
     && ok "... and init creates the cache repo there" || bad "init after back: rc=$rc $(tail -n 3 <<<"$out")"
 rm -rf "$A"
 out="$(P config get CACHE_DIR 2>&1)"; rc=$?
-[[ $rc == 0 && -d "$A" ]] && ok "... and a pbo start makes the directory again (ensure_dirs)" || bad "ensure_dirs after back: rc=$rc $(ls "$RUN/c")"
+[[ $rc == 0 && ! -e "$A" ]] && ok "... a pbo start does not make the directory again (0.7: ensure_dirs leaves CACHE_DIR alone)" || bad "ensure_dirs after back: rc=$rc $(ls "$RUN/c")"
+out="$(P init 2>&1)"; rc=$?
+[[ $rc == 0 && -d "$A" && -f "$A/repo/config" ]] && ! grep -q 'where the cache was before it moved' <<<"$out" \
+    && ok "... init makes it (and its repo) there again" || bad "init remakes: rc=$rc $(tail -n 3 <<<"$out")"
 sed "s|^CACHE_DIR=.*|CACHE_DIR=$B|" "$CFG" > "$RUN/etc/stale"; chmod 600 "$RUN/etc/stale"
 out="$(env TEST_RUN="$RUN" TEST_NODE=pve1 PBO_CONFIG="$RUN/etc/stale" "$RUN/tree/pbo" init 2>&1)"; rc=$?
 [[ $rc == 75 && ! -e "$B/repo" ]] && grep -q 'where the cache was before it moved' <<<"$out" \

@@ -144,11 +144,23 @@ _pf_check_zfs_space() {
     _pf_add_check "zfs_space" "$( ((ok_all)) && echo true || echo false )" "${detail%%; }"
 }
 
-# Cache directory: exists and is writable.
+# Cache directory: exists and is writable. A check makes nothing (0.7): a
+# backup made a missing CACHE_DIR before it ran this (_cache_dir_ensure), so
+# one that is still missing here passes only when the backup could make it
+# (`pbo preflight` alone, a dry run): its nearest existing parent is writable.
 _pf_check_cache() {
-    if mkdir -p "$CACHE_DIR" 2>/dev/null && [[ -w "$CACHE_DIR" ]]; then
-        local free; free="$(df -PB1 "$CACHE_DIR" 2>/dev/null | awk 'NR==2{print $4}')"
+    local free p
+    if [[ -d "$CACHE_DIR" && -w "$CACHE_DIR" ]]; then
+        free="$(df -PB1 "$CACHE_DIR" 2>/dev/null | awk 'NR==2{print $4}')"
         _pf_add_check "cache_writable" "true" "$CACHE_DIR writable (free $(_pf_h "${free:-0}"))"
+        return 0
+    fi
+    # (a relative path, which the dir type takes, from the working directory)
+    p="$CACHE_DIR"; [[ "$p" == /* ]] || p="${PWD%/}/$p"
+    while [[ "$p" == /?* && ! -e "$p" && ! -L "$p" ]]; do p="${p%/*}"; [[ -n "$p" ]] || p=/; done
+    if [[ ! -e "$CACHE_DIR" && "$p" == /* && -d "$p" && -w "$p" ]]; then
+        free="$(df -PB1 "$p" 2>/dev/null | awk 'NR==2{print $4}')"
+        _pf_add_check "cache_writable" "true" "$CACHE_DIR does not exist yet: the backup creates it (free $(_pf_h "${free:-0}") on $p)"
     else
         _pf_add_check "cache_writable" "false" "$CACHE_DIR missing or not writable"
     fi

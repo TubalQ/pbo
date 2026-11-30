@@ -304,6 +304,115 @@ _sched_minutes_r() {
 # _sched_hm MINUTE → HH:MM
 _sched_hm() { printf '%02d:%02d' $(( $1 / 60 )) $(( $1 % 60 )); }
 
+# --- the next run of a calendar (doctor, timers enable) ---------------------------
+# _sched_next_after_r SPEC BASE → _SNA_R: the first time (epoch seconds) after
+# BASE (epoch seconds) at which the calendar SPEC elapses, in this host's time
+# zone; empty when that cannot be worked out here. systemd-analyze calendar
+# --base-time (systemd 250 or later) answers for any form systemd takes. Without
+# it only the plain daily forms (HH:MM lists, daily, hourly) are worked out, from
+# _sched_minutes_r; a weekday, a date or a repetition is left unknown rather than
+# guessed, since a guess earlier than systemd's own run would end doctor's grace
+# period for a new setup (lib/init.sh) too soon.
+_sched_next_after_r() {
+    local s="$1" b="$2" line u p m off day e best=''
+    local t=()
+    _SNA_R=''
+    [[ -n "$s" && "$b" =~ ^[0-9]+$ ]] || return 0
+    if _cs_sd_analyze; then
+        command -v timeout >/dev/null 2>&1 && t=(timeout 10)
+        # the "(in UTC)" line where the local zone has an offset or DST; in a
+        # zone at +0 with no DST systemd prints only the "Next elapse" line,
+        # named UTC or GMT (GMT is always +0, also where a "Next elapse ... GMT"
+        # line comes before the "(in UTC)" one, as in London in winter)
+        while IFS= read -r line; do
+            if [[ "$line" =~ ^[[:space:]]*(\(in\ UTC\)|Next\ elapse):[[:space:]]+[A-Za-z]+\ ([0-9]{4}-[0-9]{2}-[0-9]{2}\ [0-9]{2}:[0-9]{2}:[0-9]{2})\ (UTC|GMT)[[:space:]]*$ ]]; then
+                u="$(date -u -d "${BASH_REMATCH[2]}" +%s 2>/dev/null)" || u=''
+                [[ "$u" =~ ^[0-9]+$ ]] && { _SNA_R="$u"; return 0; }
+            fi
+        done < <(LC_ALL=C "${t[@]}" systemd-analyze calendar --base-time="@$b" --iterations=1 -- "$s" </dev/null 2>/dev/null)
+    fi
+    p="$s"; [[ "$p" == '*-*-* '* ]] && p="${p#'*-*-* '}"
+    case "$p" in
+        daily|hourly) ;;
+        *) [[ "$p" =~ ^[0-9]{1,2}(,[0-9]{1,2})*:[0-9]{1,2}(,[0-9]{1,2})*(:[0-9]{1,2})?$ ]] || return 0 ;;
+    esac
+    _sched_minutes_r "$p"
+    [[ -n "$_SM_R" ]] || return 0
+    day="$(date -d "@$b" +%F 2>/dev/null)" || return 0
+    for off in 0 1; do
+        (( off == 0 )) || day="$(date -d "$day +1 day" +%F 2>/dev/null)" || return 0
+        for m in $_SM_R; do
+            # a time the clock skips (a DST change) is not there: skipped
+            e="$(date -d "$day $(_sched_hm "$m")" +%s 2>/dev/null)" || continue
+            (( e > b )) && { [[ -z "$best" ]] || (( e < best )); } && best="$e"
+        done
+        [[ -z "$best" ]] || break
+    done
+    _SNA_R="$best"
+}
+
+# _sched_next_any_r SPECS BASE → _SNA_R: the earliest of _sched_next_after_r for
+# each calendar in SPECS ("; " between them, as _sched_effective_r joins
+# several OnCalendar= entries); empty when one of them is unknown.
+_sched_next_any_r() {
+    local rest="$1" one best=''
+    while [[ -n "$rest" ]]; do
+        one="${rest%%; *}"
+        if [[ "$rest" == *'; '* ]]; then rest="${rest#*; }"; else rest=''; fi
+        _sched_next_after_r "$one" "$2"
+        [[ -n "$_SNA_R" ]] || return 0
+        [[ -n "$best" ]] && (( best <= _SNA_R )) || best="$_SNA_R"
+    done
+    _SNA_R="$best"
+}
+
+# _sched_spec_r UNIT → _SSP_R: the calendar UNIT runs on: what systemd runs
+# (TimersCalendar), else the config's (its SCHEDULE_* key); empty for a unit
+# without a schedule key that systemd does not know either.
+_sched_spec_r() {
+    local row ck
+    _SSP_R=''
+    _sched_effective_r "$1"
+    if [[ -n "$_SE_R" ]]; then _SSP_R="$_SE_R"; return 0; fi
+    row="$(_sched_row_of "$1")"
+    [[ -n "$row" ]] || return 0
+    ck="${row#*|}"; ck="${ck%%|*}"
+    _cs_ensure; _sched_val_r "$ck"; _SSP_R="$_CS_R"
+}
+
+# _sched_next_r UNIT → _SNX_R: when UNIT runs next (epoch seconds): systemd's
+# own NextElapseUSecRealtime when it has one (an active timer), else worked out
+# from its calendar from now on; empty when neither is known. The caller says
+# whether the timer is enabled: a timer that is not runs at none of these times.
+_sched_next_r() {
+    local raw e
+    _SNX_R=''
+    raw="$(_sd_prop "$1" NextElapseUSecRealtime)"
+    if [[ -n "$raw" && "$raw" != n/a && "$raw" != 0 ]] && e="$(date -d "$raw" +%s 2>/dev/null)" && [[ "$e" =~ ^[0-9]+$ ]]; then
+        _SNX_R="$e"; return 0
+    fi
+    _sched_spec_r "$1"
+    [[ -n "$_SSP_R" ]] || return 0
+    _sched_next_any_r "$_SSP_R" "$(date +%s)"; _SNX_R="$_SNA_R"
+}
+
+# _sched_when EPOCH → the local time as the timer listings show it (YYYY-MM-DD HH:MM)
+_sched_when() { date -d "@$1" '+%Y-%m-%d %H:%M' 2>/dev/null || printf '%s' "$1"; }
+
+# _sched_next_text UNIT NAME NOW → for doctor's "nothing recorded yet" lines:
+# when the enabled UNIT runs next ("next run: <time> (UNIT)"), or that it is not
+# enabled and how to enable it (NAME: its short name for `pbo timers enable`);
+# NOW is the command that runs one at once.
+_sched_next_text() {
+    if _sched_systemctl is-enabled --quiet "$1" >/dev/null 2>&1; then
+        _sched_next_r "$1"
+        if [[ -n "$_SNX_R" ]]; then printf "next run: %s (%s), or '%s' now" "$(_sched_when "$_SNX_R")" "$1" "$3"
+        else printf "%s is enabled, or '%s' now" "$1" "$3"; fi
+    else
+        printf "%s is not enabled: 'pbo timers enable %s', or '%s' now" "$1" "$2" "$3"
+    fi
+}
+
 # --- pbo timers [apply] ----------------------------------------------------------
 # _pbo_timer_units → the timers of this role; with the Proxmox integration on
 # (PBO_INTEGRATION both|integrated) also pbo-catalog.timer.
@@ -314,7 +423,7 @@ _pbo_timer_units() {
 }
 
 # _sd_prop <unit> <property> → the value (systemctl show), empty if none
-_sd_prop() { systemctl show -p "$2" --value "$1" 2>/dev/null || true; }
+_sd_prop() { _sched_systemctl show -p "$2" --value "$1" 2>/dev/null || true; }
 # _sd_time <systemd timestamp> → ISO 8601, or empty for none ("n/a", "0", "")
 _sd_time() { [[ -n "$1" && "$1" != n/a && "$1" != 0 ]] && date -d "$1" --iso-8601=seconds 2>/dev/null || true; }
 
@@ -402,7 +511,8 @@ rdo_timers() {
     case "${1:-}" in
         "") ;;
         apply) shift; _timers_apply_cmd "$@"; return ;;
-        *) die "$EX_USAGE" "timers [apply] (got '$1')" ;;
+        enable|disable) _timers_switch_cmd "$@"; return ;;
+        *) die "$EX_USAGE" "timers [apply | enable <set> | disable <set>] (got '$1')" ;;
     esac
     local u svc out='' row ck diff
     while read -r u; do
@@ -452,7 +562,8 @@ rdo_timers() {
 # pbo timers apply: the drop-ins of every timer of the role from the config
 # (install.sh runs it after installing the units, so a reinstall keeps a
 # custom schedule). On a janitor it stays root (lib/appendonly.sh _role_check):
-# the drop-ins are root's, in the systemd directory.
+# the drop-ins are root's, in the systemd directory; its audit lines reach the
+# janitor's log through JANITOR_USER (_janitor_audit_flush).
 _timers_apply_cmd() {
     (( $# == 0 )) || die "$EX_USAGE" "timers apply (got '$1')"
     # `timers` is a read-only command in the audit record; apply changes files
@@ -483,6 +594,308 @@ _timers_apply_cmd() {
     fi
     if (( rc )); then PBO_ERROR_LOGGED=1; log_error "timers apply: ${SCHED_NBAD} refused value(s), ${SCHED_NFAIL} failed step(s) (see above)"; fi
     return "$rc"
+}
+
+# --- pbo timers enable|disable <set> ---------------------------------------------------
+# Which timers run is the operator's choice, made with `pbo init` (0.7) or with
+# these two commands: install.sh, the packages and `pbo _post-install` never
+# enable or disable a timer, and an upgrade keeps the ones that run.
+# A set is `default`, `all` (disable only) or names: the short names of
+# TIMER_NAMES or the units themselves, several at once. `default` is
+# pbo.timer, pbo-prune.timer and pbo-verify.timer on a host (pbo.timer also
+# with the Proxmox integration on: it runs the only scheduled `ingest
+# --pending` and the catalogue refresh after it), pbo-janitor.timer on a
+# janitor. pbo-test-restore.timer is in no implicit set: it boots a copy of a
+# guest, so it is enabled only by its name (`all` names it to disable it,
+# which is always safe).
+# enable: on a janitor the User=/Group= drop-in of pbo-janitor.service from
+# JANITOR_USER first (the manual `systemctl edit` a .deb janitor needed), then
+# the drop-in sync of `timers apply` (a timer starts on the schedule the
+# config says), then `systemctl enable --now` (a timer that is enabled but
+# stopped is only started). A timer that is not running gets its last-trigger
+# stamp cleared first (`systemctl clean --what=state`, as _sched_apply does
+# after a schedule change): every pbo timer has Persistent=true, and
+# `disable --now` leaves the stamp, so a run its calendar had while it was off
+# would start the job the moment it is enabled again (a backup that stops
+# stop-mode guests, a restore test that boots a copy) instead of at its next
+# scheduled time. Its next run then counts from now, and a run missed while it
+# was off is not caught up. Where clean is not supported (systemd before 247)
+# the timer is still enabled, and the output, the JSON and the audit line say
+# that it may start at once. disable: `systemctl disable --now` (one that runs
+# without being enabled is only stopped). A timer already in the wanted state
+# gets no call that changes anything: only the two queries that tell. The
+# global --dry-run shows the plan and changes nothing. One audit line per
+# change; on a janitor started as root (it stays root, _role_check) the lines
+# reach the janitor's own audit log through JANITOR_USER, tagged "(as root)"
+# (_janitor_audit_flush). Every systemctl call goes through _sched_systemctl.
+
+# the short names, and the unit each one names
+readonly TIMER_NAMES='backup|pbo.timer
+prune|pbo-prune.timer
+verify|pbo-verify.timer
+test-restore|pbo-test-restore.timer
+catalog|pbo-catalog.timer
+janitor|pbo-janitor.timer'
+# the service the janitor's timer starts, and its drop-in with User= and Group=
+readonly TIMER_JANITOR_SERVICE=pbo-janitor.service
+readonly TIMER_USER_DROPIN=user.conf
+
+# _timers_unit_of WORD → the unit WORD names (a short name or the unit), empty for none
+_timers_unit_of() {
+    local n u
+    while IFS='|' read -r n u; do
+        [[ "$1" == "$n" || "$1" == "$u" ]] && { printf '%s' "$u"; return 0; }
+    done <<<"$TIMER_NAMES"
+    return 0
+}
+
+# _timers_default_units → the timers of this role's `default` set
+_timers_default_units() {
+    if _is_janitor; then printf '%s\n' pbo-janitor.timer; return 0; fi
+    printf '%s\n' pbo.timer pbo-prune.timer pbo-verify.timer
+}
+
+# _timers_set VERB WORD... → TM_SET: the units the words name, each once, in
+# the order of SCHED_TIMERS. Exits 64 for a word that names no timer of this
+# role (or none at all).
+_timers_set() {
+    local verb="$1" role="${PBO_ROLE:-host}" w u r n names='' sets=default
+    shift
+    local -A want=()
+    while IFS='|' read -r n _; do names+="${names:+, }$n"; done <<<"$TIMER_NAMES"
+    [[ "$verb" == disable ]] && sets="default, all"
+    (( $# )) || die "$EX_USAGE" "timers $verb <set>: $sets, or one or more of $names (or the unit names)"
+    for w in "$@"; do
+        case "$w" in
+            default) while IFS= read -r u; do want[$u]=1; done < <(_timers_default_units) ;;
+            all)
+                [[ "$verb" == disable ]] || die "$EX_USAGE" "timers enable all: there is no such set: pbo-test-restore.timer boots a copy of a guest, so it is enabled only by its name (timers enable default, or name the timers)"
+                while IFS='|' read -r u _; do want[$u]=1; done < <(_sched_rows "$role") ;;
+            *)
+                u="$(_timers_unit_of "$w")"
+                [[ -n "$u" ]] || die "$EX_USAGE" "timers $verb: unknown timer '$w' ($sets, or one or more of $names, or the unit names)"
+                r="$(_sched_row_of "$u")"; r="${r##*|}"
+                [[ "$r" == "$role" ]] || die "$EX_USAGE" "timers $verb: $u is a timer of a $r, this machine is a $role (PBO_ROLE)"
+                want[$u]=1 ;;
+        esac
+    done
+    TM_SET=()
+    while IFS='|' read -r u _; do [[ -n "${want[$u]+x}" ]] && TM_SET+=("$u"); done <<<"$SCHED_TIMERS"
+    return 0
+}
+
+# _timers_user_dropin → the drop-in of pbo-janitor.service with User= and Group=
+_timers_user_dropin() {
+    local f; f="$(_sched_dropin "$TIMER_JANITOR_SERVICE")"
+    printf '%s/%s' "${f%/*}" "$TIMER_USER_DROPIN"
+}
+
+# _timers_janitor_user_r → _TJ_USER: JANITOR_USER as pbo-janitor.service may run
+# as it: a plain user name (it goes into a unit file), a user that exists, not
+# root (a prune as root leaves repo files rest-server cannot read), with a
+# group of the same name (the group the janitor's config is readable by,
+# lib/perms.sh). Exits 78 otherwise, before anything is changed.
+_timers_janitor_user_r() {
+    local ju="${JANITOR_USER:-}" uid
+    _TJ_USER=''
+    [[ "$ju" =~ ^[A-Za-z_][A-Za-z0-9_.-]{0,31}$ ]] \
+        || die "$EX_CONFIG" "timers enable: JANITOR_USER '$ju' is not a user name (letters, digits, '.', '_', '-'; a letter or '_' first)"
+    uid="$(id -u -- "$ju" 2>/dev/null)" \
+        || die "$EX_CONFIG" "timers enable: JANITOR_USER '$ju' does not exist: set it to the user rest-server runs as (pbo config set JANITOR_USER <user>)"
+    [[ "$uid" != 0 ]] || die "$EX_CONFIG" "timers enable: JANITOR_USER '$ju' is root: the janitor never runs as root (a prune as root leaves repo files rest-server cannot read)"
+    if command -v getent >/dev/null 2>&1 && ! getent group "$ju" >/dev/null 2>&1; then
+        die "$EX_CONFIG" "timers enable: there is no group '$ju': $TIMER_JANITOR_SERVICE runs with the group named like JANITOR_USER, the one the janitor's config is readable by"
+    fi
+    _TJ_USER="$ju"
+}
+
+# _timers_change_text CHANGE [would [RESET]] → what a change does, for the
+# listing and the audit line; RESET=1: the last-trigger stamp is cleared first
+_timers_change_text() {
+    if [[ "${2:-}" == would ]]; then
+        local rs=''; [[ "${3:-0}" == 1 ]] && rs='reset its last-trigger stamp, '
+        case "$1" in
+            enable) printf 'would %senable and start' "$rs" ;;
+            start) [[ -n "$rs" ]] && printf 'would reset its last-trigger stamp and start (it is enabled)' || printf 'would start (it is enabled)' ;;
+            disable) printf 'would disable and stop' ;; stop) printf 'would stop (it is not enabled)' ;;
+        esac
+        return 0
+    fi
+    case "$1" in
+        enable) printf 'enabled and started' ;;  start) printf 'started (it was enabled)' ;;
+        disable) printf 'disabled and stopped' ;; stop) printf 'stopped (it was not enabled)' ;;
+    esac
+}
+
+# _timers_switch_cmd enable|disable WORD...: `pbo timers enable|disable <set>`.
+# Exits 64 for a word that names no timer, 78 for a JANITOR_USER pbo-janitor.service
+# cannot run as or a schedule value pbo refuses (for a timer of the set:
+# nothing is enabled), 69 when a systemctl call failed.
+_timers_switch_cmd() {
+    local verb="$1"; shift
+    _timers_set "$verb" "$@"
+    command -v systemctl >/dev/null 2>&1 || die "$EX_UNAVAILABLE" "timers $verb: systemctl not found (pbo's timers are systemd units)"
+    # `timers` is a read-only command in the audit record; these change units
+    AUDIT_RW_OVERRIDE=1
+    local dry="${DRY_RUN:-0}" u st f m r stop='' stopbad=0 nfail=0 chg=0 sched=0
+    local ud_status='' ud_path='' ud_want=''
+    _TJ_USER=''
+    [[ "$verb" == enable ]] && sched=1
+    # the janitor's service runs as JANITOR_USER: its drop-in first, so the
+    # reload of the schedule sync reads it too
+    if (( sched )) && [[ " ${TM_SET[*]} " == *" pbo-janitor.timer "* ]]; then
+        _timers_janitor_user_r
+        ud_path="$(_timers_user_dropin)"
+        ud_want="# Written by pbo from its config (JANITOR_USER) when 'pbo timers enable' enables
+# pbo-janitor.timer: change the key and enable it again, not this file.
+[Service]
+User=$_TJ_USER
+Group=$_TJ_USER
+"
+        if _sched_file_is "$ud_path" "$ud_want"; then ud_status=ok
+        elif [[ "$dry" == 1 ]]; then ud_status=would-write; chg=1
+        elif _sched_write "$ud_path" "$ud_want"; then
+            ud_status=written; chg=1
+            audit_log "timers: $TIMER_JANITOR_SERVICE drop-in written ($ud_path: User=$_TJ_USER, Group=$_TJ_USER)"
+        else
+            die "$EX_UNAVAILABLE" "timers enable: cannot write $ud_path ($_SCHED_ERR): nothing was enabled"
+        fi
+    fi
+    # the schedules as the config says before a timer starts on them
+    declare -ga SCHED_RES=()
+    SCHED_RELOAD=none SCHED_RELOAD_MSG=''
+    if (( sched )); then
+        _sched_apply || true
+        _sched_audit
+        for r in "${SCHED_RES[@]+"${SCHED_RES[@]}"}"; do
+            IFS=$'\x1f' read -r u st f m <<<"$r"
+            case "$st" in
+                written|removed|would-write|would-remove) chg=1 ;;
+                bad|failed)
+                    [[ " ${TM_SET[*]} " == *" $u "* ]] || continue
+                    stop+="${stop:+; }$u: $m"; [[ "$st" == bad ]] && stopbad=1 ;;
+            esac
+        done
+        [[ "$SCHED_RELOAD" != failed ]] || stop+="${stop:+; }$SCHED_RELOAD_MSG"
+        # the service's drop-in needs a reload of its own when the schedules had none
+        if [[ "$ud_status" == written && "$SCHED_RELOAD" != ok ]] && ! _sched_systemctl daemon-reload >/dev/null 2>&1; then
+            stop+="${stop:+; }systemctl daemon-reload failed: $TIMER_JANITOR_SERVICE would not run as $_TJ_USER yet"
+        fi
+        if [[ -n "$stop" ]]; then
+            local code="$EX_UNAVAILABLE"; (( stopbad )) && code="$EX_CONFIG"
+            die "$code" "timers enable: $stop; nothing was enabled (fix it, then run 'pbo timers enable' again)"
+        fi
+    fi
+    # each timer: its state, the change it needs, the change
+    local -a res=() notes=()
+    local en act ch ok err ne na nx rst note how
+    for u in "${TM_SET[@]}"; do
+        en=0 act=0
+        _sched_systemctl is-enabled --quiet "$u" >/dev/null 2>&1 && en=1
+        _sched_systemctl is-active --quiet "$u" >/dev/null 2>&1 && act=1
+        if (( sched )); then
+            if (( en && act )); then ch=none; elif (( en )); then ch=start; else ch=enable; fi
+        else
+            if (( ! en && ! act )); then ch=none; elif (( en )); then ch=disable; else ch=stop; fi
+        fi
+        ok=1 err='' rst='' note=''
+        [[ "$ch" == none ]] || chg=1
+        # rst: the last-trigger stamp of a timer that is not running is
+        # cleared before it starts (see above; clean needs a stopped unit, and
+        # one that runs already is armed): would, ok, failed, or '' (not here)
+        [[ ( "$ch" == enable || "$ch" == start ) && "$act" == 0 ]] && rst=would
+        if [[ "$ch" != none && "$dry" != 1 ]]; then
+            if [[ "$rst" == would ]]; then
+                if _sched_systemctl clean --what=state "$u" >/dev/null 2>&1; then rst=ok
+                else
+                    rst=failed
+                    note="could not clear the last-trigger stamp of $u (systemctl clean --what=state needs systemd 247 or later): it starts at once if its schedule had a run while it was off"
+                fi
+            fi
+            case "$ch" in
+                enable)  err="$(_sched_systemctl enable --now "$u" 2>&1)" || ok=0 ;;
+                start)   err="$(_sched_systemctl start "$u" 2>&1)" || ok=0 ;;
+                disable) err="$(_sched_systemctl disable --now "$u" 2>&1)" || ok=0 ;;
+                stop)    err="$(_sched_systemctl stop "$u" 2>&1)" || ok=0 ;;
+            esac
+            if (( ok )); then
+                err=''
+                how="systemctl $ch"
+                if [[ "$ch" == enable || "$ch" == disable ]]; then how+=" --now $u"; else how+=" $u"; fi
+                case "$rst" in
+                    ok) how="systemctl clean --what=state $u, $how" ;;
+                    failed) how+="; could not clear its last-trigger stamp: systemctl clean --what=state needs systemd 247 or later" ;;
+                esac
+                audit_log "timers: $u $(_timers_change_text "$ch") ($how)"
+                [[ -z "$note" ]] || notes+=("$note")
+            else
+                nfail=$((nfail+1)) note=''
+                err="${err%%$'\n'*}"; err="systemctl $ch $u failed${err:+: $err}"
+            fi
+        fi
+        # the state after it (a dry run: the one it would have)
+        ne="$en" na="$act"
+        if (( ok )); then
+            case "$ch" in enable) ne=1 na=1 ;; start) na=1 ;; disable) ne=0 na=0 ;; stop) na=0 ;; esac
+        fi
+        nx=''
+        if (( ne )); then _sched_next_r "$u"; [[ -z "$_SNX_R" ]] || nx="$(date -d "@$_SNX_R" --iso-8601=seconds 2>/dev/null)"; fi
+        res+=("$u"$'\x1f'"$ch"$'\x1f'"$ok"$'\x1f'"$ne"$'\x1f'"$na"$'\x1f'"$nx"$'\x1f'"$err"$'\x1f'"$rst"$'\x1f'"$note")
+    done
+    if [[ "${JSON_OUTPUT:-0}" == 1 ]]; then
+        local rs='' sr=''
+        for r in "${res[@]}"; do rs+="$r"$'\x1e'; done
+        for r in "${SCHED_RES[@]+"${SCHED_RES[@]}"}"; do sr+="$r"$'\x1e'; done
+        json_emit "$(jq -cn --arg v "$verb" --arg rs "$rs" --arg sr "$sr" --argjson sched "$sched" --argjson dry "$dry" \
+            --arg rl "$SCHED_RELOAD" --arg rm "$SCHED_RELOAD_MSG" --arg up "$ud_path" --arg uu "$_TJ_USER" --arg us "$ud_status" \
+            --argjson nfail "$nfail" --argjson changed "$chg" '
+            def nz: if . == "" then null else . end;
+            [ $rs | split("\u001e")[] | select(length > 0) | split("\u001f")
+              | {unit:.[0], change:(if .[1] == "none" then null else .[1] end),
+                 applied:(.[1] != "none" and $dry == 0 and .[2] == "1"),
+                 enabled:(.[3] == "1"), active:(.[4] == "1"), next:(.[5] | nz), error:(.[6] | nz),
+                 stamp_reset:(if .[7] == "ok" then true elif .[7] == "failed" then false else null end), note:(.[8] // "" | nz)} ] as $t
+            | {status:(if $nfail == 0 then "ok" else "failed" end), ok:($nfail == 0), action:$v,
+               set:[$t[].unit], changed:($changed == 1), timers:$t,
+               schedule:(if $sched == 1 then
+                   {timers:[ $sr | split("\u001e")[] | select(length > 0) | split("\u001f") | {unit:.[0], status:.[1], dropin:.[2], message:.[3]} ],
+                    reload:$rl, reload_message:($rm | nz)} else null end),
+               service_dropin:(if $us == "" then null else {unit:"pbo-janitor.service", path:$up, user:$uu, group:$uu, status:$us} end)}')"
+    else
+        [[ "$dry" != 1 ]] || printf '(dry run: nothing is changed; each timer with the state it would have)\n'
+        for r in "${SCHED_RES[@]+"${SCHED_RES[@]}"}"; do
+            IFS=$'\x1f' read -r u st f m <<<"$r"
+            case "$st" in
+                written|removed|would-write|would-remove) printf '%s: %s\n' "$u" "$m" ;;
+                bad|failed) printf '%s: FAILED: %s\n' "$u" "$m" ;;
+            esac
+        done
+        [[ "$SCHED_RELOAD" == none ]] || printf '%s\n' "$SCHED_RELOAD_MSG"
+        case "$ud_status" in
+            written) printf '%s: runs as %s (User=, Group=): %s written\n' "$TIMER_JANITOR_SERVICE" "$_TJ_USER" "$ud_path" ;;
+            would-write) printf '%s: would write %s (User=%s, Group=%s)\n' "$TIMER_JANITOR_SERVICE" "$ud_path" "$_TJ_USER" "$_TJ_USER" ;;
+            ok) printf '%s: runs as %s (User=, Group=: %s)\n' "$TIMER_JANITOR_SERVICE" "$_TJ_USER" "$ud_path" ;;
+        esac
+        local state text
+        { printf 'TIMER\tSTATE\tCHANGE\tNEXT\n'
+          for r in "${res[@]}"; do
+              IFS=$'\x1f' read -r u ch ok ne na nx err rst note <<<"$r"
+              if (( ne && na )); then state=enabled; elif (( ne )); then state="enabled, stopped"
+              elif (( na )); then state="disabled, running"; else state=disabled; fi
+              if [[ "$ok" != 1 ]]; then text="FAILED: $err"
+              elif [[ "$ch" == none ]]; then text="none (already $( (( sched )) && echo "enabled and running" || echo disabled))"
+              elif [[ "$dry" == 1 ]]; then text="$(_timers_change_text "$ch" would "$([[ "$rst" == would ]] && echo 1 || echo 0)")"
+              else text="$(_timers_change_text "$ch")"; fi
+              nx="${nx:0:16}"; nx="${nx/T/ }"
+              printf '%s\t%s\t%s\t%s\n' "$u" "$state" "$text" "${nx:--}"
+          done; } | { column -t -s $'\t' 2>/dev/null || cat; }
+        for r in "${notes[@]+"${notes[@]}"}"; do printf 'note: %s\n' "$r"; done
+        if (( sched )) && [[ " ${TM_SET[*]} " == *" pbo-test-restore.timer "* ]]; then
+            printf 'note: pbo-test-restore.timer restores and boots a throwaway copy of a guest on its schedule (TR_PER_RUN guests a run, network cut off)\n'
+        fi
+    fi
+    if (( nfail )); then PBO_ERROR_LOGGED=1; log_error "timers $verb: $nfail timer(s) could not be changed (see above)"; return "$EX_UNAVAILABLE"; fi
+    return 0
 }
 
 # --- doctor --------------------------------------------------------------------------

@@ -358,18 +358,16 @@ _config_check() {
     return 0
 }
 
-# Create the directories we own. The log directory falls back to stderr-only
-# if it cannot be created (e.g. isolated dev without a root install).
-# Every pbo start runs this: an existing directory costs no mkdir fork.
+# Create the directories pbo keeps its state, locks and logs in. The log
+# directory falls back to stderr-only if it cannot be created (e.g. isolated
+# dev without a root install). Every pbo start runs this: an existing
+# directory costs no mkdir fork. Not CACHE_DIR (0.7): where the cache lives is
+# a choice (pbo init's cache step, `pbo config set CACHE_DIR`), so it is made
+# only by a command that writes below it (_cache_dir_ensure), never by one that
+# merely started before anyone chose.
 ensure_dirs() {
-    if ! [[ -d "$STATE_DIR" && -d "$JOBS_DIR" && -d "$CACHE_DIR" ]]; then
+    if ! [[ -d "$STATE_DIR" && -d "$JOBS_DIR" ]]; then
         mkdir -p "$STATE_DIR" "$JOBS_DIR" 2>/dev/null || true
-        # not a CACHE_DIR a finished cache move left (a process that read the
-        # config before the move would make it again); a missing journal costs
-        # no fork
-        if [[ ! -d "$CACHE_DIR" ]] && { [[ ! -e "${STATE_DIR%/}/cache-move.json" ]] || ! declare -F _cm_old_location >/dev/null || ! _cm_old_location "$CACHE_DIR"; }; then
-            mkdir -p "$CACHE_DIR" 2>/dev/null || true
-        fi
     fi
     [[ -d "$LOCK_DIR" ]] || { mkdir -p "$LOCK_DIR" 2>/dev/null && chmod 0700 "$LOCK_DIR"; } || true
     # logs hold repo paths, guest names, errors: root (or the janitor user) only
@@ -416,7 +414,9 @@ _ct_root_uid() {
 # Without setfacl it never closes a directory an unprivileged CT needs; doctor
 # warns instead. The CACHE_DIR rule of the permission table (lib/perms.sh) does
 # the work; this keeps the backup paths' contract: only a directory this user
-# owns, never in a dry run, never fails the caller.
+# owns, never in a dry run, never fails the caller. The vmids are optional:
+# the backup paths pass theirs, a directory _cache_dir_ensure just made has none.
+# shellcheck disable=SC2120
 _cache_dir_protect() {
     _is_janitor && return 0
     [[ "${DRY_RUN:-0}" == 1 ]] && return 0
@@ -441,6 +441,73 @@ _cache_dir_protect() {
         [[ "$lv" == ok ]] || log_warn "${f##*$'\t'}"
     done
     return 0
+}
+
+# _cache_dir_ensure <op>: CACHE_DIR exists before <op> writes below it. Since
+# 0.7 ensure_dirs no longer makes it on every start, so a command that does not
+# use the cache (status, doctor, config, timers, a fresh install's
+# _post-install) never creates the default /var/cache/pbo before the operator
+# chose a place. The commands that write below it call this: backup,
+# run-schedule (batch; stream runs backup), backup-host, ingest, fetch,
+# restore, test-restore, catalog materialize, a repo init of a cache repo below
+# it, integrate enable. An existing directory costs nothing (a host that ran
+# 0.6 has it, nothing changes there). A missing one is made the way `pbo config
+# set CACHE_DIR` makes an empty cache: 0755 first (its parents too), then the
+# CACHE_DIR rule of the permission table (closed to other users, an ACL entry
+# per unprivileged CT: never closed before a CT can pass), audit-logged; a
+# janitor's is 0700 (its rule, nothing else enters it). Never in a dry run
+# (the caller says what it would do), never where a finished cache move left
+# the cache (75: a process that read the config before the move would make it
+# again), and a directory that cannot be made stops <op> (73) with the
+# commands that choose or set up another one.
+_cache_dir_ensure() {
+    local op="$1" d="$CACHE_DIR" err
+    [[ -d "$d" ]] && return 0
+    [[ "${DRY_RUN:-0}" == 1 ]] && return 0
+    if [[ -e "${STATE_DIR%/}/cache-move.json" ]] && declare -F _cm_old_location >/dev/null && _cm_old_location "$d"; then
+        die "$EX_TEMPFAIL" "$op: CACHE_DIR $d is where the cache was before it moved to $(_cm_jv .new) ($(_cm_jfile)): pbo does not create it again (a process started before the move?); run the command again"
+    fi
+    [[ -n "$d" ]] || die "$EX_CONFIG" "$op: CACHE_DIR is empty: choose one with 'pbo config set CACHE_DIR <dir>'"
+    if [[ -e "$d" || -L "$d" ]]; then
+        die "$EX_CANTCREAT" "$op: CACHE_DIR $d exists and is not a directory: run 'pbo init' to set up the cache, or choose another directory with 'pbo config set CACHE_DIR <dir>'"
+    fi
+    local um=022; _is_janitor && um=077
+    if ! err="$( (umask "$um"; mkdir -p -- "$d") 2>&1 )"; then
+        err="${err##*: }"
+        die "$EX_CANTCREAT" "$op: cannot create CACHE_DIR $d (${err:-mkdir failed}): run 'pbo init' to set up the cache, or choose another directory with 'pbo config set CACHE_DIR <dir>'"
+    fi
+    audit_log "cache: CACHE_DIR $d created ($op: it did not exist)"
+    _cache_dir_protect
+    return 0
+}
+
+# _cache_repo_gone_msg REPO → why REPO cannot be there (a local repo below a
+# CACHE_DIR that does not exist), empty otherwise: verify and prune say this
+# instead of restic's "unable to open", and make no directory.
+_cache_repo_gone_msg() {
+    local repo="${1#local:}"
+    [[ "$repo" == "${CACHE_DIR%/}"/* && ! -d "$CACHE_DIR" ]] || return 0
+    printf "the cache repo %s cannot be there: CACHE_DIR %s does not exist (a disk that is not mounted? 'pbo init' sets up the cache, 'pbo config set CACHE_DIR <dir>' chooses another place)" "$1" "$CACHE_DIR"
+}
+
+# _doctor_cache_dir <warn> → DCD_LINE (empty: nothing to say): doctor on a host
+# whose CACHE_DIR does not exist. No pbo start makes it since 0.7, the first
+# command that writes below it does; one a config names may be on a disk that
+# is not mounted, and that command would make it below the mount point.
+_doctor_cache_dir() {
+    local src
+    DCD_LINE=''
+    { declare -F _is_janitor >/dev/null && _is_janitor; } && return 0
+    [[ -d "$CACHE_DIR" ]] && return 0
+    if [[ -e "$CACHE_DIR" || -L "$CACHE_DIR" ]]; then
+        DCD_LINE="$1  CACHE_DIR $CACHE_DIR is not a directory: backups, ingest and restores stop on it ('pbo config set CACHE_DIR <dir>' chooses another place)"
+        return 0
+    fi
+    src="$(_cfg_key_source CACHE_DIR)"
+    case "$src" in
+        default) DCD_LINE="$1  CACHE_DIR $CACHE_DIR (the default) does not exist yet: 'pbo init' sets up the cache, or the first backup creates it there ('pbo config set CACHE_DIR <dir>' chooses another place)" ;;
+        *) DCD_LINE="$1  CACHE_DIR $CACHE_DIR (set in the $( [[ "$src" == env ]] && echo environment || { [[ "$src" == shared ]] && echo cluster-shared config || echo config; } )) does not exist: if it is on a disk that is not mounted, mount it before the next backup, which would create it below the mount point ('pbo config set CACHE_DIR <dir>' chooses another place)" ;;
+    esac
 }
 
 # _cfg_write_ensure: the config writer (_cfg_write, lib/config.sh) loaded with
@@ -508,15 +575,27 @@ log_warn()  { _log WARN  "$@"; }
 # Errors are logged AND trigger a notification (stub in step 1, real in step 8/notify.sh).
 log_error() { PBO_ERROR_LOGGED=1; _log ERROR "$@"; notify_failure "$*" 2>/dev/null || true; }
 
+# A janitor command that stays root (`timers apply|enable|disable`) writes
+# nothing into the janitor user's LOG_DIR itself (_role_check): it keeps its
+# audit lines here, and _janitor_audit_flush (lib/appendonly.sh) has
+# JANITOR_USER append them at the exit. _PBO_JA_FILE, _PBO_JA_JSON: the audit
+# files they belong in (set by _role_check only, never from the environment);
+# _PBO_JA_TEXT, _PBO_JA_JLINES: the lines kept.
+_PBO_JA_FILE='' _PBO_JA_JSON=''
+_PBO_JA_TEXT=() _PBO_JA_JLINES=()
+
 # Audit log for destructive/outbound actions (who did what).
 # Line: "2026-01-15T.. user=<sudo/uid> restore src=101 target=9010 …".
 audit_log() {
     local who; if declare -F _audit_who >/dev/null; then who="$(_audit_who)"; else who="${SUDO_USER:-$(id -un 2>/dev/null || echo root)}"; fi
-    local line; line="$(date --iso-8601=seconds) user=${who} $*"
+    # a line kept for JANITOR_USER says that root made the change
+    local tag=''; [[ -z "${AUDIT_FILE:-}" && -n "${_PBO_JA_FILE:-}${_PBO_JA_JSON:-}" ]] && tag=' (as root)'
+    local line; line="$(date --iso-8601=seconds) user=${who} $*$tag"
     [[ -n "${AUDIT_FILE:-}" ]] && printf '%s\n' "$line" >> "$AUDIT_FILE" 2>/dev/null || true
+    [[ -z "${AUDIT_FILE:-}" && -n "${_PBO_JA_FILE:-}" ]] && _PBO_JA_TEXT+=("$line")
     # same event in the JSON audit log (lib/metrics.sh), if loaded
     declare -F _audit_json >/dev/null && _audit_json "$(jq -cn --arg time "$(date --iso-8601=seconds)" --arg user "$who" \
-        --arg cmd "${PBO_COMMAND:-}" --arg what "$*" '{time:$time, kind:"event", user:$user, command:$cmd, event:$what}' 2>/dev/null)"
+        --arg cmd "${PBO_COMMAND:-}" --arg what "$*$tag" '{time:$time, kind:"event", user:$user, command:$cmd, event:$what}' 2>/dev/null)"
     _log INFO "audit: $*"
 }
 
