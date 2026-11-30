@@ -4,8 +4,10 @@
 # is), so that pbo stops (99) before any command runs when a path it resolved
 # lies outside the suite's run directory TEST_RUN: the config files it read and
 # the one it would write, the directories it works in, the PVE paths (pmxcfs,
-# storage.cfg, vzdump.conf, guest configs, catalogue, spool, staging) and the
-# systemd directory the timer drop-ins go to. The test can never read or write
+# storage.cfg, vzdump.conf, guest configs, catalogue, spool, staging), the
+# systemd directory the timer drop-ins go to, and the files `pbo key export`
+# reads (its SSH keys, known_hosts and ssh home, credentials files: below).
+# The test can never read or write
 # the host's /etc/pbo/config, /etc/pve or /etc/systemd/system, whatever the
 # code under test or its lazy loaders do. Every writer of those files is
 # wrapped too: a target outside TEST_RUN stops pbo (99) before it is created.
@@ -114,6 +116,28 @@ eval "_guard_real_sched_remove() $(declare -f _sched_remove | tail -n +2)"
 _sched_remove() { _guard_ok "$1" || _guard_stop "the drop-in $1"; _guard_real_sched_remove "$@"; }
 eval "_guard_real_integ_write_file() $(declare -f _integ_write_file | tail -n +2)"
 _integ_write_file() { _guard_ok "$1" || _guard_stop "the file $1"; _guard_real_integ_write_file "$@"; }
+# the readiness stamp of the Proxmox integration (integrate prepare, disable)
+eval "_guard_real_integ_stamp_write() $(declare -f _integ_stamp_write | tail -n +2)"
+_integ_stamp_write() { _guard_ok "$1" || _guard_stop "the readiness stamp $1"; _guard_real_integ_stamp_write "$@"; }
+eval "_guard_real_integ_stamp_remove() $(declare -f _integ_stamp_remove | tail -n +2)"
+_integ_stamp_remove() { _guard_ok "$1" || _guard_stop "the readiness stamp $1"; _guard_real_integ_stamp_remove "$@"; }
+# what `pbo key export` reads (lib/key.sh): every file it copies into the
+# export (the DR key, a rest-server password, RESTIC_ENV_FILE, an SSH key, an
+# -F ssh config, a credentials file), the home directory ssh's default keys and
+# known_hosts are looked for in (the passwd home: a test mocks getent), and
+# each known_hosts file it searches. A test that forgets one of them stops
+# here (99) instead of copying the invoking user's private key into its run
+# directory.
+eval "_guard_real_key_read() $(declare -f _key_read | tail -n +2)"
+_key_read() { _guard_ok "$1" || _guard_stop "the file $1 (key export reads it)"; _guard_real_key_read "$@"; }
+eval "_guard_real_key_sftp() $(declare -f _key_sftp | tail -n +2)"
+_key_sftp() {
+    local h; h="$(_key_ssh_home)"
+    [[ -n "$h" ]] && _guard_ok "$h" || _guard_stop "the ssh home '$h' (key export looks for ssh's keys and known_hosts there)"
+    _guard_real_key_sftp "$@"
+}
+eval "_guard_real_key_kh_lines() $(declare -f _key_kh_lines | tail -n +2)"
+_key_kh_lines() { _guard_ok "$2" || _guard_stop "the known_hosts file $2 (key export searches it)"; _guard_real_key_kh_lines "$@"; }
 # the directory a CACHE_DIR change creates (or moves the cache to), and the
 # files of its own the setup wizard writes (the DR key, a rest-server
 # password, RESTIC_ENV_FILE, known_hosts) and the key pair it generates
@@ -127,7 +151,8 @@ _setup_keygen() { _guard_ok "$1" || _guard_stop "the key $1"; _guard_real_setup_
 # (`pbo --dry-run init`): each of pbo's writers stops pbo (99) when it runs:
 # the directories it makes at start, a missing CACHE_DIR a command makes, a
 # repo init, the locks, the config, the drop-ins, the wizard's files, the
-# cache move's journal, the metrics, init's completion stamp, and a
+# cache move's journal, the metrics, init's completion stamp, the
+# integration's readiness stamp, and a
 # log, audit or JSON marker file that is set (an empty one writes nothing).
 # The test compares the run directory before and after as well: this only
 # names the writer.
@@ -135,8 +160,8 @@ if [[ "${TEST_GUARD_NO_WRITE:-0}" == 1 ]]; then
     _guard_wrote() { echo "run_dir_guard: $1 ran, but this command must write nothing" >&2; exit 99; }
     for _guard_f in ensure_dirs restic_init _restic_ensure acquire_global_lock acquire_vmid_lock acquire_schedule_lock \
                     acquire_cache_lock _integ_lock _cfg_write_locked _sched_write _sched_remove _setup_write_file \
-                    _setup_keygen _integ_write_file _cm_jsave _metrics_write _metrics_event json_open \
-                    _cache_dir_ensure _init_mark_completed; do
+                    _setup_keygen _integ_write_file _integ_stamp_write _integ_stamp_remove _cm_jsave \
+                    _metrics_write _metrics_event json_open _cache_dir_ensure _init_mark_completed; do
         declare -F "$_guard_f" >/dev/null || continue
         eval "$_guard_f() { _guard_wrote $_guard_f; }"
     done

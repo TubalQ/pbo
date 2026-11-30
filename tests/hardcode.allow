@@ -18,6 +18,8 @@
 :/etc/systemd/system$                                     systemd's directory for local units (install.sh puts the units there)
 ^install.sh:/etc/logrotate.d/pbo$                         logrotate's drop-in directory
 :/(usr/)?(local/)?s?bin$                                  the standard PATH, for a program started with an empty environment (vzdump's hook, the clean subshell of config check --compare-bash)
+^lib/key.sh:/etc/ssh/ssh_config$                          OpenSSH's system-wide client config, named in a note of key export (read only through ssh -G)
+^lib/key.sh:pbo-defaults.invalid$                         a name in the reserved .invalid domain: key export asks ssh -G (with no config file) for its built-in defaults under it; nothing is resolved or reached
 
 # --- the two install layouts (tests/portability.sh runs every unit in both) -----------
 :/usr/local/(lib/pbo|sbin/pbo|share/pbo)(/|$)             install.sh's layout; packaging/build-deb.sh rewrites the units to /usr/lib/pbo and /usr/sbin
@@ -39,7 +41,7 @@
 :config(\.janitor)?\.example$                             the example config files (etc/), not host names
 ^systemd/[^:]+:github.com$                                the project's documentation URL (Documentation=)
 ^lib/config_parse.sh:/root/..$                            an example in a refusal message (write the full path, not ~/)
-^lib/menu.sh:(/root/pbo-dr-key.txt|/var/tmp/pbo-restore-)$       suggestions of the menu (the operator can change each): where Export DR key saves a copy, where a host snapshot is extracted
+^lib/menu.sh:(/root/pbo-dr-key-%s.txt|/var/tmp/pbo-restore-)$       suggestions of the menu (the operator can change each): where Export DR key writes the export (pbo-dr-key-<node>.txt), where a host snapshot is extracted
 ^lib/menu.sh:your-storagebox.de$                                   the Storage Box domain: a host below it gets the setup wizard's Storage Box defaults and checks (port 23, the snapshot question); any other SFTP host is asked for everything
 
 # --- the timer schedules (SCHEDULE_* keys, drop-ins written by lib/timers.sh) ---------

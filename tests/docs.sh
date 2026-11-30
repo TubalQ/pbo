@@ -220,7 +220,7 @@ rotate-key\t\ttakes the file alone
 backup-host\t\ttakes no arguments
 help\t\ttakes no arguments'
 # subcommand groups: their prefix is the first two words
-groups=" config job policy timers catalog integrate "
+groups=" config job policy timers catalog integrate key "
 _prefix() {   # _prefix WORD...: the command (and subcommand) a form starts with
     local p="${1:-}"
     [[ "$groups" == *" $p "* && "${2:-}" =~ ^[a-z][a-z-]*$ ]] && p+=" $2"

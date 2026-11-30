@@ -7,9 +7,11 @@ behaviour; the entry says so when it does.
 
 The building blocks of the new `pbo init`, the one entry point of 0.7: which
 timers run, a cache directory that appears only once it is used, a doctor
-that does not fail a setup that has not had its first backup yet, and one
-common end for every installation. `pbo init`, `pbo setup` and the wizard
-work as in 0.6.2 for now.
+that does not fail a setup that has not had its first backup yet, one
+common end for every installation, the Proxmox integration in two steps (the
+node made ready first, the storage added after), and one command for the
+disaster-recovery export. `pbo init`, `pbo setup` and the wizard work as in
+0.6.2 for now.
 
 ### Added
 
@@ -77,6 +79,101 @@ work as in 0.6.2 for now.
   Proxmox integration, and always exits 0: a problem in a step is reported.
 - **doctor names a missing CACHE_DIR**: the default one not made yet points
   at `pbo init`, one the config sets asks whether its disk is mounted.
+- **`pbo integrate prepare [both|integrated] [--catalog-only] [--yes]`** makes
+  this node ready for its pbo storage without adding it: the preflight,
+  the catalogue, the spool and staging, the hook line in vzdump.conf,
+  pbo-catalog.timer (through the switch of `pbo timers enable`: its schedule
+  drop-in, its last-trigger stamp cleared, an audit line) and, last, the
+  readiness stamp `STATE_DIR/pve-ready.<storage id>`: 0600, written
+  atomically, with the node, the storage id, the mode, the spool, hook,
+  catalogue and staging paths and the pbo version. The storage plugin will
+  check it (0.7.1) before it lets this node add the storage. Without a mode
+  it keeps what is in use: the mode (both on a standalone host) and, in mode
+  both, a storage that is catalogue only (a pbo storage without a path, as
+  `enable both --catalog-only` made it), so the register after it gives that
+  storage no path; `prepare both` makes it a backup target, as before. A
+  second run writes nothing and changes no unit (the catalogue is refreshed
+  every time). A STATE_DIR that is a symlink is followed, as for the
+  catalogue below it; the stamp itself is never written through one.
+- **`pbo integrate register [--gui] [--yes]`** adds the storage: `pvesm add`
+  (or `pvesm set` to converge one that is there), then PBO_INTEGRATION, last;
+  the mode and catalogue-only come from the stamp. Without a stamp for this
+  node and storage id, or one that no longer matches the config (another
+  node, another spool, hook or catalogue path, the hook line gone), it exits
+  78 naming `pbo integrate prepare`, and runs no pvesm. `--gui` changes
+  nothing in storage.cfg and prints the GUI path instead (Datacenter ->
+  Storage -> Add -> pbo, with the ID, Path, Nodes and Content to enter, or the
+  Edit to make for a storage that is there), then writes PBO_INTEGRATION all
+  the same; doctor warns until the storage is in storage.cfg. Both print the
+  Proxmox backup job to create: Datacenter -> Backup, this node, the storage,
+  compression none, the mode VZDUMP_MODE (the hook enforces it), and which
+  guests (the backup set). A guest that needs stop mode (fuse,
+  VZDUMP_STOP_VMIDS, pbo-stop) is no guest of a job in another mode, which
+  the hook would fail for it: it gets a job of its own with mode stop. In
+  integrated mode the selection is All, or with guests to leave out All with
+  "Exclude selected VMs" (the stop-mode guests, pbo-skip, those not in
+  BACKUP_ORDER). JSON: the object of `integrate enable`, with `action`
+  `register`; `backup_job` has `mode`, `selection` (`all`, `exclude` or
+  `choose`), `exclude` and `stop_job` (`{mode:"stop", guests}`, or null).
+- **`pbo key export --to FILE|- [--force] [--no-ssh-key | --ssh-key FILE]`**,
+  the disaster-recovery export: the repos (offsite, and the cache repo when
+  it is on), the DR key (`RESTIC_PASSWORD=`), the rest-server login,
+  `RESTIC_SFTP_COMMAND`, and for an SFTP target the SSH private key the
+  login uses, the server's known_hosts entries and an ssh config file the
+  command names (`-F`), as delimited `# BEGIN pbo-<kind> <path>` blocks;
+  `RESTIC_ENV_FILE`'s lines too, the credentials of the other backends, and
+  the files it names for credentials (`GOOGLE_APPLICATION_CREDENTIALS`,
+  `RCLONE_CONFIG`, `AWS_SHARED_CREDENTIALS_FILE`, `AWS_CONFIG_FILE`). What ssh
+  uses is asked from `ssh -G` (the command's options, or restic's own `[-l
+  user] [-p port] host` without a command; it connects nowhere): the host,
+  port and HostKeyAlias the known_hosts entries are looked up under, the
+  known_hosts files, and the key: the command's `-i` or the IdentityFile of
+  ssh's config, else ssh's default keys in the passwd home (never HOME, which
+  `sudo -E` keeps). Of those, this Proxmox node's own `id_rsa` (its public
+  half in pmxcfs' `priv/authorized_keys`: root login on every node) is left
+  out with a note unless the command names it; one default key left is
+  exported as one that may be the login, several stop the export (78,
+  nothing written) until `-i` in the command or `--ssh-key FILE` (that file
+  only) names the login. Without ssh the command's own `-p`, `-i` and
+  `UserKnownHostsFile` count. A command that does not run ssh, or one with
+  quotes (restic splits it as a shell does, pbo by blanks: a quoted password
+  would come out as a host or a port), is not read, and a note says so.
+  Notes, on stderr and in the JSON, name what is not in the export: a Host
+  block of ssh's own config the connection depends on, rclone's own config
+  for an `rclone:` repo, `~/.aws/credentials` for an `s3:` repo without keys
+  in `RESTIC_ENV_FILE`, Google's default credentials for a `gs:` repo.
+  `--no-ssh-key` leaves the private key out (the host keys stay, they are no
+  secret). The file is written atomically with mode 0600, never through a
+  symlink (the file, or the directory `--to` names), an existing one only
+  with `--force`, and only into a directory whose real path, and every
+  directory above it, belongs to root (or the user pbo runs as) and is not
+  writable by group or others, but for a sticky one above it such as /tmp
+  (73 otherwise, nothing written); `--to -` prints it to stdout. The format
+  is the menu's export of 0.6 extended: `KEY=value` lines with the value as
+  it is, the `RESTIC_PASSWORD=` line before every block, so the setup
+  wizard's DR key step (0.6's too) takes the file. stderr lists what it
+  holds and says to store it off the host and delete it there; `--json`
+  gives one object with the path and that list. No secret goes into the
+  arguments of a program pbo starts, a log or audit line (the target and the
+  list of contents only), the JSON object or a message. On a janitor it is
+  refused (64): its repo is the server's own directory and its key the
+  hosts' key, so a recovery takes the export of a Proxmox host.
+- **doctor** reports, with the fix: pbo's hook line in vzdump.conf or this
+  node's readiness stamp while storage.cfg has no pbo storage for this node
+  (another node's storage does not hide it; an unfinished prepare or enable:
+  `pbo integrate register`, or `pbo integrate enable`, or `pbo integrate
+  disable`); a readiness stamp of a storage id that is not this node's any
+  more (`rm` it); a stamp that no longer matches the config (`pbo integrate
+  prepare` writes it again), or whose catalogue-only differs from the
+  storage, so that the next register would give the storage a path or take
+  it away. `integrate status` shows the stamp (`ready`, `stale_stamps` in
+  its JSON), and the prepare it names keeps the mode and catalogue only.
+- **A cache move keeps the readiness stamp in step**: `pbo config set
+  CACHE_DIR` rewrites this node's stamp with the new spool and staging
+  (mode and catalogue-only kept) before it repoints the storage, also on a
+  node prepared but not registered; a node without a stamp gets none. Such a
+  node's change of CACHE_DIR is a move even when the cache holds only
+  directories.
 
 ### Changed
 
@@ -103,6 +200,43 @@ work as in 0.6.2 for now.
   run the setup wizard are as before.
 - install.sh's closing text for a janitor enables the timer with
   `pbo timers enable default`.
+- **`pbo integrate enable` is prepare, then register**, after one preflight
+  and one question: the hook line and the readiness stamp exist before `pvesm
+  add`, and PBO_INTEGRATION is still written last. So the plugin's check of
+  0.7.1, which goes by the stamp and never by PBO_INTEGRATION, cannot refuse
+  pbo's own enable (`pvesm add` goes through the same API as the GUI). Before,
+  the storage came before the hook line and the timer. A step that fails
+  stops it with its own exit status, and the message says which sub-step
+  stopped, what is in place and what is not, and how to go on or take it
+  back; each piece left is one doctor names. The JSON object gains `stamp`,
+  `gui`, `gui_steps` and `backup_job`; its steps gain `stamp: <path>`.
+- **`pbo integrate disable`** removes the readiness stamp right after it sets
+  PBO_INTEGRATION=standalone (step `remove: <path>`), and turns
+  pbo-catalog.timer off through the switch of `pbo timers disable`.
+- **doctor: PBO_INTEGRATION both or integrated with no storage in storage.cfg
+  is a WARN, not a FAIL**: `register --gui` leaves exactly that until the
+  storage is added in the GUI. It names `pbo integrate register` and the GUI
+  path with the values to enter (or `pbo integrate enable` when this node is
+  not prepared). A guest that no backup reaches meanwhile is still a FAIL.
+- **The menu's Export DR key runs `pbo key export`**: show it on screen
+  (`--to -`) or write it to a file it asks for (`/root/pbo-dr-key-<node>.txt`
+  suggested, an existing one replaced only after a yes), instead of writing
+  its own copy to `/root/pbo-dr-key.txt` (which left out the cache repo, the
+  SSH key and the host keys). Every hint to export the key names `pbo key
+  export --to FILE` too.
+- **`pbo setup` writes RESTIC_SFTP_COMMAND with `-i` when more than one of
+  ssh's default keys exists**, even on port 22 with a host key ssh has
+  recorded: the command is then the only record of which key logs in (`pbo
+  key export` exports that one; on a Proxmox node `id_rsa` is the cluster's
+  root key).
+- The test suite runs no restic that keeps a cache in the invoking user's
+  `~/.cache/restic` (each one points RESTIC_CACHE_DIR into its run
+  directory), and tests/all.sh fails a run that leaves a new entry there.
+  VZDUMP_CONF and VZDUMP_LOCK point into the run directories as the other
+  PVE paths do (standalone doctor reads vzdump.conf now), and the run
+  directory guard stops a test whose `key export` would read a key, an ssh
+  home or a known_hosts file outside its run directory; ssh and getent have
+  mocks (`ssh -G` only, with the test's config; the test's passwd home).
 
 ### Unchanged
 
@@ -111,7 +245,9 @@ work as in 0.6.2 for now.
   without a snapshot as a FAIL, exactly as in 0.6.2.
 - Every JSON field, exit code and flag of 0.6.2. `pbo init`, `pbo --dry-run
   init`, `pbo setup` and `timers apply` behave as before (the dry run's plan
-  adds that CACHE_DIR would be made first, where that is so).
+  adds that CACHE_DIR would be made first, where that is so). `integrate
+  status|enable|disable` only gain fields, and enable makes the same changes
+  as before (plus the stamp), in the new order.
 - Installing or upgrading never enables or disables a timer and never
   touches the Proxmox integration.
 

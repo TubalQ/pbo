@@ -8,12 +8,14 @@ cd "$(dirname "$0")/.." || exit 1
 # timer drop-ins), PBO_PVE_CFS_DIR and PVE_STORAGE_CFG (pmxcfs: the derived
 # PVE_STORAGE_ID reads its member list and storage.cfg on every start),
 # PBO_PVE_LXC_DIR and PBO_PVE_QEMU_DIR (a guest's current name, read for a
-# snapshot that records none) are the machine's own files: point them into
+# snapshot that records none), VZDUMP_CONF and VZDUMP_LOCK (standalone doctor
+# reads vzdump.conf's `script:` lines) are the machine's own files: point them into
 # the checkout, at paths nothing creates
 # (a config line still wins)
 export RESTIC_ENV_FILE="$PWD/run-none/restic.env" NTFY_CREDS_FILE="$PWD/run-none/ntfy.env" PBO_SYSTEMD_DIR="$PWD/run-none/systemd" \
     PBO_PVE_CFS_DIR="$PWD/run-none/pve" PVE_STORAGE_CFG="$PWD/run-none/pve/storage.cfg" \
-    PBO_PVE_LXC_DIR="$PWD/run-none/pve/lxc" PBO_PVE_QEMU_DIR="$PWD/run-none/pve/qemu-server"
+    PBO_PVE_LXC_DIR="$PWD/run-none/pve/lxc" PBO_PVE_QEMU_DIR="$PWD/run-none/pve/qemu-server" \
+    VZDUMP_CONF="$PWD/run-none/vzdump.conf" VZDUMP_LOCK="$PWD/run-none/vzdump.lock"
 ROOT="$PWD"; BIN=./pbo
 pass=0; fail=0
 ok()  { printf '  \033[32mPASS\033[0m %s\n' "$1"; pass=$((pass+1)); }
@@ -117,14 +119,14 @@ done; ok "backup-host excludes /etc/pve/priv, node keys, pbo-web key, rest passw
 # --- batch keeps the per-guest keep= tag, counts phase-1 failures ---
 mkcfg "$RUN/b.cfg" "BACKUP_ORDER=\"8001 8009\""
 PBO_CONFIG="$RUN/b.cfg" $BIN --json run-schedule --batch > "$RUN/batch.json" 2>/dev/null; rc=$?
-newest_tags="$(RESTIC_PASSWORD_FILE="$RUN/pass" restic -r "$RUN/repo" snapshots --json --tag vmid=8001 2>/dev/null | jq -r 'max_by(.time) | .tags | join(",")')"
+newest_tags="$(RESTIC_PASSWORD_FILE="$RUN/pass" RESTIC_CACHE_DIR="$RUN/rcache" restic -r "$RUN/repo" snapshots --json --tag vmid=8001 2>/dev/null | jq -r 'max_by(.time) | .tags | join(",")')"
 [[ "$newest_tags" == *"keep=d30"* ]] && ok "batch: the per-guest keep= tag is stored (was dropped)" || bad "batch keep tag: $newest_tags"
 [[ $rc != 0 ]] && jq -e '.backups_failed >= 1' >/dev/null 2>&1 <"$RUN/batch.json" && ok "batch: a guest that could not be dumped counts as failed" || bad "batch phase-1 failure: rc=$rc $(cat "$RUN/batch.json")"
 
 # --- batch holds each guest's lock from dump to upload; a vanished dump is a failure ---
 printf 'arch: amd64\nhostname: b2\nrootfs: teststore:8003/vm-8003-disk-0.raw,size=1G\nunprivileged: 1\n' > "$MOCK_CONF_DIR/8003.conf"
 mkcfg "$RUN/b2.cfg" "BACKUP_ORDER=\"8001 8003\"" "LOCK_DIR=$RUN/lock"; mkdir -p "$RUN/lock"
-nsnap() { RESTIC_PASSWORD_FILE="$RUN/pass" restic -r "$RUN/repo" snapshots --json --tag "vmid=$1" 2>/dev/null | jq length; }
+nsnap() { RESTIC_PASSWORD_FILE="$RUN/pass" RESTIC_CACHE_DIR="$RUN/rcache" restic -r "$RUN/repo" snapshots --json --tag "vmid=$1" 2>/dev/null | jq length; }
 n1="$(nsnap 8001)"; n3="$(nsnap 8003)"
 ( flock 9 && exec sleep 30 ) 9>"$RUN/lock/pbo.vmid-8001.lock" & holder=$!
 sleep 0.5
@@ -223,16 +225,16 @@ env -u PBO_CONFIG LOCAL="$RUN/new/config" CACHE_DIR="$RUN/cache" LOG_DIR="$RUN/l
 
 # --- rotate-key: a failure on the second repo undoes the first ---
 printf 'otherpass\n' > "$RUN/otherpass"; chmod 600 "$RUN/otherpass"
-RESTIC_PASSWORD_FILE="$RUN/otherpass" restic -r "$RUN/repo2" init >/dev/null 2>&1   # offsite won't open with our key
+RESTIC_PASSWORD_FILE="$RUN/otherpass" RESTIC_CACHE_DIR="$RUN/rcache" restic -r "$RUN/repo2" init >/dev/null 2>&1   # offsite won't open with our key
 mkcfg "$RUN/r.cfg" "OFFSITE_ENABLED=true" "RESTIC_OFFSITE_REPO=$RUN/repo2"
 printf 'newpass\n' > "$RUN/newpass"; chmod 600 "$RUN/newpass"
 PBO_CONFIG="$RUN/r.cfg" $BIN rotate-key "$RUN/newpass" >/dev/null 2>&1; rc=$?
-rm -rf "$RUN/repo2"; RESTIC_PASSWORD_FILE="$RUN/pass" restic -r "$RUN/repo2" init >/dev/null 2>&1
-nk() { RESTIC_PASSWORD_FILE="$RUN/pass" restic -r "$1" key list --json 2>/dev/null | jq length; }
+rm -rf "$RUN/repo2"; RESTIC_PASSWORD_FILE="$RUN/pass" RESTIC_CACHE_DIR="$RUN/rcache" restic -r "$RUN/repo2" init >/dev/null 2>&1
+nk() { RESTIC_PASSWORD_FILE="$RUN/pass" RESTIC_CACHE_DIR="$RUN/rcache" restic -r "$1" key list --json 2>/dev/null | jq length; }
 [[ $rc != 0 && "$(cat "$RUN/pass")" == testpass && "$(nk "$RUN/repo")" == 1 ]] \
     && ok "rotate-key: a failure on one repo leaves every repo on the old key (rolled back)" || bad "rotate rollback rc=$rc keys=$(nk "$RUN/repo") pass=$(cat "$RUN/pass")"
 PBO_CONFIG="$RUN/r.cfg" $BIN rotate-key "$RUN/newpass" >/dev/null 2>&1; rc=$?
-[[ $rc == 0 && "$(cat "$RUN/pass")" == newpass ]] && [[ "$(RESTIC_PASSWORD_FILE="$RUN/pass" restic -r "$RUN/repo" key list --json | jq length)" == 1 ]] \
+[[ $rc == 0 && "$(cat "$RUN/pass")" == newpass ]] && [[ "$(RESTIC_PASSWORD_FILE="$RUN/pass" RESTIC_CACHE_DIR="$RUN/rcache" restic -r "$RUN/repo" key list --json | jq length)" == 1 ]] \
     && ! ls "$RUN"/pass.old-* >/dev/null 2>&1 && ok "rotate-key: success installs the new key, removes the old ones and the old password copy" || bad "rotate ok rc=$rc"
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"

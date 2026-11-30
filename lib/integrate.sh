@@ -2,6 +2,8 @@
 # lib/integrate.sh: the one switch for the Proxmox integration (ADR 0006/0007).
 #
 #   pbo integrate status [--json]
+#   pbo integrate prepare [both|integrated] [--catalog-only] [--yes]
+#   pbo integrate register [--gui] [--yes]
 #   pbo integrate enable <both|integrated> [--catalog-only] [--yes]
 #   pbo integrate disable [--yes]
 #
@@ -11,32 +13,53 @@
 # idempotent (a second run changes nothing), honours the global --dry-run (the
 # planned commands and file diffs, nothing changed) and is audited.
 #
-# enable, in this order:
+# Two sub-steps, in this order: prepare makes this node ready for a pbo
+# storage, register adds the storage to PVE. The storage plugin (0.7.1) refuses
+# `pvesm add` and the GUI's Add on a node that is not ready, by the readiness
+# stamp alone (STATE_DIR/pve-ready.<storage id>, never PBO_INTEGRATION), and
+# `pvesm add` goes through the same API as the GUI: so the hook line and the
+# stamp exist before `pvesm add`, and PBO_INTEGRATION is written last.
+# prepare, in this order (the mode, both by default, goes into the stamp):
 #   1. preflight (all read-only): PVE versions, the plugin present and loadable,
 #      the repo(s) readable, spool and staging on CACHE_DIR's filesystem, no
-#      storage with that id of another type; unless --catalog-only also the hook
-#      executable and no foreign `script:` in vzdump.conf
+#      storage with that id of another type or of another node; unless
+#      --catalog-only also the hook executable and no foreign `script:` in
+#      vzdump.conf
 #   2. catalogue refresh (must succeed: the plugin lists nothing without it)
 #   3. the spool (<spool>/dump, 0755: vzdump of an unprivileged CT runs tar as
 #      the CT's mapped root with its tmpdir inside the dump dir) and staging (0700)
-#   4. `pvesm add pbo <id> --content backup --nodes <this node> [--path <spool>]`,
-#      or `pvesm set` to converge an existing pbo storage's path
-#   5. the hook line in vzdump.conf, after a marker comment (--catalog-only:
+#   4. the hook line in vzdump.conf, after a marker comment (--catalog-only:
 #      our line is removed instead; a foreign line is never touched)
-#   6. systemctl enable --now pbo-catalog.timer
-#   7. a warning when a non-root principal has Datastore.* on the storage
-#   8. PBO_INTEGRATION=<mode> in the config, LAST: a failed step leaves pbo in
+#   5. pbo-catalog.timer, through the switch of `pbo timers enable` (lib/timers.sh)
+#   6. the readiness stamp (0600, atomic): node, storage id, mode, the spool,
+#      hook, catalogue and staging paths, the pbo version. No time in it: a
+#      second prepare writes nothing
+# register, in this order (it refuses with 78, before any change, when the
+# stamp of this node and storage id is missing or no longer matches):
+#   1. `pvesm add pbo <id> --content backup --nodes <this node> [--path <spool>]`,
+#      or `pvesm set` to converge an existing pbo storage; --gui: nothing in
+#      storage.cfg, the GUI path to add (or edit) it is printed instead
+#   2. a warning when a non-root principal has Datastore.* on the storage
+#   3. PBO_INTEGRATION=<mode> in the config, LAST (also with --gui: doctor
+#      warns until the storage is in storage.cfg): a failed step leaves pbo in
 #      the mode it was in
+#   4. the backup job to create in Datacenter -> Backup (pbo never writes jobs.cfg)
+# enable is prepare, then register, after one preflight and one question. A
+# step that fails stops it with its own exit status, and the message says
+# which sub-step stopped, what is in place already and what is not
+# (_integ_die_note): each piece left is one doctor names.
 # disable, in this order:
 #   1. refuse while an enabled PVE job writes to a pbo storage (pbo never edits
 #      jobs.cfg)
 #   2. PBO_INTEGRATION=standalone, FIRST: from here pbo.timer backs up every guest
-#   3. ingest --pending; refuse while spool archives remain
-#   4. remove our hook line(s) only
-#   5. stop pbo-mount.service, empty the staging directory
-#   6. pvesm remove <id>
-#   7. systemctl disable --now pbo-catalog.timer
-#   8. say how to remove the plugin
+#   3. the readiness stamp goes: from here the plugin refuses to add the
+#      storage again on this node
+#   4. ingest --pending; refuse while spool archives remain
+#   5. remove our hook line(s) only
+#   6. stop pbo-mount.service, empty the staging directory
+#   7. pvesm remove <id>
+#   8. pbo-catalog.timer off, through the switch of `pbo timers disable`
+#   9. say how to remove the plugin
 #
 # Test hooks (env or config): PBO_PVE_PLUGIN_PATH, PBO_PVE_PLUGIN_CHECK (a shell
 # command that must succeed when the plugin loads), PBO_VZDUMP_HOOK, VZDUMP_CONF,
@@ -508,20 +531,31 @@ integrate_status() {
     oj="$(printf '%s' "$ol" | jq -cs 'add // {}')"
     rj="$(_integ_recipe_json "$sj")"
     acl="$(_integ_acl_lines "$id" | jq -R . | jq -cs .)"
+    # this node's readiness stamp, and those left from another storage id
+    local rdj stale
+    rdj="$(_integ_stamp_json "$id")"
+    stale="$(_integ_stale_stamps "$id" | jq -R . | jq -cs 'map(select(length > 0))')"
     local out
     out="$(jq -cn --arg mode "$mode" --argjson v "$vj" --argjson p "$pj" --argjson s "$sj" --argjson h "$hj" \
         --argjson sp "$spj" --argjson c "$cj" --argjson j "$jj" --argjson o "$oj" --argjson r "$rj" --argjson acl "$acl" \
         --argjson known "$( _pve_owner_known && echo true || echo false )" --arg err "${_PVE_OWNER_ERR:-}" --arg node "$(_local_node)" \
-        --argjson timer "$(systemctl is-enabled "$PBO_CATALOG_TIMER" >/dev/null 2>&1 && echo true || echo false)" '
+        --argjson timer "$(systemctl is-enabled "$PBO_CATALOG_TIMER" >/dev/null 2>&1 && echo true || echo false)" \
+        --argjson ready "$rdj" --argjson stale "$stale" '
         {status:"ok", ok:true, mode:$mode, node:$node,
          versions:$v, versions_ok:([$v[] | select(.minimum != null) | .ok] | all),
          plugin:$p, storage:($s | del(.stanza)), hook:$h, spool:$sp, catalog:$c, catalog_timer_enabled:$timer,
          jobs:$j, jobs_known:($j != null), ownership:$o, ownership_known:$known,
-         ownership_error:(if $err == "" then null else $err end), acl:$acl, recipe:$r}')" \
+         ownership_error:(if $err == "" then null else $err end), acl:$acl, recipe:$r,
+         ready:$ready, stale_stamps:$stale}')" \
         || die "$EX_SOFTWARE" "integrate status: could not build the view"
     if [[ "${JSON_OUTPUT:-0}" == 1 ]]; then json_emit "$out"; return "$EX_OK"; fi
+    # the prepare that writes this node's stamp: the mode in use (else the
+    # stamp's, else both), catalogue only as the storage is (doctor's hint too)
     jq -r '
         def yn: if . then "yes" else "no" end;
+        def prepm: if .mode != "standalone" then .mode else (.ready.mode // "both") end;
+        def prepco: if .storage.present and .storage.type == "pbo" then .storage.path == null else (.ready.catalog_only // false) end;
+        def prep: "pbo integrate prepare \(prepm)" + (if prepm == "both" and prepco then " --catalog-only" else "" end);
         "mode:      \(.mode)  (node \(.node))",
         "versions:  " + ([.versions[] | "\(.package) \(.installed // "-")\(if .minimum then (if .ok then " (>= \(.minimum) ok)" else " (NEEDS >= \(.minimum))" end) else "" end)\(if .newer_than_tested then " (newer than tested \(.tested))" else "" end)"] | join(", ")),
         "plugin:    \(.plugin.path): present \(.plugin.present | yn), loaded \(.plugin.loaded | yn)",
@@ -529,6 +563,10 @@ integrate_status() {
         "hook:      " + (if .hook.configured then "script: \(.hook.path) (\(if .hook.ours then "pbo" else "FOREIGN" end), executable \(.hook.executable | yn))" else "no script: line in \(.hook.conf)" end),
         "spool:     \(.spool.dump_dir): \(.spool.files) archive(s)\(if .spool.oldest_age then ", oldest \(.spool.oldest_age)s" else "" end), free \(.spool.free_bytes // "?") bytes, same filesystem as the cache \(.spool.same_fs_as_cache | yn)",
         "catalogue: " + (if .catalog.present then "\(.catalog.entries) archive(s), \(.catalog.age_s)s old" else "none at \(.catalog.path)" end) + ", pbo-catalog.timer enabled \(.catalog_timer_enabled | yn)",
+        "ready:     " + (if .ready.ready then "prepared for \(.ready.mode)\(if .ready.catalog_only then " (catalogue only)" else "" end) (\(.ready.path), pbo \(.ready.version // "?"))"
+                         elif .ready.present then "NOT READY: " + (.ready.problems | join("; ")) + " (\(prep))"
+                         else "not prepared (no \(.ready.path): \(prep))" end),
+        (.stale_stamps[] | "ready:     a stamp for another storage id is left: \(.) (rm it)"),
         "jobs:      " + (if .jobs == null then "unknown (\(.ownership_error // "pvesh failed"))" elif (.jobs | length) == 0 then "no PVE job targets a pbo storage" else "" end),
         (.jobs // [] | .[] | "  \(.id) \(if .enabled then "enabled" else "disabled" end), \(.schedule // "-"), mode \(.mode), compress \(.compress), owns \(.owns | join(" ") | if . == "" then "-" else . end)"
             + ([.problems[] | "\n    PROBLEM: \(.)"] | join("")) + ([.warnings[] | "\n    warning: \(.)"] | join(""))),
@@ -704,136 +742,346 @@ _integ_storage_other_node() {
     return 0
 }
 
-# _integ_timer_on / _integ_timer_off: pbo-catalog.timer enabled and running, or neither.
-_integ_timer_on() {
-    if systemctl is-enabled "$PBO_CATALOG_TIMER" >/dev/null 2>&1 && systemctl is-active --quiet "$PBO_CATALOG_TIMER" 2>/dev/null; then return 0; fi
-    _integ_run systemctl enable --now "$PBO_CATALOG_TIMER" || die "$EX_UNAVAILABLE" "integrate: could not enable $PBO_CATALOG_TIMER (is it installed? $(_integ_install_hint "${mode:-both}"))"
-}
-_integ_timer_off() {
-    if ! systemctl is-enabled "$PBO_CATALOG_TIMER" >/dev/null 2>&1 && ! systemctl is-active --quiet "$PBO_CATALOG_TIMER" 2>/dev/null; then return 0; fi
-    _integ_run systemctl disable --now "$PBO_CATALOG_TIMER" || log_warn "integrate: could not disable $PBO_CATALOG_TIMER"
+# _integ_catalog_timer enable|disable: pbo-catalog.timer through the switch of
+# `pbo timers enable|disable` (lib/timers.sh _timers_switch), not a systemctl
+# call of its own: enable syncs its schedule drop-in first (its own only, the
+# other timers are left as they are) and clears the last-trigger stamp of a
+# timer that is not running, every change gets an audit line, and a timer
+# already in the wanted state gets no call that changes anything. What changed
+# is a step of this command. A failed enable stops it (69); a failed disable
+# is a warning.
+_integ_catalog_timer() {
+    local verb="$1" r u st f m ch ok ne na nx err rst note how
+    TM_SYNC=set TM_RETRY="${INTEG_RETRY:-pbo integrate $verb}" _timers_switch "$verb" "$PBO_CATALOG_TIMER" || true
+    for r in "${SCHED_RES[@]+"${SCHED_RES[@]}"}"; do
+        IFS=$'\x1f' read -r u st f m <<<"$r"
+        case "$st" in written|removed|would-write|would-remove) INTEG_STEPS+=("edit: $f") ;; esac
+    done
+    for r in "${TM_RES[@]+"${TM_RES[@]}"}"; do
+        IFS=$'\x1f' read -r u ch ok ne na nx err rst note <<<"$r"
+        [[ "$ch" != none ]] || continue
+        case "$ch" in enable|disable) how="systemctl $ch --now $u" ;; *) how="systemctl $ch $u" ;; esac
+        INTEG_STEPS+=("run: $how")
+        # (a change made has its audit line from the switch already)
+        [[ "${DRY_RUN:-0}" != 1 ]] || log_info "[dry-run] would run: $how"
+        [[ -z "$note" ]] || { INTEG_WARNINGS+=("$note"); log_warn "integrate: $note"; }
+        [[ "$ok" != 1 ]] || continue
+        [[ "$verb" == enable ]] || { log_warn "integrate: could not disable $u ($err)"; continue; }
+        die "$EX_UNAVAILABLE" "integrate: could not enable $u ($err; is it installed? $(_integ_install_hint "${INTEG_MODE:-both}"))"
+    done
+    return 0
 }
 
-# _integ_result <action> <mode>: the outcome (JSON with --json).
-_integ_result() {
-    local action="$1" mode="$2" steps diffs warns
-    steps="$(printf '%s\n' "${INTEG_STEPS[@]+"${INTEG_STEPS[@]}"}" | jq -R . | jq -cs 'map(select(length > 0))')"
-    diffs="$(for d in "${INTEG_DIFFS[@]+"${INTEG_DIFFS[@]}"}"; do jq -cn --arg d "$d" '$d'; done | jq -cs .)"
-    warns="$(printf '%s\n' "${INTEG_WARNINGS[@]+"${INTEG_WARNINGS[@]}"}" | jq -R . | jq -cs 'map(select(length > 0))')"
-    if [[ "${JSON_OUTPUT:-0}" == 1 ]]; then
-        json_emit "$(jq -cn --arg a "$action" --arg m "$mode" --argjson s "$steps" --argjson d "$diffs" --argjson w "$warns" \
-            --argjson co "${INTEG_CATALOG_ONLY:-false}" --arg sid "$(_pve_storage_id)" \
-            '{status:(if ($s | length) == 0 then "unchanged" else "ok" end), ok:true, action:$a, mode:$m,
-              storage_id:$sid, catalog_only:$co, changed:(($s | length) > 0), steps:$s, diffs:$d, warnings:$w}')"
-    elif (( ${#INTEG_STEPS[@]} == 0 )); then
-        log_info "integrate $action: nothing to change (mode $mode)"
-    elif [[ "${DRY_RUN:-0}" == 1 ]]; then
-        log_info "integrate $action: dry run, ${#INTEG_STEPS[@]} change(s) planned, nothing changed"
-    else
-        log_info "integrate $action: done, mode $mode (${#INTEG_STEPS[@]} change(s))"
+# --- the readiness stamp -----------------------------------------------------------
+# STATE_DIR/pve-ready.<storage id>: this node is prepared for that pbo storage
+# (`pbo integrate prepare`). KEY=VALUE lines, the value the rest of the line:
+# version, node, storage, mode, catalog_only, spool, hook, catalog, staging
+# (spool and hook empty for a catalogue-only storage). No time: a second
+# prepare finds the same content and writes nothing. Root's only (0600), as
+# the storage plugin that reads it runs as root; written atomically, never
+# through a symlink.
+
+# _integ_stamp_file [ID] → the stamp of storage ID (default: this node's id)
+_integ_stamp_file() { printf '%s/pve-ready.%s' "${STATE_DIR%/}" "${1:-$(_pve_storage_id)}"; }
+
+# _integ_stamp_text ID MODE CO(0|1) → the stamp prepare writes now
+_integ_stamp_text() {
+    local id="$1" mode="$2" co="$3" spool='' hook='' cof=true
+    if (( ! co )); then cof=false spool="${PVE_SPOOL_DIR%/}" hook="$(_integ_hook_path)"; fi
+    printf '%s\n' "# pbo: this node is prepared for the pbo storage '$id' ('pbo integrate prepare')." \
+        "# 'pbo integrate register' and the storage plugin read it; 'pbo integrate disable' removes it." \
+        "version=${VERSION:-}" "node=$(_local_node)" "storage=$id" "mode=$mode" "catalog_only=$cof" \
+        "spool=$spool" "hook=$hook" "catalog=$PBO_CATALOG" "staging=${PVE_STAGING_DIR%/}"
+}
+
+# _integ_stamp_read FILE → _IST (KEY → value); 1 when FILE is no regular file
+# (a symlink counts as none) or names no storage.
+_integ_stamp_read() {
+    local f="$1" l
+    declare -gA _IST=()
+    [[ -f "$f" && ! -L "$f" && -r "$f" ]] || return 1
+    while IFS= read -r l || [[ -n "$l" ]]; do
+        [[ "$l" =~ ^([a-z_]+)=(.*)$ ]] && _IST[${BASH_REMATCH[1]}]="${BASH_REMATCH[2]}"
+    done < "$f"
+    [[ -n "${_IST[storage]:-}" ]]
+}
+
+# _integ_stamp_check ID → INTEG_SP: why the stamp of storage ID does not show
+# this node ready for it as the config is now (empty: it does); _IST holds
+# the stamp. What it checks is what the storage plugin can check without
+# running anything: the stamp names this node and this id, its paths are the
+# config's, the spool and staging exist, and (unless catalogue only)
+# vzdump.conf runs this pbo's hook.
+_integ_stamp_check() {
+    local id="$1" f spool
+    INTEG_SP=()
+    f="$(_integ_stamp_file "$id")"
+    if ! _integ_stamp_read "$f"; then
+        if [[ -L "$f" ]]; then INTEG_SP+=("the readiness stamp $f is a symlink")
+        else INTEG_SP+=("there is no readiness stamp $f"); fi
+        return 1
     fi
+    [[ "${_IST[node]:-}" == "$(_local_node)" ]] || INTEG_SP+=("the stamp was written on node '${_IST[node]:-?}', this is $(_local_node)")
+    [[ "${_IST[storage]}" == "$id" ]] || INTEG_SP+=("the stamp is for storage '${_IST[storage]}', not '$id'")
+    case "${_IST[mode]:-}" in both|integrated) ;; *) INTEG_SP+=("the stamp names no mode (both or integrated)") ;; esac
+    case "${_IST[catalog_only]:-}" in true|false) ;; *) INTEG_SP+=("the stamp does not say whether the storage is catalogue only") ;; esac
+    [[ "${_IST[catalog]:-}" == "$PBO_CATALOG" ]] || INTEG_SP+=("the stamp names the catalogue ${_IST[catalog]:-?}, PBO_CATALOG is $PBO_CATALOG")
+    [[ "${_IST[staging]:-}" == "${PVE_STAGING_DIR%/}" ]] || INTEG_SP+=("the stamp names the staging directory ${_IST[staging]:-?}, PVE_STAGING_DIR is ${PVE_STAGING_DIR%/}")
+    [[ -d "${PVE_STAGING_DIR%/}" ]] || INTEG_SP+=("the staging directory ${PVE_STAGING_DIR%/} is missing")
+    if [[ "${_IST[catalog_only]:-}" == false ]]; then
+        spool="${PVE_SPOOL_DIR%/}"
+        [[ "${_IST[spool]:-}" == "$spool" ]] || INTEG_SP+=("the stamp names the spool ${_IST[spool]:-?}, PVE_SPOOL_DIR is $spool")
+        [[ -d "$spool/dump" ]] || INTEG_SP+=("the spool $spool/dump is missing")
+        [[ "${_IST[hook]:-}" == "$(_integ_hook_path)" ]] || INTEG_SP+=("the stamp names the hook ${_IST[hook]:-?}, this pbo's is $(_integ_hook_path)")
+        [[ "$(jq -r '.configured and .ours and .current' <<<"$(_integ_hook_json)" 2>/dev/null)" == true ]] \
+            || INTEG_SP+=("${VZDUMP_CONF:-/etc/vzdump.conf} does not run the hook $(_integ_hook_path)")
+    fi
+    (( ${#INTEG_SP[@]} == 0 ))
 }
 
-# integrate enable <both|integrated> [--catalog-only] [--yes]
-integrate_enable() {
-    local mode="" co=0
-    INTEG_YES=0
+# _integ_stamp_write FILE CONTENT: the stamp replaced atomically (a temp file
+# next to it, 0600, renamed over it), or with --dry-run only said. Nothing is
+# written when FILE holds CONTENT already. A symlink at FILE is refused: root
+# writes here. STATE_DIR is followed, as the catalogue below it already is (a
+# state directory moved to another disk and linked back works as in 0.6).
+_integ_stamp_write() {
+    local f="$1" want="$2"$'\n' d cur='' tmp
+    d="${f%/*}"
+    if [[ -f "$f" && ! -L "$f" ]]; then { IFS= read -r -d '' cur < "$f"; } 2>/dev/null || true; fi
+    # the same content, root's only: nothing to do (another mode is rewritten)
+    [[ "$cur" != "$want" || "$(stat -c %a -- "$f" 2>/dev/null)" != 600 ]] || return 0
+    INTEG_STEPS+=("stamp: $f")
+    if [[ "${DRY_RUN:-0}" == 1 ]]; then log_info "[dry-run] would write the readiness stamp $f"; return 0; fi
+    [[ ! -L "$f" ]] || die "$EX_CANTCREAT" "integrate: $f is a symlink: the readiness stamp is not written through one"
+    [[ ! -e "$f" || -f "$f" ]] || die "$EX_CANTCREAT" "integrate: $f exists and is not a regular file"
+    tmp="$(mktemp "$d/.pve-ready.XXXXXX" 2>/dev/null)" || die "$EX_CANTCREAT" "integrate: cannot write the readiness stamp in $d"
+    if printf '%s' "$want" > "$tmp" && chmod 0600 -- "$tmp" && mv -f -- "$tmp" "$f"; then
+        log_info "integrate: readiness stamp $f written"
+        return 0
+    fi
+    rm -f -- "$tmp"
+    die "$EX_CANTCREAT" "integrate: cannot write the readiness stamp $f"
+}
+
+# _integ_stamp_remove FILE: the stamp goes (disable), or with --dry-run only said.
+_integ_stamp_remove() {
+    local f="$1"
+    [[ -e "$f" || -L "$f" ]] || return 0
+    INTEG_STEPS+=("remove: $f")
+    if [[ "${DRY_RUN:-0}" == 1 ]]; then log_info "[dry-run] would remove the readiness stamp $f"; return 0; fi
+    rm -f -- "$f" || die "$EX_CANTCREAT" "integrate: cannot remove the readiness stamp $f"
+    log_info "integrate: readiness stamp $f removed"
+}
+
+# _integ_stale_stamps ID → the stamps in STATE_DIR for another storage id
+# than ID (left from an earlier PVE_STORAGE_ID), one path per line
+_integ_stale_stamps() {
+    local f
+    for f in "${STATE_DIR%/}"/pve-ready.*; do
+        [[ -e "$f" || -L "$f" ]] || continue
+        [[ "${f##*/pve-ready.}" == "$1" ]] || printf '%s\n' "$f"
+    done
+    return 0
+}
+
+# _integ_stamp_json ID → {path, present, ready, node, storage, mode, catalog_only,
+# spool, hook, catalog, staging, version, problems[]} (integrate status)
+_integ_stamp_json() {
+    local id="$1" present=false ready=false p
+    _integ_stamp_check "$id" && ready=true
+    [[ -n "${_IST[storage]:-}" ]] && present=true
+    p="$(printf '%s\n' "${INTEG_SP[@]+"${INTEG_SP[@]}"}" | jq -R . | jq -cs 'map(select(length > 0))')"
+    jq -cn --arg path "$(_integ_stamp_file "$id")" --argjson present "$present" --argjson ready "$ready" --argjson p "$p" \
+        --arg node "${_IST[node]:-}" --arg sid "${_IST[storage]:-}" --arg mode "${_IST[mode]:-}" --arg co "${_IST[catalog_only]:-}" \
+        --arg spool "${_IST[spool]:-}" --arg hook "${_IST[hook]:-}" --arg cat "${_IST[catalog]:-}" \
+        --arg stg "${_IST[staging]:-}" --arg ver "${_IST[version]:-}" '
+        def nz: if . == "" then null else . end;
+        {path:$path, present:$present, ready:$ready, node:($node|nz), storage:($sid|nz), mode:($mode|nz),
+         catalog_only:(if $co == "" then null else ($co == "true") end), spool:($spool|nz), hook:($hook|nz),
+         catalog:($cat|nz), staging:($stg|nz), version:($ver|nz), problems:(if $present then $p else [] end)}'
+}
+
+# --- prepare, register, enable ---------------------------------------------------------
+# INTEG_ACTION (prepare, register, enable), INTEG_MODE (INTEG_MODE_GIVEN 1: on
+# the command line), INTEG_CO (1: catalogue only), INTEG_ID, INTEG_NODE: what
+# the running subcommand does. INTEG_PHASE:
+# its sub-step now; INTEG_TODO, INTEG_DONE: its pieces, and those in place
+# (_integ_die_note); INTEG_RETRY: the command that goes on after a failure.
+INTEG_ACTION='' INTEG_MODE='' INTEG_MODE_GIVEN=0 INTEG_CO=0 INTEG_ID='' INTEG_NODE='' INTEG_PHASE='' INTEG_RETRY=''
+INTEG_TODO=() INTEG_DONE=()
+INTEG_STAMP='' INTEG_GUI=false INTEG_GUI_JSON=null INTEG_GUI_TEXT='' INTEG_JOB_JSON=null INTEG_JOB_TEXT=''
+
+# _integ_item KEY → the piece KEY of the integration, as the messages name it
+_integ_item() {
+    local conf="${VZDUMP_CONF:-/etc/vzdump.conf}" spool="${PVE_SPOOL_DIR%/}"
+    case "$1" in
+        catalog) printf 'the catalogue %s' "$PBO_CATALOG" ;;
+        dirs)    if (( INTEG_CO )); then printf 'the staging directory %s' "${PVE_STAGING_DIR%/}"
+                 else printf 'the spool %s/dump and the staging directory %s' "$spool" "${PVE_STAGING_DIR%/}"; fi ;;
+        hook)    if (( INTEG_CO )); then printf "%s without pbo's hook line" "$conf"; else printf 'the hook line in %s' "$conf"; fi ;;
+        timer)   printf '%s' "$PBO_CATALOG_TIMER" ;;
+        stamp)   printf 'the readiness stamp %s' "$(_integ_stamp_file "$INTEG_ID")" ;;
+        storage) printf "storage '%s' in storage.cfg" "$INTEG_ID" ;;
+        mode)    printf 'PBO_INTEGRATION=%s' "$INTEG_MODE" ;;
+    esac
+}
+# _integ_plan KEY...: the pieces of this run (INTEG_TODO), none in place yet
+_integ_plan() {
+    local k
+    INTEG_TODO=() INTEG_DONE=()
+    for k; do INTEG_TODO+=("$(_integ_item "$k")"); done
+}
+_integ_done() { INTEG_DONE+=("$(_integ_item "$1")"); }
+
+# _integ_join SEP ITEM... → the items joined by SEP, "nothing" for none
+_integ_join() {
+    local sep="$1" out='' i; shift
+    (( $# )) || { printf 'nothing'; return 0; }
+    for i; do out+="${out:+$sep}$i"; done
+    printf '%s' "$out"
+}
+
+# _integ_die_note: what die() adds to its message while a subcommand changes
+# things (PBO_DIE_NOTE): the sub-step that stopped, the pieces in place and
+# those not done, and how to go on or back. Every piece it names is one
+# doctor reports when it is left like that.
+_integ_die_note() {
+    local t d hit where
+    local -a left=()
+    for t in "${INTEG_TODO[@]+"${INTEG_TODO[@]}"}"; do
+        hit=0
+        for d in "${INTEG_DONE[@]+"${INTEG_DONE[@]}"}"; do [[ "$d" != "$t" ]] || hit=1; done
+        (( hit )) || left+=("$t")
+    done
+    where="pbo integrate $INTEG_ACTION stopped"
+    [[ "$INTEG_PHASE" == "$INTEG_ACTION" ]] || where+=" in its $INTEG_PHASE step"
+    printf ". %s. In place: %s. Not done: %s. Fix that and run '%s' again (what is in place is kept), or 'pbo integrate disable' to take it back" \
+        "$where" "$(_integ_join '; ' "${INTEG_DONE[@]+"${INTEG_DONE[@]}"}")" "$(_integ_join '; ' "${left[@]+"${left[@]}"}")" "$INTEG_RETRY"
+}
+# _integ_changing / _integ_changed: around the steps that change things: a
+# failure there says what is in place (not in a dry run: nothing is)
+_integ_changing() { [[ "${DRY_RUN:-0}" == 1 ]] || PBO_DIE_NOTE=_integ_die_note; }
+_integ_changed() { PBO_DIE_NOTE=''; }
+
+# _integ_args WHAT ARGS...: the arguments of prepare and enable → INTEG_MODE
+# (empty when none is given), INTEG_CO, INTEG_YES
+_integ_args() {
+    local what="$1" syn
+    shift
+    syn="integrate $what <both|integrated> [--catalog-only] [--yes]"
+    [[ "$what" == prepare ]] && syn="integrate prepare [both|integrated] [--catalog-only] [--yes]"
+    INTEG_MODE='' INTEG_CO=0 INTEG_YES=0 INTEG_MODE_GIVEN=0
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            both|integrated) [[ -z "$mode" ]] || die "$EX_USAGE" "integrate enable takes one mode"; mode="$1"; shift ;;
-            --catalog-only) co=1; shift ;;
+            both|integrated) [[ -z "$INTEG_MODE" ]] || die "$EX_USAGE" "integrate $what takes one mode"; INTEG_MODE="$1" INTEG_MODE_GIVEN=1; shift ;;
+            --catalog-only) INTEG_CO=1; shift ;;
             --yes|-y) INTEG_YES=1; shift ;;
-            standalone) die "$EX_USAGE" "integrate enable standalone: use 'pbo integrate disable'" ;;
-            *) die "$EX_USAGE" "integrate enable <both|integrated> [--catalog-only] [--yes] (got '$1')" ;;
+            standalone) die "$EX_USAGE" "integrate $what standalone: use 'pbo integrate disable'" ;;
+            *) die "$EX_USAGE" "$syn (got '$1')" ;;
         esac
     done
-    [[ -n "$mode" ]] || die "$EX_USAGE" "integrate enable <both|integrated> [--catalog-only] [--yes]"
+    if [[ "$what" == enable && -z "$INTEG_MODE" ]]; then die "$EX_USAGE" "$syn"; fi
+    # prepare without a mode: the one in use, else both (and catalogue only
+    # when the storage in use is: integrate_prepare looks at it)
+    if [[ -z "$INTEG_MODE" ]]; then INTEG_MODE="$(_integration_mode)"; [[ "$INTEG_MODE" != standalone ]] || INTEG_MODE=both; fi
     # integrated = only PVE jobs back up, and a catalogue-only storage cannot be a job's target
-    [[ "$mode" == integrated && "$co" == 1 ]] && die "$EX_USAGE" "integrate enable integrated --catalog-only: in integrated mode only PVE jobs back up, and a catalogue-only storage is no backup target; use 'both --catalog-only'"
-    INTEG_CATALOG_ONLY=false; (( co )) && INTEG_CATALOG_ONLY=true
-    _integ_require_change_rights enable
-    local id spool="${PVE_SPOOL_DIR%/}" conf="${VZDUMP_CONF:-/etc/vzdump.conf}" node
-    # an id PVE refuses stops here, before the lock file, a directory or the
-    # catalogue is made
-    id="$(_pve_storage_id)"
-    _integ_id_valid "$id" || die "$EX_CONFIG" "PVE_STORAGE_ID '$id' is not a valid PVE storage id ($INTEG_ID_RULE)"
+    if [[ "$INTEG_MODE" == integrated ]] && (( INTEG_CO )); then
+        die "$EX_USAGE" "integrate $what integrated --catalog-only: in integrated mode only PVE jobs back up, and a catalogue-only storage is no backup target; use 'both --catalog-only'"
+    fi
+    INTEG_CATALOG_ONLY=false; (( ! INTEG_CO )) || INTEG_CATALOG_ONLY=true
+    return 0
+}
+
+# _integ_begin WHAT: what every changing subcommand starts with: the host role
+# and root, a storage id PVE takes (refused before the lock file, a directory
+# or the catalogue is made), an absolute spool path, the lock, jq. Sets
+# INTEG_ID, INTEG_NODE, INTEG_ACTION.
+_integ_begin() {
+    local spool="${PVE_SPOOL_DIR%/}"
+    INTEG_ACTION="$1"
+    _integ_require_change_rights "$1"
+    INTEG_ID="$(_pve_storage_id)"
+    _integ_id_valid "$INTEG_ID" || die "$EX_CONFIG" "PVE_STORAGE_ID '$INTEG_ID' is not a valid PVE storage id ($INTEG_ID_RULE)"
     [[ "$spool" == /* ]] || die "$EX_CONFIG" "PVE_SPOOL_DIR must be an absolute path (got '$spool')"
     _integ_lock
     command -v jq >/dev/null 2>&1 || die "$EX_UNAVAILABLE" "jq required for integrate"
-    node="$(_local_node)"
+    INTEG_NODE="$(_local_node)"
+    INTEG_STAMP="$(_integ_stamp_file "$INTEG_ID")"
+}
 
-    # 1. preflight: read only, every failure at once
-    local fails=() vj why sj hj
+# _integ_preflight WHAT: the read-only checks before WHAT (prepare, register,
+# enable) changes anything, every failure at once, then 69 and nothing
+# changed. register leaves out what prepare made sure of (the DR key and
+# repos, the filesystems, the hook script): the stamp stands for it, and
+# register checks the stamp first.
+_integ_preflight() {
+    local what="$1" mode="$INTEG_MODE" co="$INTEG_CO" id="$INTEG_ID" node="$INTEG_NODE"
+    local spool="${PVE_SPOOL_DIR%/}" conf="${VZDUMP_CONF:-/etc/vzdump.conf}"
+    local fails=() vj why sj hj pp foreign why_other f
     vj="$(_integ_versions_json)"
     why="$(_integ_versions_refusal "$vj")"; [[ -z "$why" ]] || fails+=("$why")
-    local pp; pp="$(_integ_plugin_path)"
+    pp="$(_integ_plugin_path)"
     if [[ ! -f "$pp" ]]; then
         fails+=("the storage plugin $pp is not installed ($(_integ_install_hint "$mode"))")
     elif ! _integ_plugin_loads; then
         fails+=("the storage plugin $pp does not load into PVE::Storage (perl -MPVE::Storage -e 'PVE::Storage::Plugin->lookup(\"pbo\")')")
     fi
-    [[ -r "$RESTIC_PASSWORD_FILE" ]] || fails+=("the DR key $RESTIC_PASSWORD_FILE is missing (run 'pbo setup' first)")
-    if [[ -r "$RESTIC_PASSWORD_FILE" ]]; then
-        if _catalog_cache_on && ! _restic "$RESTIC_CACHE_REPO" --no-lock cat config >/dev/null 2>&1; then
-            fails+=("the cache repo $(_mask_url "$RESTIC_CACHE_REPO") is not readable (pbo init)")
+    if [[ "$what" != register ]]; then
+        [[ -r "$RESTIC_PASSWORD_FILE" ]] || fails+=("the DR key $RESTIC_PASSWORD_FILE is missing (run 'pbo setup' first)")
+        if [[ -r "$RESTIC_PASSWORD_FILE" ]]; then
+            if _catalog_cache_on && ! _restic "$RESTIC_CACHE_REPO" --no-lock cat config >/dev/null 2>&1; then
+                fails+=("the cache repo $(_mask_url "$RESTIC_CACHE_REPO") is not readable (pbo init)")
+            fi
+            if _catalog_offsite_on && ! _restic "$RESTIC_OFFSITE_REPO" --no-lock cat config >/dev/null 2>&1; then
+                fails+=("the offsite repo $(_mask_url "$RESTIC_OFFSITE_REPO") is not readable")
+            fi
         fi
-        if _catalog_offsite_on && ! _restic "$RESTIC_OFFSITE_REPO" --no-lock cat config >/dev/null 2>&1; then
-            fails+=("the offsite repo $(_mask_url "$RESTIC_OFFSITE_REPO") is not readable")
+        if (( ! co )) && ! _integ_same_fs "$spool" "$CACHE_DIR"; then
+            fails+=("PVE_SPOOL_DIR $spool is not on the filesystem of CACHE_DIR $CACHE_DIR (ingest renames archives into the cache)")
         fi
+        _integ_same_fs "$PVE_STAGING_DIR" "$CACHE_DIR" || fails+=("PVE_STAGING_DIR $PVE_STAGING_DIR is not on the filesystem of CACHE_DIR $CACHE_DIR")
     fi
-    if (( ! co )) && ! _integ_same_fs "$spool" "$CACHE_DIR"; then
-        fails+=("PVE_SPOOL_DIR $spool is not on the filesystem of CACHE_DIR $CACHE_DIR (ingest renames archives into the cache)")
-    fi
-    _integ_same_fs "$PVE_STAGING_DIR" "$CACHE_DIR" || fails+=("PVE_STAGING_DIR $PVE_STAGING_DIR is not on the filesystem of CACHE_DIR $CACHE_DIR")
     sj="$(_integ_storage_json "$id")"
     if [[ "$(jq -r '.present and .type != "pbo"' <<<"$sj")" == true ]]; then
         fails+=("PVE already has a storage '$id' of type $(jq -r .type <<<"$sj"): set PVE_STORAGE_ID to a free id")
     fi
     # storage.cfg is cluster-wide: converging an entry another node uses would
     # point it at this node's spool
-    local why_other; why_other="$(_integ_storage_other_node "$sj" "$node" "$spool" "$co")"
+    why_other="$(_integ_storage_other_node "$sj" "$node" "$spool" "$co")"
     [[ -z "$why_other" ]] || fails+=("$why_other")
-    # a script: line naming a missing hook fails every vzdump on the node
-    if (( ! co )) && [[ ! -x "$(_integ_hook_path)" ]]; then
-        fails+=("the vzdump hook $(_integ_hook_path) is missing or not executable ($(_integ_install_hint "$mode"))")
-    fi
-    hj="$(_integ_hook_json)"
-    local foreign; foreign="$(jq -r '.foreign_script // empty' <<<"$hj")"
-    if (( ! co )) && [[ -n "$foreign" ]]; then
-        fails+=("$conf already runs a hook script (script: $foreign). vzdump runs only one, so pbo's hook would replace it; merge them by hand, or use --catalog-only (no backup target)")
+    if [[ "$what" != register ]] && (( ! co )); then
+        # a script: line naming a missing hook fails every vzdump on the node
+        [[ -x "$(_integ_hook_path)" ]] || fails+=("the vzdump hook $(_integ_hook_path) is missing or not executable ($(_integ_install_hint "$mode"))")
+        hj="$(_integ_hook_json)"
+        foreign="$(jq -r '.foreign_script // empty' <<<"$hj")"
+        [[ -z "$foreign" ]] || fails+=("$conf already runs a hook script (script: $foreign). vzdump runs only one, so pbo's hook would replace it; merge them by hand, or use --catalog-only (no backup target)")
     fi
     if (( ${#fails[@]} )); then
-        local f; for f in "${fails[@]}"; do log_warn "integrate enable: $f"; done
-        die "$EX_UNAVAILABLE" "integrate enable $mode refused, nothing was changed: $(IFS=';'; printf '%s' "${fails[*]}" | sed 's/;/; /g')"
+        for f in "${fails[@]}"; do log_warn "integrate $what: $f"; done
+        die "$EX_UNAVAILABLE" "integrate $what $mode refused, nothing was changed: $(_integ_join '; ' "${fails[@]}")"
     fi
-    if (( co )); then
-        # step 5 strips our hook line (a downgrade from a full enable); say so only then
-        local cnote="$conf is not touched"
-        if [[ -f "$conf" ]] && ! cmp -s -- "$conf" <(_integ_conf_strip "$conf"); then
-            cnote="pbo's hook line is removed from $conf (a foreign one stays)"
-        fi
-        _integ_confirm "Turn on the Proxmox integration ($mode, catalogue only): storage '$id' (browse and restore, no backup target), $PBO_CATALOG_TIMER? $cnote"
-    else
-        _integ_confirm "Turn on the Proxmox integration ($mode): storage '$id' (backup target, spool $spool), the hook line in $conf, $PBO_CATALOG_TIMER?"
-    fi
-    [[ "${DRY_RUN:-0}" == 1 ]] || audit_log "integrate enable mode=$mode storage=$id catalog_only=$INTEG_CATALOG_ONLY"
+}
 
-    # 2. the catalogue first: without it the storage lists nothing
+# _integ_prepare_steps: prepare's changes, in their order (the top of this
+# file); each piece in place goes to INTEG_DONE
+_integ_prepare_steps() {
+    local co="$INTEG_CO" spool="${PVE_SPOOL_DIR%/}" conf="${VZDUMP_CONF:-/etc/vzdump.conf}" rc=0 new
+    INTEG_PHASE=prepare
+    # 1. the catalogue first: without it the storage lists nothing
     if [[ "${DRY_RUN:-0}" == 1 ]]; then
         log_info "[dry-run] would run: pbo catalog refresh → $PBO_CATALOG"
     else
-        local rc=0
         ( _close_lock_fds; "${SELF_DIR}/pbo" catalog refresh ) >&2 || rc=$?
-        (( rc == 0 )) || die "$EX_UNAVAILABLE" "integrate enable: the catalogue refresh failed (exit $rc), nothing in PVE was changed"
+        (( rc == 0 )) || die "$EX_UNAVAILABLE" "integrate $INTEG_ACTION: the catalogue refresh failed (exit $rc), nothing in PVE was changed"
     fi
-
-    # 3. directories (before the storage: activate_storage needs its path); the
+    _integ_done catalog
+    # 2. directories (before the storage: activate_storage needs its path); the
     # spool and staging lie in the cache: a missing CACHE_DIR first, with its
     # permissions, not as a parent install -d makes on the way
     if [[ "${DRY_RUN:-0}" == 1 && ! -d "$CACHE_DIR" ]]; then
         log_info "[dry-run] would create CACHE_DIR $CACHE_DIR (the permission table's mode)"
     fi
-    _cache_dir_ensure "integrate enable"
+    _cache_dir_ensure "integrate $INTEG_ACTION"
     if (( ! co )) && [[ ! -d "$spool/dump" ]]; then
         _integ_run install -d -m 0755 "$spool" "$spool/dump" || die "$EX_CANTCREAT" "integrate: cannot create $spool/dump"
         [[ "${DRY_RUN:-0}" == 1 ]] || _cache_dir_protect
@@ -841,10 +1089,148 @@ integrate_enable() {
     if [[ ! -d "$PVE_STAGING_DIR" ]]; then
         _integ_run install -d -m 0700 "$PVE_STAGING_DIR" || die "$EX_CANTCREAT" "integrate: cannot create $PVE_STAGING_DIR"
     fi
+    _integ_done dirs
+    # 3. the hook line (--catalog-only: ours goes, a foreign one stays)
+    new="$(mktemp)"
+    if (( co )); then _integ_conf_strip "$conf" > "$new"
+    else _integ_conf_with_hook "$conf" "$(_integ_hook_path)" > "$new"; fi
+    if [[ -f "$conf" || -s "$new" ]]; then _integ_write_file "$conf" "$new"; fi
+    rm -f "$new"
+    _integ_done hook
+    # 4. the catalogue timer
+    _integ_catalog_timer enable
+    _integ_done timer
+    # 5. the stamp, last: from here the plugin lets this node add the storage
+    _integ_stamp_write "$INTEG_STAMP" "$(_integ_stamp_text "$INTEG_ID" "$INTEG_MODE" "$co")"
+    _integ_done stamp
+}
 
-    # 4. the storage
-    local want_path=""; (( co )) || want_path="$spool"
-    if [[ "$(jq -r .present <<<"$sj")" != true ]]; then
+# _integ_gui_r SJ WANT_PATH → INTEG_GUI_JSON, INTEG_GUI_TEXT: what to do in the
+# Proxmox GUI so that storage.cfg holds the storage register would add: Add
+# when it is not there, Edit with the fields that differ, or nothing. The
+# fields are the ones PVE's dialog for a custom storage type shows (ID, Nodes,
+# Enable, Content, Path).
+_integ_gui_r() {
+    local sj="$1" want="$2" id="$INTEG_ID" node="$INTEG_NODE" have hc act=add t f
+    local -a fix=()
+    if [[ "$(jq -r .present <<<"$sj")" == true ]]; then
+        act=edit
+        have="$(jq -r '.path // ""' <<<"$sj")"; have="${have%/}"; hc="$(jq -r '.content // ""' <<<"$sj")"
+        if [[ "$have" != "$want" ]]; then
+            if [[ -n "$want" ]]; then fix+=("Path: $want"); else fix+=("Path: empty (catalogue only)"); fi
+        fi
+        [[ ",$hc," == *,backup,* ]] || fix+=("Content: backup")
+        [[ "$(jq -r .disabled <<<"$sj")" != true ]] || fix+=("Enable: yes")
+        (( ${#fix[@]} )) || act=none
+    fi
+    INTEG_GUI_JSON="$(jq -cn --arg a "$act" --arg id "$id" --arg p "$want" --arg n "$node" --arg f "$(_integ_join $'\n' "${fix[@]+"${fix[@]}"}")" '
+        {action:$a, where:(if $a == "add" then "Datacenter -> Storage -> Add -> pbo" elif $a == "edit" then "Datacenter -> Storage -> \($id) -> Edit" else null end),
+         id:$id, path:(if $p == "" then null else $p end), nodes:$n, content:"backup", enable:true,
+         changes:(if $a == "edit" then ($f | split("\n")) else [] end)}')"
+    case "$act" in
+        add)
+            t="Add the storage in the Proxmox GUI (--gui: storage.cfg was not changed here):"$'\n'
+            t+="  Datacenter -> Storage -> Add -> pbo"$'\n'
+            t+="    ID:      $id"$'\n'
+            if [[ -n "$want" ]]; then t+="    Path:    $want"$'\n'; else t+="    Path:    (empty: catalogue only, no backup target)"$'\n'; fi
+            t+="    Nodes:   $node"$'\n'"    Content: backup"$'\n'"    Enable:  yes"$'\n'
+            t+="'pbo doctor' warns until storage '$id' is in storage.cfg." ;;
+        edit)
+            t="Change the storage in the Proxmox GUI (--gui: storage.cfg was not changed here):"$'\n'
+            t+="  Datacenter -> Storage -> $id -> Edit"$'\n'
+            for f in "${fix[@]}"; do t+="    $f"$'\n'; done
+            t+="'pbo doctor' reports the storage until it matches." ;;
+        *) t="Storage '$id' is in storage.cfg as pbo needs it: nothing to do in the GUI." ;;
+    esac
+    INTEG_GUI_TEXT="$t"
+}
+
+# _integ_backup_job_r → INTEG_JOB_JSON, INTEG_JOB_TEXT: the Proxmox backup job
+# the operator creates (pbo never writes jobs.cfg): this node, the storage,
+# compression none, the mode the hook enforces (VZDUMP_MODE), and which guests
+# (the backup set, BACKUP_ORDER without pbo-skip). A guest that needs stop
+# mode (fuse, VZDUMP_STOP_VMIDS, pbo-stop) in a job of another mode is refused
+# by the hook, so it is no guest of that job: it gets a job of its own with
+# mode stop (stop_job). In integrated mode "All" would take every guest of the
+# node, so the job excludes the stop-mode guests and those pbo leaves alone
+# (pbo-skip, not in BACKUP_ORDER); without any, it is All. None for a
+# catalogue-only storage.
+_integ_backup_job_r() {
+    local id="$INTEG_ID" node="$INTEG_NODE" jm="${VZDUMP_MODE:-snapshot}" g guests='' stopg='' snapg='' skipg='' outg='' excl='' sel t
+    local -A inset=()
+    if (( INTEG_CO )); then
+        INTEG_JOB_JSON=null
+        INTEG_JOB_TEXT="No backup job: storage '$id' is catalogue only (browse and restore in the GUI, no backup target)."
+        return 0
+    fi
+    _guest_meta_load
+    while IFS= read -r g; do
+        [[ "$g" =~ ^[0-9]+$ ]] || continue
+        inset[$g]=1
+        if _guest_skipped "$g"; then skipg+="${skipg:+ }$g"; continue; fi
+        guests+="${guests:+ }$g"
+        # (a stop-mode job takes them all: no guest needs a job of its own)
+        if [[ "$jm" != stop && "$(_effective_mode "$g")" == stop ]]; then stopg+="${stopg:+ }$g"
+        else snapg+="${snapg:+ }$g"; fi
+    done < <(_backup_set_all)
+    if [[ "$INTEG_MODE" == integrated ]]; then
+        # the node's guests a BACKUP_ORDER list leaves out: All takes them too
+        if [[ -n "${BACKUP_ORDER:-}" && "$BACKUP_ORDER" != auto ]]; then
+            while IFS= read -r g; do
+                [[ "$g" =~ ^[0-9]+$ && -z "${inset[$g]:-}" ]] || continue
+                inset[$g]=1
+                if _guest_skipped "$g"; then skipg+="${skipg:+ }$g"; else outg+="${outg:+ }$g"; fi
+            done < <(BACKUP_ORDER=auto _backup_set_all)
+        fi
+        # shellcheck disable=SC2086  # the lists are vmids, one word each
+        excl="$(printf '%s\n' $stopg $skipg $outg | sort -n | paste -sd' ' -)"
+        if [[ -z "$excl" ]]; then
+            sel="All: ${guests:-(no guest found on this node)}, every guest pbo backs up on this node (BACKUP_ORDER, without pbo-skip); a guest no job selects is not backed up"
+        else
+            sel="All, exclude $excl (PVE's \"Exclude selected VMs\"): ${snapg:-no guest}"
+            [[ -z "$stopg" ]] || sel+="; $stopg in a job of their own (below)"
+            [[ -z "$skipg" ]] || sel+="; $skipg tagged pbo-skip"
+            [[ -z "$outg" ]] || sel+="; $outg not in BACKUP_ORDER"
+            sel+="; a guest no job selects is not backed up"
+        fi
+    else
+        sel="the guests the job backs up, of ${snapg:-$( [[ -n "$guests" ]] && echo "(none: every guest needs stop mode)" || echo "(no guest found on this node)")} (BACKUP_ORDER, without pbo-skip$( [[ -z "$stopg" ]] || printf '; %s in a stop-mode job, below' "$stopg")); pbo.timer backs up every guest no job selects"
+    fi
+    INTEG_JOB_JSON="$(jq -cn --arg n "$node" --arg id "$id" --arg m "$INTEG_MODE" --arg jm "$jm" --arg g "$guests" --arg s "$stopg" --arg x "$excl" '
+        def words: split(" ") | map(select(length > 0));
+        {where:"Datacenter -> Backup -> Add", node:$n, storage:$id, compression:"none", mode:$jm,
+         stop_mode_guests:($s | words), guests:($g | words),
+         selection:(if $m != "integrated" then "choose" elif $x == "" then "all" else "exclude" end), exclude:($x | words),
+         stop_job:(if $s == "" then null else {mode:"stop", guests:($s | words)} end),
+         retention:"none in the job (pbo prunes)"}')"
+    t="The backup job to create (pbo never writes jobs.cfg):"$'\n'
+    t+="  Datacenter -> Backup -> Add"$'\n'
+    t+="    Node:        $node"$'\n'
+    t+="    Storage:     $id"$'\n'
+    t+="    Compression: none (restic compresses and deduplicates; the hook refuses anything else)"$'\n'
+    t+="    Mode:        $jm"
+    [[ -z "$stopg" ]] || t+="; guest(s) $stopg must be backed up in stop mode (fuse, VZDUMP_STOP_VMIDS or the pbo-stop tag): the hook refuses them in another mode"
+    t+=$'\n'"    Selection:   $sel"$'\n'
+    t+="    Retention:   none in the job (pbo prunes)"
+    if [[ -n "$stopg" ]]; then
+        t+=$'\n'"And a job of their own for the guests that need stop mode (the same, but):"$'\n'
+        t+="    Mode:        stop"$'\n'
+        t+="    Selection:   $stopg"
+    fi
+    INTEG_JOB_TEXT="$t"
+}
+
+# _integ_register_steps GUI: register's changes, in their order (the top of
+# this file); each piece in place goes to INTEG_DONE
+_integ_register_steps() {
+    local gui="$1" id="$INTEG_ID" node="$INTEG_NODE" sj want_path='' l
+    INTEG_PHASE=register
+    (( INTEG_CO )) || want_path="${PVE_SPOOL_DIR%/}"
+    sj="$(_integ_storage_json "$id")"
+    # 1. the storage (--gui: what to do in the GUI, storage.cfg untouched)
+    if (( gui )); then
+        _integ_gui_r "$sj" "$want_path"
+    elif [[ "$(jq -r .present <<<"$sj")" != true ]]; then
         local args=(--content backup --nodes "$node"); [[ -n "$want_path" ]] && args+=(--path "$want_path")
         _integ_run pvesm add pbo "$id" "${args[@]}" || die "$EX_UNAVAILABLE" "integrate: pvesm add pbo $id failed"
     else
@@ -863,28 +1249,148 @@ integrate_enable() {
             _integ_run pvesm set "$id" --delete disable || die "$EX_UNAVAILABLE" "integrate: pvesm set $id --delete disable failed"
         fi
     fi
-
-    # 5. the hook line (--catalog-only: ours goes, a foreign one stays)
-    local new; new="$(mktemp)"
-    if (( co )); then _integ_conf_strip "$conf" > "$new"
-    else _integ_conf_with_hook "$conf" "$(_integ_hook_path)" > "$new"; fi
-    if [[ -f "$conf" || -s "$new" ]]; then _integ_write_file "$conf" "$new"; fi
-    rm -f "$new"
-
-    # 6. the catalogue timer
-    _integ_timer_on
-
-    # 7. who else can restore from the GUI (not isolated)
-    local l
+    (( gui )) || _integ_done storage
+    # 2. who else can restore from the GUI (not isolated)
     while IFS= read -r l; do
         [[ -n "$l" ]] || continue
         INTEG_WARNINGS+=("$l on storage '$id': GUI restores are not isolated, keep the storage admin-only")
         log_warn "integrate: ${INTEG_WARNINGS[-1]}"
     done < <(_integ_acl_lines "$id")
+    # 3. the mode, last (with a derived per-node storage id pinned beside it)
+    _integ_set_mode "$INTEG_MODE" "$(_integ_pin_id "$id")"
+    _integ_done mode
+    # 4. the job the operator creates
+    _integ_backup_job_r
+}
 
-    # 8. the mode, last (with a derived per-node storage id pinned beside it)
-    _integ_set_mode "$mode" "$(_integ_pin_id "$id")"
-    _integ_result enable "$mode"
+# _integ_result <action> <mode>: the outcome (JSON with --json). Besides what
+# changed: this node's readiness stamp, whether --gui was given and what to do
+# in the GUI then, and the backup job to create (prepare: none yet).
+_integ_result() {
+    local action="$1" mode="$2" steps diffs warns
+    steps="$(printf '%s\n' "${INTEG_STEPS[@]+"${INTEG_STEPS[@]}"}" | jq -R . | jq -cs 'map(select(length > 0))')"
+    diffs="$(for d in "${INTEG_DIFFS[@]+"${INTEG_DIFFS[@]}"}"; do jq -cn --arg d "$d" '$d'; done | jq -cs .)"
+    warns="$(printf '%s\n' "${INTEG_WARNINGS[@]+"${INTEG_WARNINGS[@]}"}" | jq -R . | jq -cs 'map(select(length > 0))')"
+    if [[ "${JSON_OUTPUT:-0}" == 1 ]]; then
+        json_emit "$(jq -cn --arg a "$action" --arg m "$mode" --argjson s "$steps" --argjson d "$diffs" --argjson w "$warns" \
+            --argjson co "${INTEG_CATALOG_ONLY:-false}" --arg sid "$(_pve_storage_id)" --arg stamp "${INTEG_STAMP:-}" \
+            --argjson gui "${INTEG_GUI:-false}" --argjson gs "${INTEG_GUI_JSON:-null}" --argjson job "${INTEG_JOB_JSON:-null}" \
+            '{status:(if ($s | length) == 0 then "unchanged" else "ok" end), ok:true, action:$a, mode:$m,
+              storage_id:$sid, catalog_only:$co, changed:(($s | length) > 0), steps:$s, diffs:$d, warnings:$w,
+              stamp:(if $stamp == "" then null else $stamp end), gui:$gui, gui_steps:$gs, backup_job:$job}')"
+        return 0
+    fi
+    if (( ${#INTEG_STEPS[@]} == 0 )); then
+        log_info "integrate $action: nothing to change (mode $mode)"
+    elif [[ "${DRY_RUN:-0}" == 1 ]]; then
+        log_info "integrate $action: dry run, ${#INTEG_STEPS[@]} change(s) planned, nothing changed"
+    else
+        log_info "integrate $action: done, mode $mode (${#INTEG_STEPS[@]} change(s))"
+    fi
+    [[ -z "$INTEG_GUI_TEXT" ]] || printf '%s\n' "$INTEG_GUI_TEXT"
+    [[ -z "$INTEG_JOB_TEXT" ]] || printf '%s\n' "$INTEG_JOB_TEXT"
+    if [[ "$action" == prepare ]]; then
+        printf "Next: 'pbo integrate register' adds storage '%s' to PVE ('pbo integrate register --gui' prints how to add it in the GUI instead).\n" "$(_pve_storage_id)"
+    fi
+}
+
+# _integ_confirm_text WHAT: the question before WHAT changes anything
+_integ_confirm_text() {
+    local id="$INTEG_ID" spool="${PVE_SPOOL_DIR%/}" conf="${VZDUMP_CONF:-/etc/vzdump.conf}" cnote=''
+    if (( INTEG_CO )); then
+        # the hook line goes only when there is one of ours (a downgrade from a full enable)
+        cnote="$conf is not touched"
+        if [[ -f "$conf" ]] && ! cmp -s -- "$conf" <(_integ_conf_strip "$conf"); then
+            cnote="pbo's hook line is removed from $conf (a foreign one stays)"
+        fi
+    fi
+    case "$1" in
+        enable)
+            if (( INTEG_CO )); then printf "Turn on the Proxmox integration (%s, catalogue only): storage '%s' (browse and restore, no backup target), %s? %s" "$INTEG_MODE" "$id" "$PBO_CATALOG_TIMER" "$cnote"
+            else printf "Turn on the Proxmox integration (%s): storage '%s' (backup target, spool %s), the hook line in %s, %s?" "$INTEG_MODE" "$id" "$spool" "$conf" "$PBO_CATALOG_TIMER"; fi ;;
+        prepare)
+            if (( INTEG_CO )); then printf "Prepare this node for the pbo storage '%s' (%s, catalogue only): the catalogue, the staging directory, %s and the readiness stamp (the storage is not added: 'pbo integrate register' does that)? %s" "$id" "$INTEG_MODE" "$PBO_CATALOG_TIMER" "$cnote"
+            else printf "Prepare this node for the pbo storage '%s' (%s): the catalogue, the spool %s, the hook line in %s, %s and the readiness stamp (the storage is not added: 'pbo integrate register' does that)?" "$id" "$INTEG_MODE" "$spool" "$conf" "$PBO_CATALOG_TIMER"; fi ;;
+        register)
+            if [[ "$INTEG_GUI" == true ]]; then printf "Set PBO_INTEGRATION=%s and print how to add storage '%s' in the GUI (storage.cfg is not changed)?" "$INTEG_MODE" "$id"
+            else printf "Add storage '%s' to PVE (%s) and set PBO_INTEGRATION=%s?" "$id" "$( (( INTEG_CO )) && echo "catalogue only" || echo "backup target, spool $spool")" "$INTEG_MODE"; fi ;;
+    esac
+}
+
+# integrate prepare [both|integrated] [--catalog-only] [--yes]
+integrate_prepare() {
+    _integ_args prepare "$@"
+    _integ_begin prepare
+    # no mode given: what is in use stays, the mode and a catalogue-only
+    # storage too (a pbo storage of this id without a path, as `enable both
+    # --catalog-only` made it): a full prepare would make register give it the
+    # spool path and turn it into a backup target. A mode given prepares what
+    # it says, as before.
+    if (( ! INTEG_MODE_GIVEN && ! INTEG_CO )) && [[ "$INTEG_MODE" == both ]] && ! _integration_standalone \
+       && [[ "$(jq -r '.present and .type == "pbo" and ((.path // "") == "")' <<<"$(_integ_storage_json "$INTEG_ID")")" == true ]]; then
+        INTEG_CO=1 INTEG_CATALOG_ONLY=true
+        log_info "integrate prepare: storage '$INTEG_ID' is catalogue only, so is this prepare ('pbo integrate prepare both' makes it a backup target)"
+    fi
+    INTEG_RETRY="pbo integrate prepare $INTEG_MODE$( (( ! INTEG_CO )) || printf ' --catalog-only')"
+    _integ_preflight prepare
+    _integ_confirm "$(_integ_confirm_text prepare)"
+    [[ "${DRY_RUN:-0}" == 1 ]] || audit_log "integrate prepare mode=$INTEG_MODE storage=$INTEG_ID catalog_only=$INTEG_CATALOG_ONLY"
+    _integ_plan catalog dirs hook timer stamp
+    _integ_changing
+    _integ_prepare_steps
+    _integ_changed
+    _integ_result prepare "$INTEG_MODE"
+}
+
+# integrate register [--gui] [--yes]: the mode and catalogue-only come from the
+# stamp prepare wrote, which must show this node ready for this storage id
+# (else 78, nothing changed)
+integrate_register() {
+    local gui=0
+    INTEG_YES=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --gui) gui=1; shift ;;
+            --yes|-y) INTEG_YES=1; shift ;;
+            *) die "$EX_USAGE" "integrate register [--gui] [--yes] (got '$1')" ;;
+        esac
+    done
+    INTEG_GUI=false; (( ! gui )) || INTEG_GUI=true
+    _integ_begin register
+    if ! _integ_stamp_check "$INTEG_ID"; then
+        local pm=''; [[ "${_IST[mode]:-}" == both || "${_IST[mode]:-}" == integrated ]] && pm=" ${_IST[mode]}"
+        [[ "${_IST[catalog_only]:-}" != true ]] || pm+=" --catalog-only"
+        die "$EX_CONFIG" "integrate register: this node is not prepared for storage '$INTEG_ID' ($(_integ_join '; ' "${INTEG_SP[@]}")): run 'pbo integrate prepare$pm' first; nothing was changed"
+    fi
+    INTEG_MODE="${_IST[mode]}" INTEG_CO=0
+    [[ "${_IST[catalog_only]}" != true ]] || INTEG_CO=1
+    INTEG_CATALOG_ONLY=false; (( ! INTEG_CO )) || INTEG_CATALOG_ONLY=true
+    INTEG_RETRY="pbo integrate register$( (( ! gui )) || printf ' --gui')"
+    _integ_preflight register
+    _integ_confirm "$(_integ_confirm_text register)"
+    [[ "${DRY_RUN:-0}" == 1 ]] || audit_log "integrate register mode=$INTEG_MODE storage=$INTEG_ID catalog_only=$INTEG_CATALOG_ONLY gui=$INTEG_GUI"
+    if (( gui )); then _integ_plan mode; else _integ_plan storage mode; fi
+    _integ_changing
+    _integ_register_steps "$gui"
+    _integ_changed
+    _integ_result register "$INTEG_MODE"
+}
+
+# integrate enable <both|integrated> [--catalog-only] [--yes]: prepare, then
+# register, after one preflight and one question
+integrate_enable() {
+    _integ_args enable "$@"
+    _integ_begin enable
+    INTEG_RETRY="pbo integrate enable $INTEG_MODE$( (( ! INTEG_CO )) || printf ' --catalog-only')"
+    _integ_preflight enable
+    _integ_confirm "$(_integ_confirm_text enable)"
+    [[ "${DRY_RUN:-0}" == 1 ]] || audit_log "integrate enable mode=$INTEG_MODE storage=$INTEG_ID catalog_only=$INTEG_CATALOG_ONLY"
+    _integ_plan catalog dirs hook timer stamp storage mode
+    _integ_changing
+    _integ_prepare_steps
+    _integ_register_steps 0
+    _integ_changed
+    _integ_result enable "$INTEG_MODE"
 }
 
 # integrate disable [--yes]
@@ -901,6 +1407,7 @@ integrate_disable() {
     command -v jq >/dev/null 2>&1 || die "$EX_UNAVAILABLE" "jq required for integrate"
     local id spool="${PVE_SPOOL_DIR%/}" conf="${VZDUMP_CONF:-/etc/vzdump.conf}" sj node snodes
     id="$(_pve_storage_id)"; node="$(_local_node)"
+    INTEG_ACTION=disable INTEG_RETRY="pbo integrate disable" INTEG_STAMP="$(_integ_stamp_file "$id")"
     sj="$(_integ_storage_json "$id")"
     snodes="$(jq -r '.nodes // ""' <<<"$sj")"; snodes="${snodes//[[:space:]]/}"
     # another node's storage (a config copied from that node names its pinned
@@ -929,8 +1436,11 @@ integrate_disable() {
 
     # 2. standalone first: from here pbo.timer backs up every guest again
     _integ_set_mode standalone
+    # 3. the node is no longer ready for a pbo storage: from here the plugin
+    # refuses to add one on it again (a GUI Add while disable runs)
+    _integ_stamp_remove "$INTEG_STAMP"
 
-    # 3. the spool must be empty
+    # 4. the spool must be empty
     local left=()
     if [[ "${DRY_RUN:-0}" == 1 ]]; then
         log_info "[dry-run] would run: pbo ingest --pending"
@@ -951,7 +1461,7 @@ integrate_disable() {
         fi
     fi
 
-    # 4. our hook line(s) only
+    # 5. our hook line(s) only
     if [[ -f "$conf" ]]; then
         local new; new="$(mktemp)"
         _integ_conf_strip "$conf" > "$new"
@@ -959,7 +1469,7 @@ integrate_disable() {
         rm -f "$new"
     fi
 
-    # 5. the restore side: mount off, staging empty
+    # 6. the restore side: mount off, staging empty
     if _catalog_mount_active; then
         _integ_run systemctl stop "$PBO_MOUNT_UNIT" || log_warn "integrate: could not stop $PBO_MOUNT_UNIT"
     fi
@@ -969,7 +1479,7 @@ integrate_disable() {
         (( ${#staged[@]} )) && { _integ_run rm -f -- "${staged[@]}" || log_warn "integrate: could not empty $PVE_STAGING_DIR"; }
     fi
 
-    # 6. the storage. One that serves other nodes too (no `nodes`, or a list
+    # 7. the storage. One that serves other nodes too (no `nodes`, or a list
     # with others, in a cluster) is cluster-wide: removing it would take it from
     # them while they still run in integration mode. This node is taken off its
     # `nodes` instead, so only the last node removes it.
@@ -997,8 +1507,8 @@ integrate_disable() {
     fi
     [[ -n "$off" ]] && { INTEG_WARNINGS+=("disabled PVE job(s) $off still name a pbo storage: delete them or point them elsewhere in Datacenter -> Backup"); log_warn "integrate: ${INTEG_WARNINGS[-1]}"; }
 
-    # 7. the catalogue timer
-    _integ_timer_off
+    # 8. the catalogue timer
+    _integ_catalog_timer disable
 
     _integ_result disable standalone
     if [[ "${JSON_OUTPUT:-0}" != 1 && "${DRY_RUN:-0}" != 1 ]]; then
@@ -1007,19 +1517,64 @@ integrate_disable() {
 }
 
 # --- doctor ----------------------------------------------------------------------
+# _doctor_integ_unfinished ID: standalone, no pbo storage for this node in
+# storage.cfg, but pbo's hook line in vzdump.conf or this node's readiness
+# stamp: an unfinished
+# `pbo integrate prepare` or `enable` (or a register that failed). A WARN with
+# the exact fix: harmless as it is (the hook does nothing for another
+# storage), but the node looks half set up.
+_doctor_integ_unfinished() {
+    local id="$1" hj f fix
+    local -a what=()
+    hj="$(_integ_hook_json)"; f="$(_integ_stamp_file "$id")"
+    [[ "$(jq -r '.configured and .ours' <<<"$hj")" != true ]] \
+        || what+=("pbo's hook line in ${VZDUMP_CONF:-/etc/vzdump.conf} (script: $(jq -r .path <<<"$hj"))")
+    ! _integ_stamp_read "$f" || what+=("the readiness stamp $f")
+    (( ${#what[@]} )) || return 0
+    if _integ_stamp_check "$id"; then
+        fix="finish it with 'pbo integrate register' (or 'pbo integrate register --gui' to add the storage in the GUI)"
+    else
+        fix="finish it with 'pbo integrate enable both' (or integrated)"
+    fi
+    _di_warn "$(_integ_join ' and ' "${what[@]}"), but no pbo storage for this node in ${PVE_STORAGE_CFG:-/etc/pve/storage.cfg} and PBO_INTEGRATION=standalone: an unfinished 'pbo integrate prepare' or 'enable'; $fix, or take it back with 'pbo integrate disable'"
+}
+
+# _doctor_integ_unregistered ID MODE → the WARN for a mode that is set while
+# storage ID is not in storage.cfg: how to add it (register, or in the GUI
+# with the exact fields), or to prepare this node first when it is not ready
+_doctor_integ_unregistered() {
+    local id="$1" mode="$2" path="${PVE_SPOOL_DIR%/}" how
+    if _integ_stamp_check "$id"; then
+        [[ "${_IST[catalog_only]:-}" != true ]] || path="(empty: catalogue only)"
+        how="add it with 'pbo integrate register', or in the GUI: Datacenter -> Storage -> Add -> pbo (ID $id, Path $path, Nodes $(_local_node), Content backup)"
+    else
+        how="this node is not prepared ($(_integ_join '; ' "${INTEG_SP[@]}")): 'pbo integrate enable $mode' prepares it and adds the storage (or 'pbo integrate prepare $mode', then add it in the GUI: Datacenter -> Storage -> Add -> pbo, ID $id, Path $path, Nodes $(_local_node), Content backup)"
+    fi
+    printf "storage '%s' is not in %s yet, PBO_INTEGRATION=%s: no PVE backup job can write to it until it is; %s" \
+        "$id" "${PVE_STORAGE_CFG:-/etc/pve/storage.cfg}" "$mode" "$how"
+}
+
 # _doctor_integration_setup <ok> <bad> <warn>: the setup half of doctor's
 # integration section (lib/ownership.sh _doctor_integration calls it). Appends to
 # DI_LINES / DI_PROBLEMS / DI_WARNS.
-#   standalone: WARN when storage.cfg still has a pbo storage (no pvesh call)
+#   standalone: WARN when storage.cfg still has a pbo storage for this node (no
+#           pvesh call); without one, WARN when pbo's hook line or this node's
+#           readiness stamp is there (an unfinished prepare or enable), with the fix
+#   any mode: WARN for a readiness stamp of another storage id than this
+#           node's (left from an earlier PVE_STORAGE_ID)
 #   otherwise:
 #     FAIL  PVE older than the minimum; plugin missing or not loadable; storage
-#           missing or of another type; with a spool path: the hook missing,
+#           of another type; with a spool path: the hook missing,
 #           foreign or not executable, the path not PVE_SPOOL_DIR, the spool on
 #           another filesystem than the cache, spool archives or failed offsite
 #           copies of ingested snapshots older than 24 h;
 #           an enabled pbo job with its own script, compression, prune-backups or
 #           protected, or a stop-mode guest in a job of another mode
-#     WARN  PVE newer than the tested set; no catalogue or an old one; a disabled
+#     WARN  the storage not in storage.cfg (PBO_INTEGRATION is written last,
+#           also by `register --gui`: the GUI path and the register command);
+#           a readiness stamp that no longer matches the config, or whose
+#           catalogue-only differs from the storage (register would change it);
+#           PVE newer than the tested set; no catalogue or an old one; a disabled
 #           pbo job; notification-mode none; a job within an hour of a pbo timer;
 #           ACLs for others than root; less spool space than the largest archive,
 #           or than a stop-mode job's guests together
@@ -1028,9 +1583,25 @@ _doctor_integration_setup() {
     mode="$(_integration_mode)"; id="$(_pve_storage_id)"
     _di_bad()  { DI_LINES+=("$bad  $1"); DI_PROBLEMS=$((DI_PROBLEMS+1)); }
     _di_warn() { DI_LINES+=("$warn  $1"); DI_WARNS=$((DI_WARNS+1)); }
+    # stamps of another storage id: nothing reads them, the plugin would
+    # take one for a node ready for that id
+    local sf
+    while IFS= read -r sf; do
+        [[ -n "$sf" ]] || continue
+        _di_warn "the readiness stamp $sf is for storage '${sf##*/pve-ready.}', this node's storage id is '$id' (PVE_STORAGE_ID): left from an earlier id, remove it: rm $sf"
+    done < <(_integ_stale_stamps "$id")
     if [[ "$mode" == standalone ]]; then
-        local ids; ids="$(_integ_cfg_pbo_ids | paste -sd' ' -)"
+        # the pbo storages that serve this node (no `nodes`, or a list with
+        # it): storage.cfg is the cluster's, another node's entry says nothing
+        # about this one (and must not hide its unfinished prepare)
+        local ids='' s sn node; node="$(_local_node)"
+        while IFS= read -r s; do
+            [[ -n "$s" ]] || continue
+            sn="$(jq -r '.nodes // ""' <<<"$(_integ_storage_json "$s")")"; sn="${sn//[[:space:]]/}"
+            [[ -z "$sn" || ",$sn," == *",$node,"* ]] && ids+="${ids:+ }$s"
+        done < <(_integ_cfg_pbo_ids)
         [[ -z "$ids" ]] || _di_warn "storage.cfg has a pbo storage ($ids) but PBO_INTEGRATION=standalone: pbo.timer backs up every guest anyway ('pbo integrate enable both', or 'pbo integrate disable')"
+        [[ -n "$ids" ]] || _doctor_integ_unfinished "$id"
         return 0
     fi
 
@@ -1049,7 +1620,9 @@ _doctor_integration_setup() {
     local sj path=""
     sj="$(_integ_storage_json "$id")"
     if [[ "$(jq -r .present <<<"$sj")" != true ]]; then
-        _di_bad "storage '$id' is not in ${PVE_STORAGE_CFG:-/etc/pve/storage.cfg} ('pbo integrate enable $mode')"
+        # PBO_INTEGRATION is written last, also when the storage is to be
+        # added in the GUI (register --gui): a step left, not a broken one
+        _di_warn "$(_doctor_integ_unregistered "$id" "$mode")"
     elif [[ "$(jq -r .type <<<"$sj")" != pbo ]]; then
         _di_bad "storage '$id' is of type $(jq -r .type <<<"$sj"), not pbo"
     else
@@ -1069,6 +1642,24 @@ _doctor_integration_setup() {
         local nn; nn="$(_cluster_node_count)"
         if [[ "$id" == pbo ]] && (( nn > 1 )) && _integ_nodes_shared "$snodes" "$node"; then
             _di_warn "storage 'pbo' in a cluster of $nn nodes serves $( [[ -z "$snodes" ]] && echo "every node" || echo "node(s) $snodes"): storage.cfg holds one path for every node it serves, so each node should have its own storage (pbo-$node). To move, on each node in turn: disable or retarget this node's PVE jobs that use 'pbo' (Datacenter -> Backup), 'pbo integrate disable' (it takes this node off the entry's nodes; the last node removes it), 'pbo config set PVE_STORAGE_ID pbo-$node', 'pbo integrate enable $mode', then recreate the jobs for this node with storage pbo-$node by hand (pbo never edits jobs.cfg)"
+        fi
+    fi
+
+    # the readiness stamp of a registered storage (a node set up before 0.7
+    # has none: nothing is said until prepare writes one)
+    if [[ "$(jq -r '.present and .type == "pbo"' <<<"$sj")" == true ]] && _integ_stamp_read "$(_integ_stamp_file "$id")"; then
+        local rpath; rpath="$(jq -r '.path // ""' <<<"$sj")"
+        if _integ_stamp_check "$id"; then
+            # the stamp is what the next register converges the storage to
+            if [[ "${_IST[catalog_only]}" == false && -z "$rpath" ]]; then
+                _di_warn "the readiness stamp $(_integ_stamp_file "$id") says a backup target, storage '$id' is catalogue only (no path): the next 'pbo integrate register' would give it the spool path ${PVE_SPOOL_DIR%/}$( if [[ "$mode" == both ]]; then printf "; 'pbo integrate prepare both --catalog-only' writes the stamp as the storage is (or run register if a backup target is what you want)"; else printf '; integrated mode needs one: run it'; fi)"
+            elif [[ "${_IST[catalog_only]}" == true && -n "$rpath" ]]; then
+                _di_warn "the readiness stamp $(_integ_stamp_file "$id") says catalogue only, storage '$id' has the path $rpath: the next 'pbo integrate register' would delete it; 'pbo integrate prepare $mode' writes the stamp as the storage is (or run register if catalogue only is what you want)"
+            else
+                DI_LINES+=("$ok  this node is prepared for storage '$id' (readiness stamp $(_integ_stamp_file "$id"))")
+            fi
+        else
+            _di_warn "the readiness stamp $(_integ_stamp_file "$id") no longer matches this node: $(_integ_join '; ' "${INTEG_SP[@]}"); 'pbo integrate prepare $mode$( [[ -n "$path" ]] || printf ' --catalog-only')' writes it again"
         fi
     fi
 
@@ -1158,8 +1749,10 @@ rdo_integrate() {
     local sub="${1:-}"; shift || true
     case "$sub" in
         status)  _is_janitor && die "$EX_CONFIG" "integrate: a janitor has no Proxmox (PBO_ROLE=janitor)"; integrate_status "$@" ;;
+        prepare) integrate_prepare "$@" ;;
+        register) integrate_register "$@" ;;
         enable)  integrate_enable "$@" ;;
         disable) integrate_disable "$@" ;;
-        *) die "$EX_USAGE" "integrate status | enable <both|integrated> [--catalog-only] [--yes] | disable [--yes]" ;;
+        *) die "$EX_USAGE" "integrate status | prepare [both|integrated] [--catalog-only] [--yes] | register [--gui] [--yes] | enable <both|integrated> [--catalog-only] [--yes] | disable [--yes]" ;;
     esac
 }

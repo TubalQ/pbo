@@ -6,8 +6,9 @@
 # (_cfg_hook_move_cache) under the config lock, after it has checked the new
 # file and before it replaces the old one. An empty cache stays M4's: the new
 # directory is created and the config written. A cache with data, a cache whose
-# spool the PVE storage names, and every change of CACHE_DIR while a move is
-# unfinished come here:
+# spool the PVE storage names, one whose spool or staging this node's readiness
+# stamp names, and every change of CACHE_DIR while a move is unfinished come
+# here:
 #
 #   preflight   every check at once, read-only but for a probe file next to the
 #               target (ACL support): 78 when the input is wrong, 69 when the
@@ -17,9 +18,11 @@
 #               data
 #   config      the writer's own rename: CACHE_DIR plus the keys that follow it,
 #               one transaction
-#   post-write  storage-update, catalog-refresh, perms, old-remove; then the
-#               cache lock is released and pbo-mount.service starts again if it
-#               ran before
+#   post-write  storage-update (this node's readiness stamp of the Proxmox
+#               integration first, when it has one: it names the spool and
+#               staging; then the storage's path), catalog-refresh, perms,
+#               old-remove; then the cache lock is released and
+#               pbo-mount.service starts again if it ran before
 #
 # A failure before the config write rolls back at once (the old tree is left as
 # it was, but for the staged archives, which are made again on demand; the
@@ -759,7 +762,34 @@ _cm_rm_entries() {
 }
 
 # --- the steps after the config write ------------------------------------------------------------------
+# _cm_stamp_update: this node's readiness stamp (STATE_DIR/pve-ready.<id>,
+# lib/integrate.sh), when it has one, written again with the new spool and
+# staging (the globals _cm_run_post set), its mode and catalogue-only kept: it
+# names both paths, and `pbo integrate register`, doctor and the storage
+# plugin's check of 0.7.1 compare them with the config and the storage's path.
+# A node prepared but not registered (or registered with --gui) has one too,
+# whatever CM_INTEG says; a node set up before 0.7 has none and gets none. A
+# stamp of another node or storage id, or one without a mode, is left as it
+# is: the move must not make up a readiness that was not there (doctor names
+# it). The same content again (a --resume) writes nothing.
+_cm_stamp_update() {
+    local f co=0 want cur=''
+    f="$(_integ_stamp_file "$CM_SID")"
+    _integ_stamp_read "$f" || return 0
+    [[ "${_IST[node]:-}" == "$(_local_node)" && "${_IST[storage]}" == "$CM_SID" ]] || return 0
+    case "${_IST[mode]:-}" in both|integrated) ;; *) return 0 ;; esac
+    [[ "${_IST[catalog_only]:-}" != true ]] || co=1
+    want="$(_integ_stamp_text "$CM_SID" "${_IST[mode]}" "$co")"
+    { IFS= read -r -d '' cur < "$f"; } 2>/dev/null || true
+    [[ "$cur" != "$want"$'\n' ]] || return 0
+    _cm_say "the readiness stamp $f names the new spool and staging"
+    # a subshell: the writer dies on a failure, which here is this step's
+    # failure (--resume tries again), not the end of the move's process
+    ( JSON_OUTPUT=0 PBO_DIE_NOTE=''; _integ_stamp_write "$f" "$want" ) || { CM_ERR="cannot rewrite the readiness stamp $f"; return 1; }
+}
 _cm_step_storage_update() {
+    # the stamp before the storage's path: the plugin's check compares the two
+    _cm_stamp_update || return 1
     (( CM_INTEG && CM_ST_PRESENT )) || return 0
     local sj path dis
     sj="$(_integ_storage_json "$CM_SID" 2>/dev/null)" || sj=''
@@ -983,11 +1013,13 @@ _cm_plan_text() {
         esac
     done
     _s "config: one transaction ($w); the diff is below"
-    local su="storage-update: "
+    local su="storage-update: " sf
+    sf="$(_integ_stamp_file "$CM_SID")"
+    _integ_stamp_read "$sf" && su+="the readiness stamp $sf rewritten with the new spool and staging; "
     if (( CM_INTEG && CM_ST_PRESENT )); then
         [[ -n "$CM_ST_NEWPATH" ]] && su+="pvesm set $CM_SID --path $CM_ST_NEWPATH; "
         (( CM_ST_DISABLED )) && su+="the storage stays disabled as it was" || su+="pvesm set $CM_SID --delete disable"
-    else su+="nothing to do"; fi
+    else su+="nothing to do in PVE"; fi
     _s "$su"
     _s "catalog-refresh: $( (( CM_INTEG )) || [[ -f "${PBO_CATALOG:-}" ]] && echo "pbo catalog refresh (the plugin reads the new staging directory)" || echo "no catalogue")"
     _s "perms: the CACHE_DIR, cache repo, spool and staging rules on the new paths, then their check"
@@ -1002,10 +1034,12 @@ _cm_plan_text() {
 # --- entry points --------------------------------------------------------------------------------------
 # _cm_needed OLD: a change of CACHE_DIR away from OLD is a move (not M4's empty
 # case): OLD holds data (any file, a directory pbo cannot read), the spool
-# follows while the integration is on (storage.cfg names it), or a move is
-# unfinished. → CM_WHY
+# follows while the integration is on (storage.cfg names it), the spool or
+# staging follows while this node's readiness stamp names them (prepared, not
+# yet registered: the move rewrites the stamp, M4's change would not), or a
+# move is unfinished. → CM_WHY
 _cm_needed() {
-    local old="$1" hit
+    local old="$1" hit k
     CM_WHY=''
     if [[ -e "$(_cm_jfile)" ]] && _cm_active; then CM_WHY=journal; return 0; fi
     if [[ -e "$old" ]]; then
@@ -1017,6 +1051,11 @@ _cm_needed() {
     fi
     if [[ -n "${CFGW_EA[PVE_SPOOL_DIR]+x}" && "${CFGW_EB[PVE_SPOOL_DIR]}" != "${CFGW_EA[PVE_SPOOL_DIR]}" ]] && ! _integration_standalone; then
         CM_WHY="integration"; return 0
+    fi
+    if [[ -e "$(_integ_stamp_file "${PVE_STORAGE_ID:-pbo}")" ]]; then
+        for k in PVE_SPOOL_DIR PVE_STAGING_DIR; do
+            [[ -n "${CFGW_EA[$k]+x}" && "${CFGW_EB[$k]}" != "${CFGW_EA[$k]}" ]] && { CM_WHY="readiness stamp"; return 0; }
+        done
     fi
     return 1
 }

@@ -180,7 +180,8 @@ allow=' AUDIT_FILE AUDIT_RO_OVERRIDE AUDIT_RW_OVERRIDE AUDIT_T0 BASH C_0 C_G C_R
     BASHPID CACHE_LOCK_FD CACHE_LOCK_MODE CATALOG_LOCK_FD INTEG_LOCK_FD CFGW_ERR PBO_START_US PBO_START_ID
     CM_ERR CM_FIX_PARENTS CM_INIT_MSG CM_METHOD_WHY CM_ST_NODES CM_USAGE TZDIR
     DOCTOR_FIX DOCTOR_PERMS_ONLY EX_UNAVAILABLE EX_USAGE PBO_READONLY_START SETUP_INTEG_FAIL SETUP_STEP SRANDOM
-    DG_NEXT DG_ON DG_SPEC DG_USED_FIXED DG_USED_TIMER '
+    DG_NEXT DG_ON DG_SPEC DG_USED_FIXED DG_USED_TIMER
+    HOME INTEG_GUI INTEG_GUI_JSON INTEG_JOB_JSON INTEG_MODE INTEG_RETRY INTEG_STAMP TM_RETRY TM_SYNC '
 out="$(S '
     allow="$1"
     for k in $(grep -ohE "\\\$\\{[A-Z][A-Z0-9_]*:[-=]" pbo lib/*.sh lib/vzdump-hook | sed -E "s/^\\\$\\{//; s/:.\$//" | sort -u); do
@@ -210,6 +211,9 @@ out="$(S '
         case "$k" in C|FAKE_RESTIC_DIR|FAKE_RESTIC_INIT_RC|FIRST|GBIN|KREPO|N|PI|RREPO|SBW|STUB_HTTP|STUB_VERSION|TD|WDENY|WDOWN) continue ;; esac
         # tests/names_retention.sh and tests/menu.sh (0.6.2): shell variables
         case "$k" in GFS|NLIST) continue ;; esac
+        # tests/key_export.sh and tests/integrate.sh (0.7.0): shell variables (the
+        # test secrets, the export files, the recorder'"'"'s paths, the stamp)
+        case "$k" in DRKEY|ENVSECRET|F|F2|KEYLINE|KHKEY|REAL_CAT|REAL_PATH|RESTPW|SFTPCMD|SFTPCMD0|STAMP) continue ;; esac
         [[ "$k" == MOCK_* || "$k" == PBO_INSTALL_* || "$k" == PBO_AUDIT_* ]] && continue
         case "$k" in PBO_CONFIG|PBO_CONFIG_LOADED|PBO_CONFIG_SHARED_LOADED) continue ;; esac   # set by load_config, not keys
         _cs_env_switch "$k" && continue

@@ -79,6 +79,8 @@ source "${SELF_DIR}/lib/cachemove.sh"
 source "${SELF_DIR}/lib/report.sh"
 # shellcheck source=lib/init.sh
 source "${SELF_DIR}/lib/init.sh"
+# shellcheck source=lib/key.sh
+source "${SELF_DIR}/lib/key.sh"
 
 readonly VERSION="0.7.0-dev"
 
@@ -227,18 +229,44 @@ Commands:
   ingest --pending            ingest spool archives older than INGEST_PENDING_MIN (10 min) unless
                               vzdump runs, and copy offsite the ingested snapshots whose copy failed
   integrate status            the Proxmox integration: mode, PVE versions, plugin, storage, hook,
-                              spool, catalogue, PVE jobs to pbo, the storage.cfg/vzdump.conf recipe
+                              spool, catalogue, readiness stamp, PVE jobs to pbo, the
+                              storage.cfg/vzdump.conf recipe
+  integrate prepare [both|integrated] [--yes]
+                              make this node ready for the pbo storage, which it does not add: the
+                              catalogue, the spool, the vzdump hook line, pbo-catalog.timer and the
+                              readiness stamp STATE_DIR/pve-ready.<id> (node, mode, paths, version)
+                              the storage plugin checks; a second run writes nothing. Without a
+                              mode: the one in use, and a catalogue-only storage stays one
+  integrate prepare both --catalog-only [--yes]
+                              the same for a storage for browsing and restores only (no spool path,
+                              no hook line)
+  integrate register [--gui] [--yes]
+                              add the pbo storage to PVE (pvesm add), then set the mode, taken from
+                              the readiness stamp (78 without one: integrate prepare first); --gui
+                              changes nothing in storage.cfg and prints the GUI path to add it
+                              instead (doctor warns until it is there). Prints the backup job to
+                              create (Datacenter -> Backup, the storage, compression none, guests)
   integrate enable <both|integrated> [--yes]
-                              add the pbo storage to PVE with the spool path, the vzdump hook,
-                              start pbo-catalog.timer, set the mode. Its id is PVE_STORAGE_ID: pbo
-                              on a single node, pbo-<node> (--nodes <node>, pinned in the local
-                              config) in a cluster; an entry pbo already made for this node keeps
-                              its id
+                              prepare, then register: the hook line and the stamp before the
+                              storage, the mode last. Its id is PVE_STORAGE_ID: pbo on a single
+                              node, pbo-<node> (--nodes <node>, pinned in the local config) in a
+                              cluster; an entry pbo already made for this node keeps its id
   integrate enable both --catalog-only [--yes]
                               the storage for browsing and restores only: no spool path, no hook,
                               no backup target (not with integrated: only PVE jobs back up there)
-  integrate disable [--yes]   back to standalone: mode first, then hook, storage and timer go
-                              (refused while an enabled PVE job writes to pbo)
+  integrate disable [--yes]   back to standalone: mode first, then the readiness stamp, hook,
+                              storage and timer go (refused while an enabled PVE job writes to pbo)
+  key export --to <file>|- [--force] [--no-ssh-key | --ssh-key <file>]
+                              the disaster-recovery export: the repos, the DR key (RESTIC_PASSWORD),
+                              the rest-server login, RESTIC_SFTP_COMMAND with the SSH private key it
+                              logs in with (as ssh -G resolves it; not with --no-ssh-key; --ssh-key:
+                              that file only; several default keys and none named: 78) and the
+                              server's known_hosts entries, RESTIC_ENV_FILE's lines and the
+                              credentials files it names. Written atomically, mode 0600 (an
+                              existing file only with --force; never through a symlink or into a
+                              directory others can write), or to stdout (-). The list of what it
+                              holds, and of what it does not, goes to stderr: store it off this
+                              host, delete it here
   help                        this list (also -h, --help; with --json: {usage})
 
 Exit codes: 0 ok, 64 usage, 65 bad data, 69 unavailable (doctor: problems found), 70 internal error,
@@ -652,6 +680,7 @@ main() {
         ingest)        rdo_ingest "$@" ;;
         _vzdump-hook)  rdo_vzdump_hook "$@" ;;
         integrate)     rdo_integrate "$@" ;;
+        key)           rdo_key "$@" ;;
         notify-test)   rdo_notify_test ;;
         metrics)       cmd_metrics "$@" ;;
         # help and config template: _pbo_stateless, before load_config

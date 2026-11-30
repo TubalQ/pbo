@@ -415,8 +415,10 @@ changes, each hook once:
 - `move-cache` (`CACHE_DIR`), under the lock before the replace.
   `_cfg_hook_move_cache` is the one place that decides: a cache with data, an
   empty cache whose spool follows while the integration is on (storage.cfg
-  names the spool, so the storage must be repointed), and any change while a
-  move is unfinished go to the cache move ("Cache move" below). The same
+  names the spool, so the storage must be repointed), one whose spool or
+  staging follows while this node's readiness stamp of 0.7 names them (the
+  move rewrites it), and any change while a move is unfinished go to the
+  cache move ("Cache move" below). The same
   directory written another way (a trailing slash) is no move. What is left is
   an empty cache: the old directory does not exist or holds only directories
   (no repo config, nothing in spool or staging, no dump: any file counts, a
@@ -733,7 +735,7 @@ States: `running`, `config-written`, `rollback-failed` (not final); `done`,
 | 5 | target-create | missing parents 0755, the target 0755 then the CACHE_DIR rule (ACL entries, then at most 0750); `--fix-parents`: the parents rule with fix | target and created parents removed |
 | 6 | data | same filesystem and mount: `rename(2)` of `<old>` onto `<new>` (an empty target is replaced); else `cp -a` of each entry, a tree comparison (type, mode, owner, group, size, link target; a directory's size is not compared), `restic check` of the copied cache repo (`--read-data` with `--verify-data`) | renamed back; a copy removed |
 | 7 | config | the writer's rename: CACHE_DIR and the follow ops | (only forward from here) |
-| 8 | storage-update | `pvesm set <id> --path <new spool>` when the storage named the old one; enabled again if the move disabled it | |
+| 8 | storage-update | this node's readiness stamp of the Proxmox integration (0.7, `STATE_DIR/pve-ready.<id>`), when it has one, rewritten with the new spool and staging (its mode and catalogue-only kept); then `pvesm set <id> --path <new spool>` when the storage named the old one; enabled again if the move disabled it | |
 | 9 | catalog-refresh | `pbo catalog refresh` (the new `staging_dir`); a failure is a warning, the timer retries | |
 | 10 | perms | the cache, cache repo, spool and staging rules fixed on the new paths, then checked with the parents | |
 | 11 | old-remove | a copy's old directory removed when every entry is one pbo makes (vmid dirs, `host-*`, restore and fetch scratch, `repo`, `spool`, `staging`, the filesystem's own); else kept and named; `--keep-old` keeps it | |

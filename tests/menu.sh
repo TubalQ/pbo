@@ -286,6 +286,11 @@ nc 22 "$fx/h/.ssh/id_ed25519" "" new.example && ok "sftp: nothing pinned and a h
 nc 23 "$fx/h/.ssh/id_ed25519" "" known.example && ok "sftp: another port needs RESTIC_SFTP_COMMAND" || bad "needs cmd: port"
 nc 22 /k/other "" known.example && ok "sftp: a key ssh does not try needs RESTIC_SFTP_COMMAND" || bad "needs cmd: key"
 nc 22 "$fx/h/.ssh/id_rsa" /k/kh known.example && ok "sftp: a pinned host key file needs RESTIC_SFTP_COMMAND" || bad "needs cmd: kh"
+# two of ssh's default keys: only the command's -i records which one logs in
+# (`pbo key export` takes that one; on a Proxmox node id_rsa is the cluster key)
+: > "$fx/h/.ssh/id_rsa"; : > "$fx/h/.ssh/id_ed25519"
+nc 22 "$fx/h/.ssh/id_ed25519" "" known.example && ok "sftp: two of ssh's default keys exist: RESTIC_SFTP_COMMAND (its -i names the login)" || bad "needs cmd: two default keys"
+rm -f "$fx/h/.ssh/id_rsa" "$fx/h/.ssh/id_ed25519"
 _setup_is_storagebox uXXXXX-sub1.your-storagebox.de && ! _setup_is_storagebox backup.example \
     && ok "sftp: a Storage Box is recognised by its domain, another host is not" || bad "storagebox detection"
 
@@ -893,6 +898,15 @@ WIZ "" "" "" "$wr/k-export"
 [[ "$(cat "$wr/pass" 2>&1)" == right-key && "$(stat -c %a "$wr/pass")" == 600 && "$out" == *"offsite repo $KREPO: a repo is there, the key opens it"* \
    && "$out" != *"Generated:"* && "$out" != *"The input ended"* ]] && noguard \
     && ok "wizard DR key: the key from an export file that opens the repo is written (0600), never a generated one" || bad "wizard drkey export: $(cat "$wr/pass" 2>&1) $out"
+# the file `pbo key export` writes (0.7: more KEY=value lines and blocks)
+# is taken the same way: its RESTIC_PASSWORD= line
+krepo; printf 'right-key\n' > "$wr/pass"; chmod 600 "$wr/pass"; mkdir -p "$wr/exp"; chmod 0700 "$wr/exp"
+wenv; env -u PBO_SELF_BIN "${W_ENV[@]}" "$wbin" key export --to "$wr/exp/dr.txt" </dev/null >/dev/null 2>&1; rm -f "$wr/pass"
+WIZ "" "" "" "$wr/exp/dr.txt"
+[[ "$(grep -c '^RESTIC_PASSWORD=' "$wr/exp/dr.txt" 2>/dev/null)" == 1 && "$(grep -c '^# ' "$wr/exp/dr.txt")" -gt 2 \
+   && "$(cat "$wr/pass" 2>&1)" == right-key && "$(stat -c %a "$wr/pass")" == 600 && "$out" != *"Generated:"* ]] && noguard \
+    && ok "wizard DR key: the export of 'pbo key export' (comments, the repo, the key) is taken: its key written (0600)" \
+    || bad "wizard drkey key export: $(cat "$wr/exp/dr.txt" 2>&1 | grep -v PASSWORD | head -3) $(cat "$wr/pass" 2>&1) $out"
 krepo
 WIZ "" "" "" "" "right-key"
 [[ "$(cat "$wr/pass" 2>&1)" == right-key && "$out" != *right-key* ]] && noguard \

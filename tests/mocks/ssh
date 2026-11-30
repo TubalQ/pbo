@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# mock ssh: `ssh -G ...` only (what `pbo key export` asks: the settings ssh
+# would use, no connection), through the real ssh with the test's config
+# first: -F $MOCK_SSH_CONFIG, else -F /dev/null, so the machine's
+# ~/.ssh/config and /etc/ssh/ssh_config are never read (a -F of the command
+# comes later and wins, as with ssh). ssh expands ~ in UserKnownHostsFile
+# with the machine's passwd home: with $MOCK_PASSWD_HOME its .ssh is
+# replaced by the test home's in the output (the getent mock gives pbo the same
+# one). Anything but -G exits 255: no test reaches a server. The real ssh is
+# $MOCK_REAL_SSH, else the first ssh in PATH that is not this one; none: 127.
+# Logs to $MOCK_LOG.
+[ -n "${MOCK_LOG:-}" ] && echo "ssh $*" >> "$MOCK_LOG"
+g=0
+for a in "$@"; do [[ "$a" == -G ]] && g=1; done
+(( g )) || { echo "mock ssh: only -G (no test connects anywhere)" >&2; exit 255; }
+real="${MOCK_REAL_SSH:-}"
+if [[ -z "$real" ]]; then
+    me="$(cd "$(dirname "$0")" && pwd)"
+    IFS=: read -r -a ds <<<"${PATH:-}"
+    for d in "${ds[@]}"; do
+        [[ -n "$d" && -x "$d/ssh" && ! -d "$d/ssh" ]] || continue
+        [[ "$(cd "$d" 2>/dev/null && pwd)" != "$me" ]] && { real="$d/ssh"; break; }
+    done
+fi
+[[ -n "$real" ]] || { echo "mock ssh: no real ssh" >&2; exit 127; }
+out="$("$real" -F "${MOCK_SSH_CONFIG:-/dev/null}" "$@" </dev/null)" || exit $?
+rh=''
+if [[ -n "${MOCK_PASSWD_HOME:-}" ]]; then
+    rh="$(perl -e 'print((getpwuid($<))[7])' 2>/dev/null)"
+fi
+while IFS= read -r l; do
+    # ssh's default ~/.ssh/known_hosts{,2}, as it expanded them: a configured
+    # absolute path stays as it is (it may lie below the same home)
+    if [[ -n "$rh" && "$l" == "userknownhostsfile "* ]]; then l="${l//" ${rh%/}/.ssh/"/" ${MOCK_PASSWD_HOME%/}/.ssh/"}"; fi
+    printf '%s\n' "$l"
+done <<<"$out"

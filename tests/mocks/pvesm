@@ -9,10 +9,18 @@
 # MOCK_PVESM_FAIL="<verb> [<verb>...]": those verbs exit 1;
 # MOCK_PVESM_FAIL_ARGS="<text>": a call whose arguments contain <text> exits 1
 # (e.g. '--delete disable': only the re-enable fails). Logs to $MOCK_LOG.
+# MOCK_PVESM_HOOK=<script>: add, set and remove run `bash <script> <args>`
+# first, as a storage plugin's on_add_hook/on_update_hook runs before PVE
+# writes storage.cfg (it sees the node as it is at that moment); a non-zero
+# exit refuses the call (exit 255, the script's output on stderr), as PVE
+# does when the hook dies.
 [ -n "${MOCK_LOG:-}" ] && echo "pvesm $*" >> "$MOCK_LOG"
 verb="${1:-}"
 [[ " ${MOCK_PVESM_FAIL:-} " == *" $verb "* ]] && { echo "mock pvesm: $verb failed" >&2; exit 1; }
 [[ -n "${MOCK_PVESM_FAIL_ARGS:-}" && "$*" == *"$MOCK_PVESM_FAIL_ARGS"* ]] && { echo "mock pvesm: $* failed" >&2; exit 1; }
+if [[ -n "${MOCK_PVESM_HOOK:-}" && " add set remove " == *" $verb "* ]]; then
+    hook_out="$(bash "$MOCK_PVESM_HOOK" "$@" 2>&1)" || { printf 'create storage failed: %s\n' "$hook_out" >&2; exit 255; }
+fi
 cfg="${MOCK_STORAGE_CFG:-}"
 
 # _stanza_has <id>: the cfg has a section for <id>

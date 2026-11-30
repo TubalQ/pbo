@@ -186,6 +186,50 @@ out="$(P backup 8001 2>&1)"; rc=$?
 out="$(P doctor 2>&1)"
 grep -q "last cache move: $A -> $B (rename" <<<"$out" && ! grep -q 'is unfinished' <<<"$out" && ok "doctor names the last move (no FAIL)" || bad "doctor after move: $(grep -i 'cache move' <<<"$out")"
 
+
+# --- the readiness stamp of the Proxmox integration follows the spool and staging ---------------
+# (STATE_DIR/pve-ready.<id>, written by `pbo integrate prepare`: integrate
+# status, register and doctor compare it with the config, the storage
+# plugin's check of 0.7.1 with the storage's path)
+stamp="$RUN/state/pve-ready.pbo"
+# the stamp as prepare writes it, through its own writer
+printf '%s\n' "source \"$RUN/tree/pbo-lib\"" 'set +e; PBO_ORIG_ARGS=(); load_config' \
+    '_integ_stamp_write "$(_integ_stamp_file)" "$(_integ_stamp_text "$(_pve_storage_id)" both 0)"' > "$RUN/stamp-write.sh"
+mkstamp() {
+    printf '# vzdump default settings\nscript: %s\n' "$RUN/tree/lib/vzdump-hook" > "$RUN/vzdump.conf"
+    env TEST_RUN="$RUN" TEST_NODE=pve1 PBO_CONFIG="$CFG" bash "$RUN/stamp-write.sh" >/dev/null 2>&1
+}
+reset "PBO_INTEGRATION=both"; storage "$A"; mkstamp
+out="$(P --json integrate status 2>/dev/null)"
+jq -e --arg s "$A/spool" '.ready.ready and .ready.spool == $s' >/dev/null 2>&1 <<<"$out" || bad "stamp setup: not ready before the move: $(jq -c .ready <<<"$out" 2>&1)"
+out="$(P --dry-run config set CACHE_DIR "$B" 2>&1)"
+grep -q "storage-update: the readiness stamp $stamp rewritten with the new spool and staging; pvesm set pbo --path $B/spool" <<<"$out" \
+    && ok "--dry-run: the plan rewrites the readiness stamp before the storage's path" || bad "stamp plan: $(grep storage-update <<<"$out")"
+out="$(P config set CACHE_DIR "$B" --yes 2>&1)"; rc=$?
+ls1="$(grep -n "cache move: the readiness stamp $stamp names the new spool and staging" "$RUN/log/pbo.log" | tail -n 1 | cut -d: -f1)"
+ls2="$(grep -n "cache move: pvesm set pbo --path $B/spool" "$RUN/log/pbo.log" | tail -n 1 | cut -d: -f1)"
+[[ $rc == 0 ]] && grep -qx "spool=$B/spool" "$stamp" && grep -qx "staging=$B/staging" "$stamp" && grep -qx 'mode=both' "$stamp" && grep -qx 'catalog_only=false' "$stamp" \
+    && [[ "$(stat -c %a "$stamp")" == 600 && -n "$ls1" && -n "$ls2" ]] && (( ls1 < ls2 )) \
+    && ok "a move with the integration on: the readiness stamp names the new spool and staging (mode and catalogue-only kept), written before pvesm set --path" \
+    || bad "stamp after the move: rc=$rc $(cat "$stamp" 2>&1) lines $ls1 $ls2 $(tail -n 3 <<<"$out")"
+out="$(P --json integrate status 2>/dev/null)"
+jq -e --arg s "$B/spool" '.ready.ready and .ready.problems == [] and .ready.spool == $s' >/dev/null 2>&1 <<<"$out" \
+    && ok "... integrate status shows this node ready" || bad "status after the move: $(jq -c .ready <<<"$out" 2>&1)"
+out="$(P --json doctor 2>/dev/null)"
+jq -e 'any(.findings[]; .level != "ok" and (.message | test("readiness stamp"))) | not' >/dev/null 2>&1 <<<"$out" \
+    && jq -e 'any(.findings[]; .level == "ok" and (.message | test("this node is prepared for storage .pbo.")))' >/dev/null 2>&1 <<<"$out" \
+    && ok "... doctor: the stamp matches (no WARN about it)" || bad "doctor after the move: $(jq -c '[.findings[] | select(.message | test("stamp"))]' <<<"$out" 2>&1)"
+# prepared but not registered (standalone, no storage): the stamp follows too
+reset; mkstamp
+out="$(P config set CACHE_DIR "$B" --yes 2>&1)"; rc=$?
+out2="$(P --json integrate status 2>/dev/null)"
+[[ $rc == 0 ]] && grep -qx "spool=$B/spool" "$stamp" && jq -e '.ready.ready' >/dev/null 2>&1 <<<"$out2" \
+    && ok "a node prepared but not registered: the stamp follows the move as well" || bad "standalone stamp: rc=$rc $(cat "$stamp" 2>&1) $(jq -c .ready <<<"$out2" 2>&1)"
+# a node set up before 0.7 has no stamp: the move writes none
+reset "PBO_INTEGRATION=both"; storage "$A"; rm -f "$stamp"
+out="$(P config set CACHE_DIR "$B" --yes 2>&1)"; rc=$?
+[[ $rc == 0 && ! -e "$stamp" ]] && ok "no stamp before the move: none after it" || bad "no stamp: rc=$rc $(ls "$RUN/state")"
+rm -f "$RUN/vzdump.conf"
 # --- another filesystem: a copy, compared and checked, the old copy removed -----------------------------
 reset; snapshot_state
 out="$(PBO_TEST_CM_COPY=1 P config set CACHE_DIR "$B" --yes --verify-data 2>&1)"; rc=$?

@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# mock getent: `getent passwd <the uid or name the test runs as>` gives that
+# user's entry with $MOCK_PASSWD_HOME as the home directory (what ssh and
+# `pbo key export` take ~ to be), so a test's ~/.ssh lies in its run
+# directory and never in the invoking user's. Without $MOCK_PASSWD_HOME, and
+# for every other query, the real getent ($MOCK_REAL_GETENT, else the first
+# getent in PATH that is not this one) answers. Logs to $MOCK_LOG while
+# $MOCK_PASSWD_HOME is set (the suites that install every mock see no new line).
+[ -n "${MOCK_LOG:-}" ] && [ -n "${MOCK_PASSWD_HOME:-}" ] && echo "getent $*" >> "$MOCK_LOG"
+if [[ -n "${MOCK_PASSWD_HOME:-}" && "${1:-}" == passwd && $# -eq 2 ]]; then
+    me="$(id -un 2>/dev/null)"
+    if [[ "$2" == "$EUID" || "$2" == "$me" ]]; then
+        printf '%s:x:%s:%s:test user:%s:/bin/sh\n' "$me" "$EUID" "$(id -g)" "$MOCK_PASSWD_HOME"
+        exit 0
+    fi
+fi
+real="${MOCK_REAL_GETENT:-}"
+if [[ -z "$real" ]]; then
+    self="$(cd "$(dirname "$0")" && pwd)"
+    IFS=: read -r -a ds <<<"${PATH:-}"
+    for d in "${ds[@]}"; do
+        [[ -n "$d" && -x "$d/getent" && ! -d "$d/getent" ]] || continue
+        [[ "$(cd "$d" 2>/dev/null && pwd)" != "$self" ]] && { real="$d/getent"; break; }
+    done
+fi
+[[ -n "$real" ]] || { echo "mock getent: no real getent" >&2; exit 2; }
+exec "$real" "$@"

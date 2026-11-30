@@ -156,9 +156,10 @@ mode. The keys you are most likely to touch:
 
 The restic repo password is also your disaster-recovery key. It lives in
 `RESTIC_PASSWORD_FILE`, by default `/etc/pbo/restic-pass`, mode 0600. Export it
-(menu, then Export DR key) to a password manager and to something offline. Without
-it, the offsite data is gone for good. The config is 0600 too: it can hold an ntfy
-token/topic and the SFTP command, so keep it out of version control.
+(`pbo key export --to FILE`, or menu, then Export DR key) to a password manager and to
+something offline. Without it, the offsite data is gone for good. The config is 0600
+too: it can hold an ntfy token/topic and the SFTP command, so keep it out of version
+control.
 
 ### Backends with credentials in the environment
 
@@ -313,6 +314,29 @@ All you need is `restic`, the repo password, the SSH key for the target and `pct
 or `qm`. Take the repo and the SSH command from the config (or the DR export):
 restic reads the SSH command only as the `sftp.command` option, not from an
 environment variable, and the repo string is exactly `RESTIC_OFFSITE_REPO`.
+
+With the export of `pbo key export` (or the menu's Export DR key), take the values and
+the files from it. A `KEY=value` line holds the value as it is after the first `=`; a
+block goes where its `# BEGIN` line says (an export with several SSH keys or credential
+files has a block for each, so take them one by one then). The notes it printed name
+what it does not hold (a Host block of `~/.ssh/config`, rclone's own config,
+`~/.aws/credentials`): copy those from where you keep them.
+
+```bash
+X=/root/pbo-dr-key-pve1.txt                                     # the export
+v() { sed -n "s/^$1=//p" "$X" | head -n 1; }                    # a value, as it is
+blk() { sed -n "/^# BEGIN pbo-$1 /,/^# END pbo-$1 /{/^# /d;p}" "$X"; }   # a block's lines
+umask 077; mkdir -p /etc/pbo /root/.ssh
+v RESTIC_PASSWORD > /etc/pbo/restic-pass                        # the DR key
+blk ssh-key > /root/.ssh/id_ed25519                             # the path its BEGIN line names
+blk known-hosts >> /etc/pbo/known_hosts                         # the same
+blk ssh-config > /etc/pbo/ssh_config                            # the -F file of the command, if it has one
+blk restic-env > /etc/pbo/restic.env                            # another backend's credentials
+blk credentials > /etc/pbo/gcs.json                             # a file RESTIC_ENV_FILE names (its BEGIN line's path)
+REPO="$(v RESTIC_OFFSITE_REPO)"; SFTP="$(v RESTIC_SFTP_COMMAND)"
+```
+
+Then (without an export, set REPO and SFTP by hand):
 
 ```bash
 REPO='sftp:pbo@backup.example:pbo'                              # RESTIC_OFFSITE_REPO

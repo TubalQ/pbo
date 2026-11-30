@@ -732,8 +732,39 @@ _timers_change_text() {
 # cannot run as or a schedule value pbo refuses (for a timer of the set:
 # nothing is enabled), 69 when a systemctl call failed.
 _timers_switch_cmd() {
+    local rc=0
+    _timers_switch "$@" || rc=$?
+    _timers_switch_report
+    if (( TM_NFAIL )); then PBO_ERROR_LOGGED=1; log_error "timers $TM_VERB: $TM_NFAIL timer(s) could not be changed (see above)"; fi
+    return "$rc"
+}
+
+# _timers_switch enable|disable WORD...: the work of `pbo timers
+# enable|disable`, without its output, so that another command can switch a
+# timer the same way (`pbo integrate prepare` enables pbo-catalog.timer
+# through it). Refusals stop pbo as described above (die); TM_RETRY names the
+# command to run again in their text (default: pbo timers <verb>).
+# TM_SYNC=set: an enable syncs the drop-ins of the timers it enables only, not
+# every timer of the role (another command that switches one timer leaves the
+# others as they are). Results:
+#   TM_VERB, TM_SET (the units), TM_SCHED (1: the drop-ins were synced first)
+#   TM_RES       "unit<US>change<US>ok<US>enabled<US>active<US>next<US>error<US>
+#                stamp<US>note" per timer: change none|enable|start|disable|stop,
+#                ok 1|0, the state after it (a dry run: the one it would have),
+#                the next run (ISO 8601, empty: not known), stamp would|ok|failed
+#                or empty (see _timers_change_text)
+#   TM_NOTES     notes for the operator (a stamp that could not be cleared)
+#   TM_UD_STATUS, TM_UD_PATH  the janitor's User= drop-in (empty: none here)
+#   TM_CHANGED   1 when something changed (a dry run: would change)
+#   TM_NFAIL     the timers whose systemctl call failed
+#   SCHED_RES, SCHED_RELOAD, SCHED_RELOAD_MSG  the drop-in sync (_sched_apply)
+# Returns 0, or 69 when a systemctl call failed (TM_NFAIL).
+_timers_switch() {
     local verb="$1"; shift
+    TM_VERB="$verb" TM_SCHED=0 TM_CHANGED=0 TM_NFAIL=0 TM_UD_STATUS='' TM_UD_PATH=''
+    declare -ga TM_RES=() TM_NOTES=()
     _timers_set "$verb" "$@"
+    local again="${TM_RETRY:-pbo timers $verb}"
     command -v systemctl >/dev/null 2>&1 || die "$EX_UNAVAILABLE" "timers $verb: systemctl not found (pbo's timers are systemd units)"
     # `timers` is a read-only command in the audit record; these change units
     AUDIT_RW_OVERRIDE=1
@@ -760,12 +791,13 @@ Group=$_TJ_USER
         else
             die "$EX_UNAVAILABLE" "timers enable: cannot write $ud_path ($_SCHED_ERR): nothing was enabled"
         fi
+        TM_UD_STATUS="$ud_status" TM_UD_PATH="$ud_path"
     fi
     # the schedules as the config says before a timer starts on them
     declare -ga SCHED_RES=()
     SCHED_RELOAD=none SCHED_RELOAD_MSG=''
     if (( sched )); then
-        _sched_apply || true
+        if [[ "${TM_SYNC:-all}" == set ]]; then _sched_apply "${TM_SET[@]}" || true; else _sched_apply || true; fi
         _sched_audit
         for r in "${SCHED_RES[@]+"${SCHED_RES[@]}"}"; do
             IFS=$'\x1f' read -r u st f m <<<"$r"
@@ -783,7 +815,7 @@ Group=$_TJ_USER
         fi
         if [[ -n "$stop" ]]; then
             local code="$EX_UNAVAILABLE"; (( stopbad )) && code="$EX_CONFIG"
-            die "$code" "timers enable: $stop; nothing was enabled (fix it, then run 'pbo timers enable' again)"
+            die "$code" "timers enable: $stop; nothing was enabled (fix it, then run '$again' again)"
         fi
     fi
     # each timer: its state, the change it needs, the change
@@ -842,6 +874,19 @@ Group=$_TJ_USER
         if (( ne )); then _sched_next_r "$u"; [[ -z "$_SNX_R" ]] || nx="$(date -d "@$_SNX_R" --iso-8601=seconds 2>/dev/null)"; fi
         res+=("$u"$'\x1f'"$ch"$'\x1f'"$ok"$'\x1f'"$ne"$'\x1f'"$na"$'\x1f'"$nx"$'\x1f'"$err"$'\x1f'"$rst"$'\x1f'"$note")
     done
+    TM_RES=("${res[@]}") TM_NOTES=("${notes[@]+"${notes[@]}"}")
+    TM_SCHED="$sched" TM_CHANGED="$chg" TM_NFAIL="$nfail"
+    (( nfail == 0 )) || return "$EX_UNAVAILABLE"
+    return 0
+}
+
+# _timers_switch_report: the output of `pbo timers enable|disable` for the
+# last _timers_switch: the JSON object, or the drop-ins, the reload and a
+# table of the timers with their new state and next run.
+_timers_switch_report() {
+    local verb="$TM_VERB" dry="${DRY_RUN:-0}" sched="$TM_SCHED" nfail="$TM_NFAIL" chg="$TM_CHANGED"
+    local ud_status="$TM_UD_STATUS" ud_path="$TM_UD_PATH" u st f m r ch ok ne na nx err rst note
+    local -a res=("${TM_RES[@]+"${TM_RES[@]}"}") notes=("${TM_NOTES[@]+"${TM_NOTES[@]}"}")
     if [[ "${JSON_OUTPUT:-0}" == 1 ]]; then
         local rs='' sr=''
         for r in "${res[@]}"; do rs+="$r"$'\x1e'; done
@@ -894,7 +939,6 @@ Group=$_TJ_USER
             printf 'note: pbo-test-restore.timer restores and boots a throwaway copy of a guest on its schedule (TR_PER_RUN guests a run, network cut off)\n'
         fi
     fi
-    if (( nfail )); then PBO_ERROR_LOGGED=1; log_error "timers $verb: $nfail timer(s) could not be changed (see above)"; return "$EX_UNAVAILABLE"; fi
     return 0
 }
 

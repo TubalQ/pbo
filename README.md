@@ -145,8 +145,8 @@ The one thing it can't do for you is get the public key onto an SFTP server — 
 the key and the exact command, you run that once, and the connection test confirms it
 took.
 
-Afterwards, export the DR key somewhere safe (`pbo menu` → Export DR key). Don't skip
-that: it's the only thing that can decrypt the offsite data.
+Afterwards, export the DR key somewhere safe (`pbo key export --to FILE`, or `pbo menu`
+→ Export DR key). Don't skip that: it's the only thing that can decrypt the offsite data.
 
 If you'd rather enable the schedule by hand instead of from the wizard:
 
@@ -413,7 +413,11 @@ Commands:
   restore-host <node> <ts> --to <dir> [--path <p>]   extract host files to a new or empty dir
   integrate status | enable <both|integrated> [--yes] | disable [--yes]
   integrate enable both --catalog-only [--yes]
-                              the Proxmox integration (see Proxmox GUI)
+  integrate prepare [both|integrated] [--yes] | register [--gui] [--yes]
+                              the Proxmox integration (see Proxmox GUI); enable is prepare
+                              (this node ready, the readiness stamp), then register (the storage)
+  key export --to <file>|- [--force] [--no-ssh-key | --ssh-key <file>]
+                              the DR export: repos, DR key, logins, the SFTP key (0600, or stdout)
   catalog refresh | show | release [--all]    the index the Proxmox storage plugin reads
   ingest --pending            finish Proxmox job uploads that failed (spool leftovers, offsite copies)
   help                        the full list
@@ -470,6 +474,8 @@ the repo exists, `pbo integrate` does:
 ```bash
 pbo --dry-run integrate enable both   # what it would change
 pbo integrate enable both             # the pbo storage, the hook line in /etc/vzdump.conf, pbo-catalog.timer
+pbo integrate prepare both            # the same in two steps: this node ready (hook line, timer, readiness stamp),
+pbo integrate register --gui          # then the storage: pvesm add, or (--gui) the GUI path to add it
 pbo integrate enable both --catalog-only   # browse and restore only, no backup target
 pbo integrate status                  # mode, storage, hook, spool, jobs, who owns which guest
 pbo integrate disable                 # back to standalone (refused while a Proxmox job targets pbo)
@@ -570,7 +576,14 @@ what you need back by hand.
 ## Disaster recovery
 
 The point of a backup is the restore, so: the host is dead and you have a clean machine.
-Install pbo, give it the same repo password (the DR key), and restore. It always
+Install pbo, give it the same repo password (the DR key), and restore. `pbo key export
+--to FILE` writes what pbo's config holds for that into one file (0600): the repos, the
+DR key, a rest-server login, the SFTP command with its SSH key, the server's host keys
+and an `-F` ssh config, the backend credentials of `RESTIC_ENV_FILE` and the credential
+files it names. What lives elsewhere it only names, on stderr: a Host block of
+`~/.ssh/config`, rclone's own config, `~/.aws/credentials`; copy those yourself. With
+several default SSH keys and none named in the command it stops (78): name the login
+with `-i` in `RESTIC_SFTP_COMMAND` or `--ssh-key FILE`. Keep it off the host. It always
 restores to a new VMID and won't overwrite a running guest. And since a backup you've
 never tested isn't really a backup, `test-restore` runs the whole loop for you: it
 restores a throwaway copy, boots it, and throws it away.

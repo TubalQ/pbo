@@ -599,11 +599,17 @@ audit_log() {
     _log INFO "audit: $*"
 }
 
-# die <exit-code> <message...>
+# die <exit-code> <message...>. PBO_DIE_NOTE: the name of a function whose
+# output is added to the message, set while a command of several steps
+# changes things (`pbo integrate enable`: which step stopped, what is in place
+# already). Never from the environment: cleared when this file is sourced.
+PBO_DIE_NOTE=''
 die() {
     local code="$1"; shift
-    log_error "$*"
-    declare -F json_error >/dev/null && json_error "$code" "$*"
+    local msg="$*"
+    if [[ -n "$PBO_DIE_NOTE" ]] && declare -F "$PBO_DIE_NOTE" >/dev/null; then msg+="$("$PBO_DIE_NOTE" 2>/dev/null || true)"; fi
+    log_error "$msg"
+    declare -F json_error >/dev/null && json_error "$code" "$msg"
     exit "$code"
 }
 

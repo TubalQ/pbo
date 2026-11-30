@@ -54,6 +54,11 @@ _role_check() {
                 [[ "$cmd" == timers && "$stay" == 1 ]] && _PBO_JA_FILE="${AUDIT_FILE:-}" _PBO_JA_JSON="${AUDIT_JSON:-}"
                 LOG_FILE='' AUDIT_FILE='' AUDIT_JSON=''
             fi
+            # the DR export belongs to a Proxmox host (lib/key.sh): refused
+            # here with the reason, before the re-exec as JANITOR_USER
+            if [[ "$cmd" == key ]]; then
+                die "$EX_USAGE" "'key export' is not available on a janitor (PBO_ROLE=janitor): its repo is this server's own directory and its DR key is the hosts' key, so the export a recovery needs (the repo as the hosts reach it, their login, the SSH key) is the one 'pbo key export --to FILE' writes on a Proxmox host"
+            fi
             if [[ "$EUID" == 0 && "${PBO_JANITOR_ALLOW_ROOT:-0}" != 1 && "$stay" == 0 ]]; then
                 local ju="${JANITOR_USER:-restic}"
                 id "$ju" >/dev/null 2>&1 || die "$EX_CONFIG" "JANITOR_USER '$ju' does not exist"

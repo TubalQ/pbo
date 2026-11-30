@@ -1213,8 +1213,9 @@ _cfg_confirm_repo() {
 # _cfg_hook_move_cache OLD NEW: CACHE_DIR changes from OLD to NEW (effective
 # values), under the config lock, before the file is replaced. The one place
 # that decides how: a cache with data, one whose spool the PVE storage names
-# (the integration is on) and any change while a move is unfinished go to the
-# cache move (lib/cachemove.sh _cm_hook: preflight, journal, the data moved
+# (the integration is on) or this node's readiness stamp names, and any change
+# while a move is unfinished go to the cache move (lib/cachemove.sh _cm_needed,
+# _cm_hook: preflight, journal, the data moved
 # before the file is replaced, the rest after it). An empty cache (the old
 # directory does not exist or holds only directories: no repo, nothing in the
 # spool or staging, no dump) needs no move: NEW, which does not exist or is

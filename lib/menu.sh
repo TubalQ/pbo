@@ -997,12 +997,18 @@ _setup_sftp_opt() {
 # file, or (nothing pinned) a host whose key ssh has not recorded in
 # ~/.ssh/known_hosts yet: restic's default (`ssh <user>@<host> -s sftp`) runs
 # with StrictHostKeyChecking=ask, which fails without a terminal (the timers),
-# so trust on first use needs the command with accept-new.
+# so trust on first use needs the command with accept-new. Also when more than
+# one of ssh's default keys exists: the command's -i is then the only record
+# of which one logs in (`pbo key export` exports that one, and on a Proxmox
+# node id_rsa is the cluster's root key).
 _setup_sftp_needs_cmd() {
     [[ "$1" != 22 || -n "$3" ]] && return 0
-    local d known=1
-    for d in id_rsa id_ecdsa id_ecdsa_sk id_ed25519 id_ed25519_sk; do [[ "$2" == "${HOME-}/.ssh/$d" ]] && known=0; done
-    (( known == 0 )) || return 0
+    local d known=1 nd=0
+    for d in id_rsa id_ecdsa id_ecdsa_sk id_ed25519 id_ed25519_sk; do
+        [[ "$2" == "${HOME-}/.ssh/$d" ]] && known=0
+        [[ ! -f "${HOME-}/.ssh/$d" ]] || nd=$((nd+1))
+    done
+    (( known == 0 && nd <= 1 )) || return 0
     command -v ssh-keygen >/dev/null 2>&1 && [[ -n "${4:-}" && -s "${HOME-}/.ssh/known_hosts" ]] \
         && ssh-keygen -F "$4" -f "${HOME-}/.ssh/known_hosts" </dev/null >/dev/null 2>&1 && return 1
     return 0
@@ -1611,7 +1617,7 @@ _setup_drkey_step() {
     esac
     if _setup_yn "Generate a random repo password (recommended)?" y; then
         pass="$(openssl rand -base64 30 2>/dev/null || head -c22 /dev/urandom | base64)"
-        printf '  Generated: export it afterwards (menu → Export DR key) and store it safely.\n'
+        printf '  Generated: export it afterwards (pbo key export --to FILE, or menu → Export DR key) and store it safely.\n'
     else
         while true; do
             _setup_askpw "Enter the restic repo password (this IS your DR key)"; pass="$_A"
@@ -1825,14 +1831,14 @@ run_setup_wizard() {
         printf '\n  %sSetup ran to the end, but not everything worked:%s\n' "$C_R" "$C_0"
         local f; for f in "${SETUP_FAILS[@]}"; do printf '    - %s\n' "$f"; done
         printf '  Fix that, then run pbo setup again (it keeps what is set) or pbo doctor.\n'
-        printf '  %sExport your DR key%s → password manager (menu → Export DR key): without it, a restore on a new host is impossible.\n' "$C_B" "$C_0"
+        printf '  %sExport your DR key%s → password manager (pbo key export --to FILE, or menu → Export DR key): without it, a restore on a new host is impossible.\n' "$C_B" "$C_0"
         # the list above says what failed: no "stopped unexpectedly" from
         # pbo's exit on top (and no alert); in the menu the session goes on
         [[ "${PBO_COMMAND:-}" != setup ]] || PBO_ERROR_LOGGED=1
         return "$SETUP_RC"
     fi
     printf '\n%s  Setup complete.%s Recommended next step:\n' "$C_G" "$C_0"
-    printf '    %sExport your DR key%s → password manager (menu → Export DR key).\n' "$C_B" "$C_0"
+    printf '    %sExport your DR key%s → password manager (pbo key export --to FILE, or menu → Export DR key).\n' "$C_B" "$C_0"
     printf '    Without it, a restore on a new host is impossible.\n'
     return 0
 }
@@ -1913,30 +1919,38 @@ _setup_integration_step() {
 menu_setup() { run_setup_wizard; _pause; }
 
 # --- 4. EXPORT DR KEY ---
+# The menu's face of `pbo key export` (lib/key.sh), which decides what goes in
+# and how the file is written (0600, atomic, never through a symlink) and
+# audits it: shown on screen (--to -), or written to a file the operator
+# names (an existing one replaced only after a yes, --force).
 menu_export() {
     _menu_header
     printf '%s Export DR key%s\n\n' "$C_B" "$C_0"
-    _yn "This shows SECRETS (repo password on screen). Continue?" n || return
-    local pf="${RESTIC_PASSWORD_FILE:-/etc/pbo/restic-pass}" pw
-    pw="$(cat "$pf" 2>/dev/null || echo '<no password file>')"
-    echo; echo "  ${C_Y}# PBO DR key, SECRET. On a new host: install PBO, paste this, then list→restore${C_0}"
-    echo "  RESTIC_OFFSITE_REPO=${RESTIC_OFFSITE_REPO:-<not set>}"
-    echo "  RESTIC_SFTP_COMMAND=${RESTIC_SFTP_COMMAND:-<not set>}"
-    local rest_lines=()
-    if [[ -n "${RESTIC_REST_USERNAME:-}" ]]; then
-        rest_lines+=("RESTIC_REST_USERNAME=${RESTIC_REST_USERNAME}" "RESTIC_REST_PASSWORD=$(_rest_password)")
-        [[ -n "${RESTIC_CACERT:-}" ]] && rest_lines+=("# RESTIC_CACERT: the server's TLS certificate (the same file the rest-server uses)")
-    fi
-    local l; for l in "${rest_lines[@]}"; do echo "  $l"; done
-    echo "  ${C_B}RESTIC_PASSWORD=${pw}${C_0}"
-    echo
-    if _yn "Save a copy to /root/pbo-dr-key.txt (0600)?" n; then
-        ( umask 077; { echo "RESTIC_OFFSITE_REPO=${RESTIC_OFFSITE_REPO}";
-          echo "RESTIC_SFTP_COMMAND=${RESTIC_SFTP_COMMAND}"; printf '%s\n' "${rest_lines[@]}"; echo "RESTIC_PASSWORD=${pw}"; } > /root/pbo-dr-key.txt )
-        echo "  ${C_G}saved: /root/pbo-dr-key.txt${C_0}, move it offline and delete it from this host."
-    fi
+    printf '  The export holds the repo password (the DR key) and what a new host needs to reach\n'
+    printf '  the repos: the repo, a rest-server login, the SFTP command with the SSH key it uses and\n'
+    printf "  the server's host keys, RESTIC_ENV_FILE. Without it a restore on a new host is impossible.\n"
+    printf '  (The same from the shell: pbo key export --to FILE)\n\n'
+    printf '  %s[1]%s show it on screen   %s[2]%s write it to a file   %s[0]%s back\n\n' "$C_B" "$C_0" "$C_B" "$C_0" "$C_B" "$C_0"
+    local c f
+    local -a force=()
+    c="$(_ask "Choice" "2")"
+    case "$c" in
+        1)  _yn "This shows SECRETS (the repo password) on screen. Continue?" n || return
+            echo
+            "$PBO_BIN" key export --to - ;;
+        2)  f="$(_ask "File (written 0600)" "$(_menu_export_default)")"
+            [[ -n "$f" ]] || return
+            if [[ -e "$f" || -L "$f" ]]; then
+                _yn "$f exists. Replace it?" n || { _pause; return; }
+                force=(--force)
+            fi
+            "$PBO_BIN" key export --to "$f" "${force[@]}" ;;
+        *)  return ;;
+    esac
     _pause
 }
+# _menu_export_default → the file the menu suggests for the export
+_menu_export_default() { printf '/root/pbo-dr-key-%s.txt' "$(_local_node)"; }
 
 # --- 6. RESTORE ---
 menu_restore() {
@@ -2058,7 +2072,7 @@ menu_rotate_key() {
     if "$PBO_BIN" rotate-key "$tmp"; then
         echo "  ${C_G}rotation complete.${C_0} The new DR key:"
         echo "    ${C_B}RESTIC_PASSWORD=${newpass}${C_0}"
-        echo "  Store it now, then export via menu → Export DR key."
+        echo "  Store it now, then export it: pbo key export --to FILE (or menu → Export DR key)."
         shred -u "$tmp" 2>/dev/null || rm -f "$tmp"
     else
         # never throw the new key away on a failure: if a rollback did not complete,
@@ -2093,8 +2107,9 @@ menu_help() {
     printf '                  (writes BACKUP_ORDER). "protected" = included in the nightly run.\n'
     printf '    %s3 Back up%s      Run a backup now: all protected guests (stream/batch), a single\n' "$B" "$Z"
     printf '                  guest, or THIS host (its config + rebuild metadata).\n'
-    printf '    %s4 Export DR key%s Show/save the repo password so you can store it offline. Do this\n' "$B" "$Z"
-    printf '                  once after setup; without it a restore on a new host is impossible.\n'
+    printf '    %s4 Export DR key%s Show or save the repo password and what a new host needs to reach\n' "$B" "$Z"
+    printf '                  the repos (pbo key export), to store offline. Do this once after setup;\n'
+    printf '                  without it a restore on a new host is impossible.\n'
     printf '    %s5 Status%s       Both tiers at a glance: guests, snapshots, size, dedup, newest\n' "$B" "$Z"
     printf '                  backup, and the next scheduled run.\n'
     printf '    %s6 Restore%s      Pick a guest, then a snapshot (newest first), then a new vmid and\n' "$B" "$Z"

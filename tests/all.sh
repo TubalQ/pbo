@@ -11,11 +11,14 @@ export PBO_NO_NOTIFY=1   # tests must never reach a real ntfy server
 cd "$(dirname "$0")/.." || exit 1
 # the schema defaults of RESTIC_ENV_FILE, NTFY_CREDS_FILE, PBO_SYSTEMD_DIR (the
 # timer drop-ins), PBO_PVE_CFS_DIR and PVE_STORAGE_CFG (pmxcfs: the derived
-# PVE_STORAGE_ID reads its member list and storage.cfg on every start) are the
-# machine's own files: point them into the checkout, at paths nothing creates
-# (a config line still wins)
+# PVE_STORAGE_ID reads its member list and storage.cfg on every start),
+# VZDUMP_CONF (standalone doctor reads its `script:` lines to report an
+# unfinished `integrate prepare`) and VZDUMP_LOCK (ingest and the cache move
+# ask whether vzdump runs) are the machine's own files: point them into the
+# checkout, at paths nothing creates (a config line still wins)
 export RESTIC_ENV_FILE="$PWD/run-none/restic.env" NTFY_CREDS_FILE="$PWD/run-none/ntfy.env" PBO_SYSTEMD_DIR="$PWD/run-none/systemd" \
-    PBO_PVE_CFS_DIR="$PWD/run-none/pve" PVE_STORAGE_CFG="$PWD/run-none/pve/storage.cfg"
+    PBO_PVE_CFS_DIR="$PWD/run-none/pve" PVE_STORAGE_CFG="$PWD/run-none/pve/storage.cfg" \
+    VZDUMP_CONF="$PWD/run-none/vzdump.conf" VZDUMP_LOCK="$PWD/run-none/vzdump.lock"
 # the guest config directories too: `pbo list` and the catalogue read a guest's
 # current name there for a snapshot that records none (0.6.2), and a suite
 # must never see the machine's guests
@@ -33,7 +36,22 @@ export RESTIC_PASSWORD_FILE="$PWD/run-none/restic-pass"
 export PBO_TEST_CONFIG_LOG="$PWD/run-config-corpus/log"
 rm -rf run-config-corpus; mkdir -p run-config-corpus; : > "$PBO_TEST_CONFIG_LOG"
 
-par_suites=(run restic init init_blocks timers_enable schedule ownership catalog ingest integrate install perl menu host appendonly verify policy retention notify metrics restoretest json jobs regressions perms config_write cachemove portability hardcode schedule_config docs names names_retention)
+# restic keeps a cache per repo in its default directory unless a run names
+# another (RESTIC_CACHE_DIR, --cache-dir) or none (--no-cache): that is
+# $HOME/.cache/restic, or XDG_CACHE_HOME's restic when that is set. A suite
+# writes inside its run directory only, so every restic it runs, itself or
+# through pbo, has its cache there. The entries of the default directory are
+# listed before the run, and a new one afterwards fails the run (restic run
+# as this user by anything else meanwhile shows up too: the message says
+# so). Not checked when HOME is not a writable directory: restic could not
+# make one there either.
+rc_dir='' rc_before=''
+if [[ -n "${HOME:-}" && -d "$HOME" && -w "$HOME" ]]; then
+    rc_dir="${XDG_CACHE_HOME:-}"; [[ "$rc_dir" == /* ]] || rc_dir="$HOME/.cache"; rc_dir+=/restic
+    rc_before="$(find "$rc_dir" -mindepth 1 -maxdepth 1 -printf '%f\n' 2>/dev/null | LC_ALL=C sort)"
+fi
+
+par_suites=(run restic init init_blocks timers_enable schedule ownership catalog ingest integrate install perl menu host appendonly verify policy retention notify metrics restoretest json jobs regressions perms config_write cachemove portability hardcode schedule_config docs names names_retention key_export)
 serial_suites=(config config_parse)   # time-budget assertions: run without other load
 jobs="${PBO_TEST_JOBS:-$(nproc 2>/dev/null || echo 2)}"
 [[ "$jobs" =~ ^[1-9][0-9]*$ ]] || jobs=2
@@ -68,6 +86,21 @@ for s in "${par_suites[@]}" "${serial_suites[@]}"; do
 done
 printf '\n=== config corpus ===\n'
 bash tests/config_parse.sh --corpus "$PBO_TEST_CONFIG_LOG" || fail=1
+
+printf '\n=== restic cache outside the run directories ===\n'
+if [[ -z "$rc_dir" ]]; then
+    printf '  SKIP HOME (%s) is not a writable directory: no restic cache can appear there\n' "${HOME:-unset}"
+else
+    rc_new="$(LC_ALL=C comm -13 <(printf '%s\n' "$rc_before") \
+        <(find "$rc_dir" -mindepth 1 -maxdepth 1 -printf '%f\n' 2>/dev/null | LC_ALL=C sort) | grep -v '^$')"
+    if [[ -n "$rc_new" ]]; then
+        fail=1
+        printf '  \033[31mFAIL\033[0m new entries in %s during the run: %s. A suite ran restic without RESTIC_CACHE_DIR (or --no-cache) below its run directory (or another restic of this user ran meanwhile)\n' \
+            "$rc_dir" "$(printf '%s' "$rc_new" | paste -sd' ' -)"
+    else
+        printf '  \033[32mPASS\033[0m no new entry in %s\n' "$rc_dir"
+    fi
+fi
 
 printf '\n=== timing (%s parallel) ===\n' "$jobs"
 for s in "${par_suites[@]}" "${serial_suites[@]}"; do printf '%s %ss\n' "$s" "$(cat "$logs/$s.sec" 2>/dev/null || echo ?)"; done | sort -k2 -t' ' -rn | head -5 | sed 's/^/  slowest: /'
