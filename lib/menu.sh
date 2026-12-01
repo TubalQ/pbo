@@ -787,7 +787,11 @@ _setup_mount_points() {
 # _setup_fs_rows: the filesystems a cache could live on, "target<TAB>fstype<TAB>
 # size<TAB>avail", the most free space first: disk filesystems
 # (SETUP_FS_DISK), mounted read-write, and not a guest's own volume (the
-# subvol-/basevol- datasets PVE mounts for containers). One row per
+# subvol-/basevol- datasets PVE mounts for containers) nor a file (a
+# container's /etc/hosts, /etc/hostname and /etc/resolv.conf are files bind
+# mounted from the host's disk, often the one with the most free space; a
+# cache below a file cannot be made, and restic retries such a path for
+# minutes instead of saying that there is no repo). One row per
 # filesystem: the datasets of a ZFS pool share its free space, and a bind
 # mount is its source again (the row with the shortest mount point stays).
 _setup_fs_rows() {
@@ -798,6 +802,8 @@ _setup_fs_rows() {
         [[ "$sz" =~ ^[0-9]+$ && "$av" =~ ^[0-9]+$ ]] || continue
         [[ "$SETUP_FS_DISK" == *" $fs "* && ",$op," != *,ro,* ]] || continue
         case "$t" in */subvol-*-disk-*|*/basevol-*) continue ;; esac
+        # a disk filesystem's mount point: a stat cannot hang here
+        if [[ -e "$t" && ! -d "$t" ]]; then continue; fi
         if [[ "$fs" == zfs ]]; then key="zfs:${src%%/*}"; else key="$fs:${src%%\[*}"; fi
         [[ -z "${seen[$key]+x}" ]] || continue
         seen[$key]=1

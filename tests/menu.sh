@@ -345,8 +345,11 @@ mkfs_table() {   # mkfs_table BASE: the mount table of the tests, BASE standing 
         "$1/fs/nfs nfs4 9900000000000 9900000000000 rw,relatime 192.0.2.20:/export"
 }
 mkfs_table /b > "$fx/mounts"
+# a file bind mounted from the host's disk (a container's /etc/hosts), with the
+# most free space of all: no row (a cache below a file cannot be made)
+: > "$fx/hosts"; printf '%s\n' "$fx/hosts ext4 9990000000000 9990000000000 rw,relatime /dev/sde1" >> "$fx/mounts"
 rows="$(PATH="$fx/bin:$PATH" MOCK_FINDMNT="$fx/mounts" MOCK_LOG="$fx/fslog" _setup_fs_rows)"
-eq "fs rows: disk filesystems, read-write, one per filesystem, the most free first" "$(cut -f1,2,4 <<<"$rows" | tr '\t\n' ' |')" \
+eq "fs rows: disk filesystems, read-write, one per filesystem, no file mounted on its own (a container's /etc/hosts), the most free first" "$(cut -f1,2,4 <<<"$rows" | tr '\t\n' ' |')" \
    "/b/fs/big xfs 3000000000000|/b/fs/tank zfs 80000000000|/ ext4 5000000000|/b/fs/with blank ext4 900000000|"
 eq "fs suggest: <mount>/pbo-cache on the one with the most free space" \
    "$(PATH="$fx/bin:$PATH" MOCK_FINDMNT="$fx/mounts" _setup_cache_suggest "$rows" /var/cache/pbo)" "/b/fs/big/pbo-cache"

@@ -58,11 +58,14 @@ wants() { find /etc/systemd/system -path '*.wants/*' -name 'pbo*' 2>/dev/null | 
 state() { find /etc/pbo /var/lib/pbo /var/log/pbo /var/cache/pbo /run/lock/pbo /var/lock/pbo \
                /etc/systemd/system -printf '%p %y %m %s %T@\n' 2>/dev/null | sort; }
 
-# install DESCRIPTION LOG PACKAGE...: apt without a terminal (stdin closed)
+# install DESCRIPTION LOG PACKAGE...: apt without a terminal (stdin closed).
+# apt runs dpkg in a pty of its own (Dpkg::Use-Pty), so the maintainer
+# scripts' lines end in CR LF in the log: the CR is dropped.
 install_pkgs() {
-    local what="$1" log="$2"; shift 2
-    if apt-get install -y --no-install-recommends "$@" </dev/null >"$log" 2>&1; then ok "$what"
-    else bad "$what (apt exit $?)"; show "$log"; fi
+    local what="$1" log="$2" rc=0; shift 2
+    apt-get install -y --no-install-recommends "$@" </dev/null >"$log" 2>&1 || rc=$?
+    sed -i 's/\r$//' "$log"
+    if (( rc == 0 )); then ok "$what"; else bad "$what (apt exit $rc)"; show "$log"; fi
 }
 
 if [[ "$mode" == fresh ]]; then

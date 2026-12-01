@@ -438,6 +438,12 @@ as in 0.6.
   init`, and the timers by hand with `pbo timers enable`. Installing never
   enables a timer and never touches the integration, as before. The .deb's
   postinst no longer points a new host at `pbo setup`.
+- **The cache step leaves out a mount point that is a file.** A container's
+  /etc/hosts, /etc/hostname and /etc/resolv.conf are files bind mounted from
+  the host's disk, often the filesystem with the most free space: init (and
+  the 0.6 wizard) suggested `/etc/hosts/pbo-cache`, a directory that cannot be
+  made, and the repo check below it waited for restic, which retries such a
+  path for minutes, until it gave up (69). Found by the container test.
 - **README, RUNBOOK and SECURITY describe `pbo init`**: README's install
   section (both packages, what an installation does and does not do, upgrading)
   and quick start (the steps, a rerun, the answers path, the timers); RUNBOOK's
