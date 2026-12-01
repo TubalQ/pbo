@@ -56,6 +56,8 @@
 SRC="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 LIBDIR=/usr/local/lib/pbo
 SHAREDIR=/usr/local/share/pbo
+MANDIR=/usr/local/share/man
+COMPDIR=/usr/local/share/bash-completion/completions
 BIN=/usr/local/sbin/pbo
 CFGDIR=/etc/pbo
 UNITDIR=/etc/systemd/system
@@ -79,6 +81,8 @@ if [[ "${PBO_INSTALL_TEST:-0}" == 1 ]]; then
     LIBDIR="${PBO_INSTALL_LIBDIR:-$LIBDIR}"
     UNITDIR="${PBO_INSTALL_UNITDIR:-$UNITDIR}"
     SHAREDIR="${PBO_INSTALL_SHAREDIR:-$CFGDIR/no-share}"
+    MANDIR="${PBO_INSTALL_MANDIR:-$CFGDIR/no-man}"
+    COMPDIR="${PBO_INSTALL_COMPDIR:-$CFGDIR/no-completion}"
     BIN="${PBO_INSTALL_BIN:-$BIN}"
 fi
 PLUGIN_FILE="$PLUGIN_DIR/PboPlugin.pm"
@@ -470,6 +474,14 @@ inst_program_files() {
     # Backward-compat: keep the old name working (pbo was formerly 'lxc-offsite').
     ln -sf "$LIBDIR/pbo" "${BIN%/*}/lxc-offsite"
     echo "    ${BIN%/*}/lxc-offsite → $LIBDIR/pbo  (compat alias)"
+    # the manual pages (man/, generated) and the bash completion (bash-completion
+    # reads /usr/local/share/bash-completion/completions too)
+    install -d -m 0755 "$MANDIR/man8" "$MANDIR/man5" "$COMPDIR"
+    gzip -9n -c "$SRC/man/pbo.8" > "$MANDIR/man8/pbo.8.gz"
+    gzip -9n -c "$SRC/man/pbo.conf.5" > "$MANDIR/man5/pbo.conf.5.gz"
+    printf "complete -o default -C '%s _complete' pbo\n" "$BIN" > "$COMPDIR/pbo"
+    chmod 0644 "$MANDIR/man8/pbo.8.gz" "$MANDIR/man5/pbo.conf.5.gz" "$COMPDIR/pbo"
+    echo "    man pbo, man pbo.conf; bash completion: $COMPDIR/pbo"
 }
 
 inst_program() {
@@ -774,7 +786,8 @@ EOF
 Uninstall: first '$BIN integrate disable' (if the Proxmox integration is on: it
 removes the pbo storage and the hook line from $VZDUMP_CONF; a vzdump.conf
 naming a missing hook fails every backup on this node), then remove $LIBDIR,
-$BIN, units in $UNITDIR and $PLUGIN_FILE. Config/creds in $CFGDIR are kept.
+$BIN, units in $UNITDIR, $PLUGIN_FILE, $MANDIR/man8/pbo.8.gz,
+$MANDIR/man5/pbo.conf.5.gz and $COMPDIR/pbo. Config/creds in $CFGDIR are kept.
 EOF
 }
 

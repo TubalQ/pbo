@@ -111,6 +111,12 @@ Upgrading from 0.5: pbo 0.6 reads the config instead of running it, and refuses 
 config with shell code in it. Check yours first; the steps are in RUNBOOK,
 "Upgrading to 0.6".
 
+Both ways install the manual pages, `man pbo` (every command, its flags and the
+exit codes) and `man pbo.conf` (every config key, and the answer keys of `pbo
+init`), and bash completion for the commands, their flags, the config keys and
+their values, this node's guests and their snapshot times (`pbo restore 101
+<Tab>`).
+
 ## Quick start
 
 ```bash

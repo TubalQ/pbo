@@ -1,6 +1,6 @@
 [Unit]
 Description=pbo: scheduled integrity check (rotating deep read)
-Documentation=https://github.com/TubalQ/pbo
+Documentation=man:pbo(8) https://github.com/TubalQ/pbo
 After=network-online.target
 Wants=network-online.target
 

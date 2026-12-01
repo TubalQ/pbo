@@ -31,7 +31,7 @@ jobs:
           restic version
 
       - name: ShellCheck
-        run: shellcheck --severity=warning -x pbo install.sh lib/*.sh lib/vzdump-hook tests/*.sh tests/container/*.sh tests/mocks/* tests/integration/pve-storage.sh tests/integration/sftp.sh tests/integration/sftp-server.sh packaging/build-deb.sh
+        run: shellcheck --severity=warning -x pbo install.sh lib/*.sh lib/vzdump-hook tests/*.sh tests/container/*.sh tests/mocks/* tests/integration/pve-storage.sh tests/integration/sftp.sh tests/integration/sftp-server.sh packaging/build-deb.sh packaging/gen-man.sh
 
       - name: Syntax check
         run: |
@@ -125,6 +125,10 @@ jobs:
           if dpkg-deb --contents dist/pbo_*_all.deb | grep -E 'pbo-catalog|pbo-mount|PboPlugin|vzdump-hook'; then
             echo "the pbo package must not carry the integration files"; exit 1
           fi
+          # the manual pages and the bash completion are in the pbo package
+          dpkg-deb --contents dist/pbo_*_all.deb | grep -E '\./usr/share/man/man8/pbo\.8\.gz$' >/dev/null
+          dpkg-deb --contents dist/pbo_*_all.deb | grep -E '\./usr/share/man/man5/pbo\.conf\.5\.gz$' >/dev/null
+          dpkg-deb --contents dist/pbo_*_all.deb | grep -E '\./usr/share/bash-completion/completions/pbo$' >/dev/null
           # pbo-web is gone (since 0.5): no package, and pbo breaks an old one
           if ls dist/pbo-web_* 2>/dev/null; then echo "no pbo-web package any more"; exit 1; fi
           dpkg-deb -f dist/pbo_*_all.deb Breaks | grep -qx 'pbo-web'

@@ -223,6 +223,8 @@ out="$(S '
         [[ "$k" == INIT_* ]] && continue
         case "$k" in CFG_PLUGIN|DRK|DRT|FOO_BAR|RESTIC_PASSWORD|TEST_GUARD_KEYS|TEST_INIT_TTY) continue ;; esac
         [[ "$k" == MOCK_* || "$k" == PBO_INSTALL_* || "$k" == PBO_AUDIT_* ]] && continue
+        # tests/complete.sh (0.7.4): bash'"'"'s completion variables
+        case "$k" in COMP_LINE|COMP_POINT) continue ;; esac
         case "$k" in PBO_CONFIG|PBO_CONFIG_LOADED|PBO_CONFIG_SHARED_LOADED) continue ;; esac   # set by load_config, not keys
         _cs_env_switch "$k" && continue
         _cs_has "$k" || printf "%s " "$k"

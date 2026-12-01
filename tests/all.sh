@@ -51,7 +51,7 @@ if [[ -n "${HOME:-}" && -d "$HOME" && -w "$HOME" ]]; then
     rc_before="$(find "$rc_dir" -mindepth 1 -maxdepth 1 -printf '%f\n' 2>/dev/null | LC_ALL=C sort)"
 fi
 
-par_suites=(run restic init init_flow init_blocks timers_enable schedule ownership catalog ingest integrate install perl menu host appendonly verify policy retention notify metrics restoretest json jobs regressions perms config_write cachemove portability hardcode schedule_config docs names names_retention key_export)
+par_suites=(run restic init init_flow init_blocks timers_enable schedule ownership catalog ingest integrate install perl menu host appendonly verify policy retention notify metrics restoretest json jobs regressions perms config_write cachemove portability hardcode schedule_config docs names names_retention key_export complete)
 serial_suites=(config config_parse)   # time-budget assertions: run without other load
 jobs="${PBO_TEST_JOBS:-$(nproc 2>/dev/null || echo 2)}"
 [[ "$jobs" =~ ^[1-9][0-9]*$ ]] || jobs=2

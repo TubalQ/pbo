@@ -3,6 +3,36 @@
 Versions follow [semver](https://semver.org/). Until 1.0, a minor bump can change
 behaviour; the entry says so when it does.
 
+## 0.7.4 (unreleased)
+
+### Added
+
+- **Manual pages: `pbo(8)` and `pbo.conf(5)`**, generated from this tree by
+  the hidden, stateless `pbo _man 8|5` (lib/manpage.sh, run by
+  `packaging/gen-man.sh`): pbo(8) from the help text (the global flags,
+  every command with its synopsis and description, the exit codes) plus the
+  files and the environment; pbo.conf(5) from the config schema (every key
+  of a host and a janitor by section, with its type, default and
+  description, secret and per-node keys marked) and from init's table of
+  answer keys (the answers file, its rules, every `INIT_*` key). The pages
+  are ASCII, have no date or version (a release does not make them stale),
+  and are committed in `man/`; tests/complete.sh and CI fail when they
+  differ from what the tree generates, or when groff warns.
+- **Bash completion**, as Proxmox's own commands do it: `complete -o
+  default -C 'pbo _complete' pbo`. The hidden `pbo _complete` reads no
+  config, writes nothing and needs no privilege: the commands, subcommands
+  and flags come from the help text; config keys and the values of a bool or
+  enum key from the schema; vmids from this node's guest configs; snapshot
+  times (after `pbo restore <vmid>`) and archives from the catalogue (with the
+  Proxmox integration); job ids, storage ids, timer sets and integration
+  modes. A flag that takes a file gives no word, so bash offers file names.
+- The packages install `/usr/share/man/man8/pbo.8.gz`,
+  `/usr/share/man/man5/pbo.conf.5.gz` and
+  `/usr/share/bash-completion/completions/pbo`; install.sh the same below
+  `/usr/local/share`. The units have `Documentation=man:pbo(8)`. The
+  container test checks the files and runs the completion as root and as
+  nobody without a config.
+
 ## 0.7.3 (2026-12-01)
 
 ### Changed

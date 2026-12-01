@@ -84,6 +84,12 @@ if [[ "$mode" == fresh ]]; then
     check "the plugin is installed" test -f /usr/share/perl5/PVE/Storage/Custom/PboPlugin.pm
     check "the vzdump hook is executable" test -x /usr/lib/pbo/vzdump-hook
     check "the catalogue timer unit is installed" test -f /usr/lib/systemd/system/pbo-catalog.timer
+    check "the manual pages are installed (pbo(8), pbo.conf(5))" test -f /usr/share/man/man8/pbo.8.gz -a -f /usr/share/man/man5/pbo.conf.5.gz
+    check "the bash completion is installed" grep -qx "complete -o default -C '/usr/sbin/pbo _complete' pbo" /usr/share/bash-completion/completions/pbo
+    out="$(COMP_LINE='pbo con' COMP_POINT=7 /usr/sbin/pbo _complete pbo con pbo 2>&1)"
+    check "completion: 'pbo con' gives config" test "$out" = config
+    out="$(runuser -u nobody -- env COMP_LINE='pbo config set BACKUP_MODE ' COMP_POINT=27 /usr/sbin/pbo _complete pbo '' BACKUP_MODE 2>&1 | sort | tr '\n' ' ')"
+    check "completion as nobody, without a config: a key's values" test "$out" = "batch stream "
 
     before="$(state)"
     rc=0; /usr/sbin/pbo init --plan </dev/null >"$W/plan.log" 2>&1 || rc=$?

@@ -81,8 +81,12 @@ source "${SELF_DIR}/lib/report.sh"
 source "${SELF_DIR}/lib/init.sh"
 # shellcheck source=lib/key.sh
 source "${SELF_DIR}/lib/key.sh"
+# shellcheck source=lib/complete.sh
+source "${SELF_DIR}/lib/complete.sh"
+# shellcheck source=lib/manpage.sh
+source "${SELF_DIR}/lib/manpage.sh"
 
-readonly VERSION="0.7.3"
+readonly VERSION="0.7.4-dev"
 
 # ---------------------------------------------------------------------------
 # Global flags (before the subcommand). --json and --dry-run are global and
@@ -607,6 +611,10 @@ _pbo_stateless_exit() {
 # Main.
 # ---------------------------------------------------------------------------
 main() {
+    # `_complete` (bash's completion, lib/complete.sh) runs before anything
+    # else: its words are not pbo's flags, it reads no config and writes
+    # nothing, and it never fails (a non-zero exit would only print noise)
+    if [[ "${1:-}" == _complete ]]; then shift; _pbo_complete "$@" 2>/dev/null; exit 0; fi
     PBO_ORIG_ARGS=("$@")   # the janitor re-execs itself unprivileged with these
     parse_global_flags "$@"
     set -- "${REMAINING_ARGS[@]+"${REMAINING_ARGS[@]}"}"
@@ -623,6 +631,11 @@ main() {
     # generates etc/config.example with the second.
     if [[ "$PBO_COMMAND" == help || ( "$PBO_COMMAND" == config && "${1:-}" == template ) ]]; then
         _pbo_stateless "$@"; exit "$EX_OK"
+    fi
+    # `_man 8|5` (hidden; packaging/gen-man.sh): the manual pages from the help
+    # text and the schema, as stateless as help
+    if [[ "$PBO_COMMAND" == _man ]]; then
+        LOG_FILE='' AUDIT_FILE='' AUDIT_JSON='' PBO_NO_NOTIFY=1; _man_cmd "$@"; exit "$EX_OK"
     fi
     # `_post-install` (hidden: install.sh and the packages' postinst run it)
     # runs before load_config too: it must report a config pbo refuses instead

@@ -47,3 +47,5 @@
 
 # --- the timer schedules (SCHEDULE_* keys, drop-ins written by lib/timers.sh) ---------
 ^systemd/pbo[a-z-]*\.timer:[0-9:]+$                       OnCalendar= of the units: the schema defaults (tests/schedule_config.sh checks they agree); a custom schedule is a drop-in
+^install.sh:/usr/local/share/(man|bash-completion/completions)$   install.sh's layout for the manual pages and the bash completion (where man and bash-completion look for local files)
+^lib/manpage.sh:/usr/share/doc/pbo(/examples/config.example)?$   the .deb's documentation directory, named in the manual pages (Debian policy fixes it)
