@@ -3,6 +3,31 @@
 Versions follow [semver](https://semver.org/). Until 1.0, a minor bump can change
 behaviour; the entry says so when it does.
 
+## 0.7.3 (unreleased)
+
+### Tested
+
+- **pbo 0.7.2 on a fresh Proxmox VE 9.3.1 node** (a nested test node,
+  rolled back to a clean state before each run): both packages and
+  install.sh from zero without a terminal (the status block, no config, no
+  timer); `pbo init --plan`; `pbo init` from an answers file (a directory
+  target, the integration both registered at once, the default timers, the
+  DR export, a first backup through pbo.service) and from flags; the guide
+  rerun with Enter on a real terminal (config, storage.cfg, vzdump.conf,
+  timers and drop-ins byte for byte the same); `pbo restore`, a restore
+  through the pbo storage with the API the GUI uses, `pbo test-restore`
+  (the marker of the container each time); `pbo notify-test` delivered by
+  mail through Proxmox's built-in default matcher; `apt remove
+  pbo-pve-storage` refused while the storage is configured; the storage
+  edited and removed through the API (doctor names `pbo integrate
+  register`, which adds it again); the upgrade from 0.6.0 of a node set up
+  with it (config, DR key, storage.cfg, vzdump.conf, timers and drop-ins
+  byte for byte the same, the snapshots kept). Integrated mode: the first
+  backup as a Proxmox task (`pvesh create /nodes/<node>/vzdump` in a
+  transient unit), marked UNVERIFIED in 0.7.0, ends OK and pbo's hook
+  ingests the archive; doctor fails "no owner" until the backup job init
+  prints is created, then reports no problem.
+
 ## 0.7.2 (2026-12-01)
 
 ### Changed

@@ -1417,9 +1417,8 @@ _init_step_first_backup() {
         # until it ends (PVE::RESTEnvironment::fork_worker, Proxmox VE 9.3). A
         # transient unit (systemd-run, as `pbo job start` uses) lets init go
         # on at once; the task still shows in the GUI, and its output is in
-        # the unit's journal. The parameters and the return value are checked
-        # against the API schema of Proxmox VE 9.3 (`pvesh usage`).
-        # UNVERIFIED: not yet run on a real node.
+        # the unit's journal. Run on a Proxmox VE 9.3.1 node (pbo 0.7.2): the
+        # task ends OK and pbo's hook ingests the archive.
         local -a run=()
         if command -v systemd-run >/dev/null 2>&1; then
             run=(systemd-run --unit "pbo-first-backup-$g" --collect --quiet)
