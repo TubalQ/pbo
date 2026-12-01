@@ -3,7 +3,7 @@
 Versions follow [semver](https://semver.org/). Until 1.0, a minor bump can change
 behaviour; the entry says so when it does.
 
-## 0.7.0 (unreleased)
+## 0.7.0 (2026-12-01)
 
 `pbo init` is the one entry point of a setup: on a terminal it walks through
 every step in one order (the target, the DR key, the cache, the repos, guests,
