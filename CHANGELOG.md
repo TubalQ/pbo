@@ -3,6 +3,24 @@
 Versions follow [semver](https://semver.org/). Until 1.0, a minor bump can change
 behaviour; the entry says so when it does.
 
+## 0.7.2 (unreleased)
+
+### Changed
+
+- **The storage plugin is tested with pve-container 6.1.29** (Proxmox VE
+  9.3.1, libpve-storage-perl 9.1.26, qemu-server 9.2.24 as before): the
+  plugin's `%TESTED` and `INTEG_TESTED` say so, after
+  `tests/integration/pve-storage.sh --load-only` and `--full` on such a
+  host. doctor and the task log no longer warn about a newer pve-container
+  there.
+
+### Fixed
+
+- **`pbo integrate prepare` named `pbo integrate register` as the next
+  step also when the storage was in storage.cfg already** (a node set up
+  before 0.7, or one registered before). It now says that nothing more is to
+  add, and that register only brings the storage in line if it differs.
+
 ## 0.7.1 (2026-12-01)
 
 ### Tested

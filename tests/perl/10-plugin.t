@@ -245,7 +245,7 @@ spew($dpkg, join("\n",
     "Package: pve-manager\nStatus: install ok installed\nVersion: 9.3.1\n",
     "Package: libpve-storage-perl\nStatus: install ok installed\nVersion: 9.1.26\n",
     "Package: qemu-server\nStatus: install ok installed\nVersion: 9.2.24\n",
-    "Package: pve-container\nStatus: install ok installed\nVersion: 6.1.28\n",
+    "Package: pve-container\nStatus: install ok installed\nVersion: 6.1.29\n",
     "Package: unrelated\nStatus: install ok installed\nVersion: 99\n"));
 $PVE::Storage::Custom::PboPlugin::DPKG_STATUS = $dpkg;
 $PVE::Storage::Custom::PboPlugin::DRIFT_STAMP = "$tmp/plugin-version-drift";

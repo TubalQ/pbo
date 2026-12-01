@@ -70,7 +70,7 @@ readonly INTEG_MIN_PVE_MANAGER=9.2.29
 readonly INTEG_MIN_LIBPVE_STORAGE=9.1.18
 # The set the plugin was tested with: keep in sync with %TESTED in
 # pve-plugin/PboPlugin.pm (tests/integrate.sh compares them).
-readonly INTEG_TESTED="pve-manager=9.3.1 libpve-storage-perl=9.1.26 qemu-server=9.2.24 pve-container=6.1.28"
+readonly INTEG_TESTED="pve-manager=9.3.1 libpve-storage-perl=9.1.26 qemu-server=9.2.24 pve-container=6.1.29"
 readonly INTEG_PACKAGES="pve-manager libpve-storage-perl qemu-server pve-container"
 readonly INTEG_HOOK_MARKER="# pbo: added by 'pbo integrate enable' (remove with 'pbo integrate disable')"
 readonly PBO_CATALOG_TIMER=pbo-catalog.timer
@@ -1290,7 +1290,14 @@ _integ_result() {
     [[ -z "$INTEG_GUI_TEXT" ]] || printf '%s\n' "$INTEG_GUI_TEXT"
     [[ -z "$INTEG_JOB_TEXT" ]] || printf '%s\n' "$INTEG_JOB_TEXT"
     if [[ "$action" == prepare ]]; then
-        printf "Next: 'pbo integrate register' adds storage '%s' to PVE ('pbo integrate register --gui' prints how to add it in the GUI instead).\n" "$(_pve_storage_id)"
+        local sid; sid="$(_pve_storage_id)"
+        # a pbo storage of that id in storage.cfg already (a node set up
+        # before 0.7, or registered before): nothing to add
+        if jq -e '.present and .type == "pbo"' >/dev/null 2>&1 <<<"$(_integ_storage_json "$sid")"; then
+            printf "Storage '%s' is in storage.cfg already: nothing more to add ('pbo integrate status' shows it; 'pbo integrate register' only brings it in line if it differs).\n" "$sid"
+        else
+            printf "Next: 'pbo integrate register' adds storage '%s' to PVE ('pbo integrate register --gui' prints how to add it in the GUI instead).\n" "$sid"
+        fi
     fi
 }
 

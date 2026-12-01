@@ -497,6 +497,11 @@ MOCK_PVESM_HOOK="$RUN/addhook" PJ integrate register --yes
 has "register: storage added, mode set (JSON of enable's shape)" '.ok and .action == "register" and .mode == "both" and .gui == false and any(.steps[]; test("^run: pvesm add pbo pbo --content backup --nodes pve1 --path .+/cache/spool$")) and .backup_job.storage == "pbo"'
 grep -qx 'at pvesm add: hook-line=yes stamp=yes mode=' "$MOCK_LOG" && [[ "$(mode_in_cfg)" == both ]] && grep -q '^pbo: pbo$' "$RUN/storage.cfg" \
     && ok "register: pvesm add with the stamp in place, PBO_INTEGRATION after it" || bad "register: $(grep 'at pvesm' "$MOCK_LOG") $(mode_in_cfg)"
+# prepare on a node whose storage is there already (set up before 0.7, or
+# registered): no "Next: register adds it"
+P integrate prepare both --yes </dev/null
+[[ $rc == 0 && "$out" == *"Storage 'pbo' is in storage.cfg already: nothing more to add"* && "$out" != *"Next: 'pbo integrate register' adds"* ]] \
+    && ok "prepare with the storage in storage.cfg already: says nothing more is to add, no register hint" || bad "prepare present: rc=$rc $out"
 P integrate disable --yes
 
 # register --gui: storage.cfg untouched, the GUI path and the job printed, the
