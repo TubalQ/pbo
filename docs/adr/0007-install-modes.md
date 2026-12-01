@@ -2,7 +2,9 @@
 
 - **Status:** Accepted 2026-11-23. Built in 0.5 (pre-release 0.5.0-rc1); first released in 0.6.0.
   Amended 2026-11-24: pbo-web is gone
-  ([ADR 0008](0008-remove-web-ui.md)), see the end.
+  ([ADR 0008](0008-remove-web-ui.md)), see the end. Amended in 0.7.0: install.sh
+  asks no mode, and `enable` is prepare, then register
+  ([ADR 0010](0010-init-entry-point-and-timers.md)), see the end.
 - **Decision:** The Proxmox integration from [ADR 0006](0006-pve-native-storage.md)
   is optional. Each host picks one of three modes, `standalone`, `both` or
   `integrated`, in the config key `PBO_INTEGRATION`. The default is `standalone`,
@@ -217,3 +219,26 @@ less.
 loses its two `pbo-web` rows: `pbo` alone is standalone, `pbo` +
 `pbo-pve-storage` can run all three modes. Where this ADR names pbo-web as the
 isolated restore path, read `pbo restore`.
+
+## Amendment 0.7.0: no mode prompt, enable in two steps
+
+[ADR 0010](0010-init-entry-point-and-timers.md) makes `pbo init` the one place where
+the mode is chosen. Two parts of this ADR change with it:
+
+- **install.sh asks nothing.** The mode is taken from `--integration`, else the
+  existing config value, else `standalone`; the prompt on a terminal is gone.
+  `--integration` decides which files go in; init's integration step (or `pbo
+  integrate`) switches the mode.
+- **enable is prepare, then register**, and the hook line now comes before the
+  storage. `pbo integrate prepare [both|integrated] [--catalog-only]`: the
+  preflight, the catalogue refresh, the spool and staging, the hook line in
+  vzdump.conf, the catalogue timer and, last, a readiness stamp
+  (`STATE_DIR/pve-ready.<storage id>`, 0600: the node, the storage id, the mode and
+  the paths). `pbo integrate register [--gui]`: `pvesm add` (or `pvesm set` for a
+  storage that is there; `--gui` prints the values to enter in the GUI instead),
+  then `PBO_INTEGRATION=<mode>`, still last. `enable` runs both after one preflight
+  and one question. The storage plugin can check the stamp before a node adds the
+  storage, and `pvesm add` (the same API the GUI uses) passes that check for pbo's
+  own enable. If a step fails the mode is still unchanged, and the message names
+  what is in place and how to go on or take it back. `disable` keeps its order and
+  removes the stamp right after it sets the mode.

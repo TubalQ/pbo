@@ -82,10 +82,13 @@ as in 0.6.
     guest as a Proxmox task, no by default, through `pvesh create
     /nodes/<node>/vzdump --vmid <id> --storage <id> --mode <the guest's mode:
     stop for a fuse container, VZDUMP_STOP_VMIDS or the tag pbo-stop, else
-    VZDUMP_MODE> --compress 0` (it returns at once with the task's UPID); the
-    guest offered is the first one of BACKUP_ORDER's set that is not tagged
-    pbo-skip. UNVERIFIED: this call is checked on a test node before 0.7.0 is
-    released.
+    VZDUMP_MODE> --compress 0`, started in a transient unit (`systemd-run
+    --unit pbo-first-backup-<vmid> --collect`): pvesh runs a task in the
+    foreground and waits for it to end, so init goes on at once and the task's
+    log is in the GUI and in that unit's journal. The guest offered is the
+    first one of BACKUP_ORDER's set that is not tagged pbo-skip. The call's
+    parameters and its return value are checked against the API schema of
+    Proxmox VE 9.3; UNVERIFIED: it has not yet run on a real node.
   - **The check**: once the steps up to the timers ran without a stop, init
     writes `STATE_DIR/init_completed_at` on a first setup, or on a rerun that
     finishes a first setup which stopped before (its marker
@@ -329,6 +332,20 @@ as in 0.6.
   storage, so that the next register would give the storage a path or take
   it away. `integrate status` shows the stamp (`ready`, `stale_stamps` in
   its JSON), and the prepare it names keeps the mode and catalogue only.
+- **ADR 0010**: `pbo init` as the one entry point, and the rule that only init
+  and the operator (`pbo timers enable|disable`) turn timers on or off. ADR 0007
+  is amended (no mode prompt in install.sh; enable is prepare, then register).
+- **A lifecycle test of the packages in a Debian trixie container** (CI, the
+  deb job; tests/container/deb-lifecycle.sh): both packages on a fresh image
+  without a terminal (the status block says "Not configured" and names `pbo
+  init`, no live config, no timer enabled, no CACHE_DIR made, `pbo init --plan`
+  exits 0 and writes nothing, `pbo setup` without answers is refused with 64),
+  and the upgrade from the 0.6.0 packages (their sha256 pinned) with a config
+  0.6.0 wrote: the config byte for byte the same, no timer enabled, "Next: pbo
+  doctor", the new pbo reads the config, and `pbo --json init` without a DR key
+  gives 0.6's answer (78, one object). Proxmox VE is not in the image: its two
+  packages are empty stand-ins with the version numbers pbo-pve-storage depends
+  on, so the test covers pbo's packaging, not Proxmox.
 - **A cache move keeps the readiness stamp in step**: `pbo config set
   CACHE_DIR` rewrites this node's stamp with the new spool and staging
   (mode and catalogue-only kept) before it repoints the storage, also on a
@@ -421,6 +438,14 @@ as in 0.6.
   init`, and the timers by hand with `pbo timers enable`. Installing never
   enables a timer and never touches the integration, as before. The .deb's
   postinst no longer points a new host at `pbo setup`.
+- **README, RUNBOOK and SECURITY describe `pbo init`**: README's install
+  section (both packages, what an installation does and does not do, upgrading)
+  and quick start (the steps, a rerun, the answers path, the timers); RUNBOOK's
+  installing (also on a host that replaces a lost one), a new "The first hour"
+  (doctor's grace period, the DR export off the host, following the first
+  backup, an alert test, a first restore test, the schedule), "Running pbo init
+  again" and "Upgrading to 0.7"; SECURITY's answers-file rules and the DR
+  export. The timer examples use `pbo timers enable`.
 - Texts that named `pbo setup` as the way to set up (the permission check,
   `pbo key export`, `pbo integrate`, the generated example config) name `pbo
   init`.

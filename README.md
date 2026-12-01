@@ -60,7 +60,7 @@ host name, URL, path or secret), for a bug report.
 | restic | CI pins one release (see `.github/workflows/ci.yml`); the suites use real local repositories. | Versions between `RESTIC_MIN` (0.14.0) and the pinned one: the minimum comes from the features pbo uses (ADR 0009, "Portability"), not from a test run. |
 | Install layouts | Both: install.sh (`/usr/local/lib/pbo`) and the .deb (`/usr/lib/pbo`); every systemd unit is checked in each layout. | Other prefixes. |
 | CACHE_DIR filesystem | ext4-like filesystems with POSIX ACLs, a filesystem without ACL support (mocked), the ACL mask, an unprivileged CT's mapped root passing the parents (as root). | ZFS with `acltype=posixacl`, btrfs and xfs on real hardware; NFS and CIFS (a cache move refuses them unless `--force`; a cache that is already there, or an empty one set with `config set`, is not checked, and ACLs and renames there are untested). |
-| Backends | Local directory repositories (real restic). `tests/integration/pve.sh` runs backup, restore and prune on a PVE host and, with a janitor, the append-only path against a real rest-server. `RESTIC_ENV_FILE` is checked to reach restic and nothing else. | SFTP servers (the wizard's ssh command, its parsing back and the host key pinning are tested against mocks, a transfer is not), S3, B2, Azure, GCS, rclone and the other restic backends against real services. |
+| Backends | Local directory repositories (real restic). `tests/integration/pve.sh` runs backup, restore and prune on a PVE host and, with a janitor, the append-only path against a real rest-server. `RESTIC_ENV_FILE` is checked to reach restic and nothing else. | SFTP servers (the ssh command `pbo init` writes, its parsing back and the host key pinning are tested against mocks, a transfer is not), S3, B2, Azure, GCS, rclone and the other restic backends against real services. |
 | Guests | Containers, privileged and unprivileged, with and without fuse: backup, restore to a new vmid, the restore test that boots an isolated copy, and through the storage plugin the Proxmox GUI restore and Show Configuration (`tests/integration/pve.sh`, `pve-storage.sh --full`). VMs (QEMU): `tests/integration/pve.sh` backs up a throwaway VM (`.vma`), restores it to a new vmid and checks a marker on its disk. | A restored VM booted in the restore test: it proves the VM answers only when the QEMU guest agent is set up in it, otherwise only that it started. GUI restore and Show Configuration of a `.vma` through the plugin (checked against the Proxmox VE source, not run). A VM on another cluster node. |
 | Clusters | Which node backs up which guest, from mocked cluster views; the cluster-shared config (`/etc/pve/pbo/config`); per-node storage ids, `pbo integrate` and job ownership with a mocked member list of one and three nodes. | A real multi-node cluster. |
 | Time zones | Archive names, the catalogue's times and the timers' next run under UTC, +05:30 and -03:00; retention, which restic plans by the local day each snapshot recorded, with snapshots taken in each of those zones. | Daylight-saving transitions. |
@@ -68,25 +68,44 @@ host name, URL, path or secret), for a bug report.
 
 ## Install
 
+Two ways in, one end: the installation copies files and sets nothing up. It finishes
+with a short status block (the version, "Not configured.", which timers run, "Next:
+pbo init"), enables no timer and leaves the Proxmox integration alone. `pbo init` does
+the setup.
+
+The packages of a [release](https://github.com/TubalQ/pbo/releases) (built by CI,
+`packaging/build-deb.sh` builds the same locally):
+
+```bash
+apt install ./pbo_<version>_all.deb               # pulls restic, jq, zstd, ...
+apt install ./pbo-pve-storage_<version>_all.deb   # optional: the Proxmox integration
+pbo init
+```
+
+`pbo` installs to `/usr/lib/pbo` and is all a standalone host needs.
+`pbo-pve-storage` adds the Proxmox integration: the storage plugin (the storage type
+`pbo`, see [Proxmox GUI](#proxmox-gui)), the vzdump hook and the catalogue units.
+Installing it changes nothing in storage.cfg or vzdump.conf; `pbo init` offers the
+integration once it is there. Purge leaves `/etc/pbo` alone (the DR key lives there).
+Releases are signed tags; see `CHANGELOG.md`.
+
+Or from a clone:
+
 ```bash
 git clone https://github.com/TubalQ/pbo
 cd pbo
-sudo ./install.sh
+sudo ./install.sh                         # standalone; --integration both also installs the integration's files
 ```
 
-Goes into `/usr/local` and offers to run setup. It leaves the timer off, so it won't
-start a nightly job you didn't ask for.
+It goes into `/usr/local`, asks nothing, and on a terminal ends with "Run pbo init now?
+[Y/n]".
 
-Or use the package from a [release](https://github.com/TubalQ/pbo/releases) (built by
-CI, `packaging/build-deb.sh` builds the same locally):
-
-```bash
-apt install ./pbo_<version>_all.deb    # pulls restic, jq, zstd, ...
-pbo setup
-```
-
-It installs to `/usr/lib/pbo`, ships the timers disabled, and leaves `/etc/pbo` alone
-on purge (the DR key lives there). Releases are signed tags; see `CHANGELOG.md`.
+Upgrading changes the program files only, by either way: the config, the timers and
+the integration stay as they are, and a configured host needs no `pbo init` after it
+(its status block says "Next: pbo doctor"). From 0.6, one thing changes for scripts:
+`pbo setup` no longer reads answers piped to it (they would land on the wrong
+questions, the order changed); it refuses (64) and names `pbo init --answers FILE
+--yes`, described below.
 
 Upgrading from 0.5: pbo 0.6 reads the config instead of running it, and refuses a
 config with shell code in it. Check yours first; the steps are in RUNBOOK,
@@ -95,70 +114,119 @@ config with shell code in it. Check yours first; the steps are in RUNBOOK,
 ## Quick start
 
 ```bash
-pbo setup     # everything, in one pass
+pbo init          # the whole setup, step by step; safe to run again
+pbo init --plan   # what each step would do; writes nothing
 ```
 
-`setup` is a single guided pass that gets you from a clean clone to running backups:
+`pbo init` on a terminal walks through one setup, in this order:
 
-- **Cache.** It lists the local filesystems with their free space, suggests the one
-  with the most (`<mount>/pbo-cache`; the default on a first setup, a hint after
-  that), and warns when the root filesystem is smaller than 1.5 times your largest
-  guest (all its disks). The directory is set with `pbo config set CACHE_DIR`, so a
-  cache that already holds data is moved, after you have seen the plan.
-- **Offsite target**, by type:
-  - an **SFTP server**, any host (IPv6 too), port, user and key: the repo is
-    `sftp:<user>@<host>:<path>`. It generates an SSH key if you don't have one, shows
-    how to install it on the server, pins the server's host key and tests the
-    connection before it writes anything. The ssh command (`RESTIC_SFTP_COMMAND`) is
-    written only when the port, the key, the pinned host key, options of your own
-    (a `ProxyJump`, kept) or a host key ssh has not seen yet needs it. A
-    Storage Box is recognised by its host name (port 23, the account as the user,
-    and whether the box takes snapshots);
-  - a **rest-server** (URL, user, a password file, append-only or not);
-  - a **local or mounted directory**;
-  - **another restic backend** (`s3:`, `b2:`, `azure:`, `gs:`, `swift:`, `rclone:`):
-    you give the repository string, it names the variables that backend reads and
-    writes them to `RESTIC_ENV_FILE` (0600; read without echo, never shown).
-- the **DR key**: it never overwrites an existing one, and it checks the target
-  first. A repo that is already there (another node made it, or you restore after
-  a loss) gets no new key: the wizard asks for that repo's key (a file, the menu's
-  export, or typed without echo) and keeps it only once it opens the repo. Then the backup mode, retention,
-  ntfy, the repo itself (`pbo init`), the guests to back up, the Proxmox integration,
-  the **schedule** (`SCHEDULE_*`, with their timer drop-ins) and the four timers
-  (nightly backup, weekly prune, weekly verify slice, weekly restore test);
-- last, `pbo doctor --fix` (the permission table) and the doctor report.
+1. **Preflight** (read only): root, Proxmox VE and the node, the versions, the config,
+   repos, DR key and mode, and whether this is a first setup or a rerun ("nothing
+   changes unless you say so").
+2. **Offsite target**, by type:
+   - an **SFTP server**, any host (IPv6 too), port, user and key: the repo is
+     `sftp:<user>@<host>:<path>`. It generates an SSH key if you don't have one, shows
+     how to install it on the server, pins the server's host key and tests the
+     connection before it writes anything; a login that fails stops init there (exit
+     69: fix the server side and run `pbo init` again). The ssh command
+     (`RESTIC_SFTP_COMMAND`) is written only when the port, the key, the pinned host
+     key, options of your own (a `ProxyJump`, kept) or a host key ssh has not seen yet
+     needs it. A Storage Box is recognised by its host name (port 23, the account as
+     the user, and whether the box takes snapshots);
+   - a **rest-server** (URL, user, a password file, append-only or not);
+   - a **local or mounted directory**;
+   - **another restic backend** (`s3:`, `b2:`, `azure:`, `gs:`, `swift:`, `rclone:`):
+     you give the repository string, it names the variables that backend reads and
+     writes them to `RESTIC_ENV_FILE` (0600; read without echo, never shown).
+3. **DR key**: it never overwrites an existing one, and it checks the target first. A
+   repo that is already there (another node made it, or you restore after a loss)
+   gets no new key: init asks for that repo's key (a file, the export of `pbo key
+   export`, or typed without echo) and keeps it only once it opens the repo (78
+   otherwise).
+4. **Cache**: it lists the local filesystems with their free space, suggests the one
+   with the most (`<mount>/pbo-cache`; the default on a first setup, a hint after
+   that), and warns when the root filesystem is smaller than 1.5 times your largest
+   guest (all its disks). The directory is set with `pbo config set CACHE_DIR`, so a
+   cache that already holds data is moved, after you have seen the plan.
+5. **Repos**: creates or checks them (`pbo init --repos-only`).
+6. **Guests**: `auto` or a list (skipped in integrated mode, where the Proxmox backup
+   jobs choose).
+7. **Backup mode, retention and ntfy**, behind one "Adjust ...? [y/N]": Enter skips all
+   three and changes nothing.
+8. **Proxmox integration**, when `pbo-pve-storage` (or `install.sh --integration`)
+   put the plugin there: both by default on a first setup, the mode in use on a
+   rerun. It goes in two steps: the node is made ready (`pbo integrate prepare`,
+   after you have seen its dry run), then the storage is added, now (`pbo integrate
+   register`, which runs `pvesm add`) or by you in the GUI (`--gui` prints what to
+   enter). Either prints the Proxmox backup job to create. pbo never creates
+   backup jobs itself.
+9. **Notifications** (read only): whether the notification templates are in place,
+   and which matchers of this node's notifications.cfg a pbo warning or error
+   reaches, with their targets, or that none does. It never writes
+   notifications.cfg.
+10. **Schedule and timers**, through `pbo timers enable`: on a first setup the
+    default set (pbo.timer, pbo-prune.timer, pbo-verify.timer; pbo.timer in
+    integrated mode too, it runs the ingest sweep and the catalogue refresh) with
+    yes as the default; pbo-test-restore.timer is a question of its own with no as
+    the default, because it boots a copy of a guest. On a rerun every timer stays as
+    it is unless you say otherwise.
+11. **Export the DR key** (`pbo key export`): show it, or write it to a file
+    (`/root/pbo-dr-key-<node>.txt` suggested). Don't skip this: it is the only thing
+    that can decrypt the offsite data. Store it off the host.
+12. **First backup**, yes by default on a first setup: standalone and both start
+    pbo.service in the background (`journalctl -fu pbo.service`, `pbo status` to
+    follow it); integrated mode offers one guest as a Proxmox task (no by default).
+13. **Check**: `pbo doctor --fix` and a summary (the target, masked, the cache, where
+    the key lives, the guests, the mode, each timer and its next run, the commands of
+    a first restore). Until pbo.timer's first scheduled run after a first setup (plus
+    12 hours; a fixed window in integrated mode) doctor reports a guest without a
+    snapshot as a warning, not a failure.
 
 Run it again whenever you want to change something: every question offers the current
-setting and Enter keeps it, a configured offsite repo is shown and kept unless you
-choose to change it, and an answer that keeps a setting writes nothing. Numbers,
-choices and schedules are checked against the config schema and asked again until
-they are valid. All changes go through `pbo config set`. Answers piped to it that run
-short stop it at the first question left (exit 64): nothing after that question
-changes, no default is taken for it. It says "Setup complete" and exits 0 only when
-every step worked; otherwise it names what failed (the repo init, the Proxmox
-integration, a doctor that found problems) and exits with that status. Right after a
-first setup doctor counts every guest without a snapshot yet as a problem (69).
-`pbo --dry-run init` shows what `pbo init` would create, from a read-only check of
-each repo, and writes nothing.
+setting and Enter keeps it, a configured offsite repo is kept unless you choose to
+change it, and an answer that keeps a setting writes nothing. Enter all the way
+through leaves the config, storage.cfg, vzdump.conf and the timers as they were.
+Numbers, choices and schedules are checked against the config schema and asked again
+until they are valid; all changes go through `pbo config set`. The end of the input
+stops init at that question (exit 64). It says "Setup complete" and exits 0 only when
+every step worked; otherwise it names what failed and exits with the first failure's
+status (64 usage or short input, 69 target unreachable or a doctor FAIL, 75 locked or
+a cache move running, 78 config, key or permission error). One init runs at a time.
 
 The one thing it can't do for you is get the public key onto an SFTP server — it prints
 the key and the exact command, you run that once, and the connection test confirms it
 took.
 
-Afterwards, export the DR key somewhere safe (`pbo key export --to FILE`, or `pbo menu`
-→ Export DR key). Don't skip that: it's the only thing that can decrypt the offsite data.
-
-If you'd rather enable the schedule by hand instead of from the wizard:
+**Without a terminal** (provisioning, a second node), the same steps take their
+answers from a file of `KEY=value` lines, flags, or the defaults, and secrets only by
+path:
 
 ```bash
-systemctl enable --now pbo.timer               # backups, 05:00 daily (SCHEDULE_BACKUP)
-systemctl enable --now pbo-prune.timer         # prune, Sunday 06:30 (SCHEDULE_PRUNE)
-systemctl enable --now pbo-verify.timer        # verify slice, Wednesday 10:00 (SCHEDULE_VERIFY)
-systemctl enable --now pbo-test-restore.timer  # restore test, Saturday 10:00 (SCHEDULE_TEST_RESTORE)
+pbo init --answers /root/pbo-answers --plan    # each decision, its answer and where it comes from
+pbo init --answers /root/pbo-answers --yes
+pbo init --set RESTIC_OFFSITE_REPO=/mnt/backup/pbo --password-file /root/pbo-dr-key.txt --yes
 ```
 
-The times are config keys (`pbo config set SCHEDULE_BACKUP ...`, see RUNBOOK,
-"Changing the schedule"); the unit files keep the defaults.
+The keys are the config keys init sets plus a few `INIT_*` names for its own questions
+(`INIT_TIMERS`, `INIT_FIRST_BACKUP`, ...); `pbo init --plan` lists the ones it would
+ask. The file must belong to root, be closed to others and to group writes (no
+`mode & 027`) and lie outside `/etc/pbo`. Without `--yes` init prints the plan and exits 64. `pbo init` with no
+terminal and no answers (or with `--json`, as `pbo job start init` runs it) only
+creates or checks the repos, as in 0.6.
+
+To turn timers on or off later:
+
+```bash
+pbo timers enable default        # pbo.timer, pbo-prune.timer, pbo-verify.timer
+pbo timers enable test-restore   # the weekly restore test (boots a copy of a guest)
+pbo timers disable test-restore
+```
+
+The times are config keys (`SCHEDULE_BACKUP`, 05:00 daily; `SCHEDULE_PRUNE`, Sunday
+06:30; `SCHEDULE_VERIFY`, Wednesday 10:00; `SCHEDULE_TEST_RESTORE`, Saturday 10:00;
+see RUNBOOK, "Changing the schedule"); the unit files keep the defaults.
+Why init works this way, and why nothing else turns a timer on: [ADR
+0010](docs/adr/0010-init-entry-point-and-timers.md).
 
 Then `pbo doctor` any time to check the repo is reachable, the timer is on, the
 DR key is 0600, the last integrity check passed, the config has no unknown keys, and
@@ -264,7 +332,7 @@ pack is read about once a quarter. A failed slice is read again next time. `doct
 shows when the last verify ran and fails if it failed.
 
 ```bash
-systemctl enable --now pbo-verify.timer   # Wed 10:00
+pbo timers enable verify   # Wed 10:00 (pbo init enables it on a first setup)
 ```
 
 On a janitor the same runs daily against local disk (`VERIFY_ROTATE=30`).
@@ -285,7 +353,7 @@ one per run), then never-tested guests, then the one tested longest ago. With on
 once a quarter.
 
 ```bash
-systemctl enable --now pbo-test-restore.timer   # Sat 10:00
+pbo timers enable test-restore                 # Sat 10:00, off unless you enable it
 pbo restore-report                             # the evidence, last 90 days
 pbo --json restore-report --days 365
 ```
@@ -314,9 +382,8 @@ own guests into the same repo, the same way Proxmox's own backup jobs work. No
 coordinator, no node reaching across to another over SSH.
 
 ```bash
-sudo ./install.sh
-pbo setup                            # same repo, same password
-systemctl enable --now pbo.timer
+sudo ./install.sh                    # or the packages
+pbo init                             # the same target: the repo is there, so init asks for its key
 ```
 
 With `BACKUP_ORDER=auto` each node works out its own guests. Move a guest to another
@@ -632,7 +699,7 @@ sudo ./install.sh --janitor --user restic   # no PVE needed
 # edit /etc/pbo/config: RESTIC_OFFSITE_REPO=/srv/restic/<user>/<repo>
 # repo password in /etc/pbo/restic-pass, owned by restic, 0400
 runuser -u restic -- pbo doctor
-systemctl enable --now pbo-janitor.timer    # daily: prune, verify, doctor
+pbo timers enable default                   # pbo-janitor.timer, daily: prune, verify, doctor; runs as JANITOR_USER
 ```
 
 On the host, in `/etc/pbo/config`:
@@ -748,7 +815,7 @@ pbo --dry-run config set CACHE_DIR /srv/pbo-cache   # every check and every step
 pbo config set CACHE_DIR /srv/pbo-cache --yes
 ```
 
-`pbo setup` does the same from its cache step: it shows the dry run, offers
+`pbo init` does the same from its cache step: it shows the dry run, offers
 `--fix-parents` when the plan needs it, and runs the change on a yes.
 
 An empty cache (a new install) is simply created where you say, with its permissions.

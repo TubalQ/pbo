@@ -52,7 +52,7 @@ mkdir -p "$RUN"/{bin,tree,etc,w,pve,home/.ssh,keys,ans,exp,units,sysd,plugin,non
 chmod 0700 "$RUN/ans" "$RUN/exp" "$RUN/etc" "$RUN/home" "$RUN/home/.ssh"
 W="$RUN/w"
 real_ssh="$(command -v ssh 2>/dev/null)"; real_getent="$(command -v getent 2>/dev/null)"
-for m in systemctl pvesh pvesm pct qm vzdump dpkg-query pveum ssh getent; do install -m 0755 "tests/mocks/$m" "$RUN/bin/"; done
+for m in systemctl systemd-run pvesh pvesm pct qm vzdump dpkg-query pveum ssh getent; do install -m 0755 "tests/mocks/$m" "$RUN/bin/"; done
 # findmnt: the mount table of the test (the cache step lists the filesystems)
 printf '%s\n' '#!/usr/bin/env bash' '[ -n "${MOCK_LOG:-}" ] && echo "findmnt $*" >> "$MOCK_LOG"' \
     'types="" cols=""; while [ $# -gt 0 ]; do case "$1" in -t) types="$2"; shift 2 ;; -o) cols="$2"; shift 2 ;; *) shift ;; esac; done' \
@@ -443,8 +443,8 @@ out="$(TEST_GUARD_NO_WRITE=1 "$BIN" init --plan </dev/null 2>&1)"; rc=$?
 noguard && [[ -z "$(find "$W" -mindepth 1 -print -quit)" && -z "$(changing)" && -z "$(ls -A "$RUN/sysd")" && "$(sums)" == "$s0" ]] || res+="both wrote: $(changing); "
 : > "$MOCK_LOG"
 out="$(TEST_GUARD_NO_WRITE=1 "$BIN" init --plan --set INIT_INTEGRATION=integrated --set INIT_FIRST_BACKUP=y --set INIT_FIRST_BACKUP_GUEST=101 </dev/null 2>&1)"; rc=$?
-[[ $rc == 0 && "$out" == *'$ pvesh create /nodes/pve1/vzdump --vmid 101 --storage pbo --mode snapshot --compress 0'* ]] || res+="integrated: rc=$rc $(grep -A4 '^  first-backup' <<<"$out"); "
-noguard && [[ -z "$(find "$W" -mindepth 1 -print -quit)" && -z "$(changing)" && -z "$(ls -A "$RUN/sysd")" && "$(sums)" == "$s0" ]] && ! grep -q '^pvesh create' "$MOCK_LOG" \
+[[ $rc == 0 && "$out" == *'$ systemd-run --unit pbo-first-backup-101 --collect --quiet pvesh create /nodes/pve1/vzdump --vmid 101 --storage pbo --mode snapshot --compress 0'* ]] || res+="integrated: rc=$rc $(grep -A4 '^  first-backup' <<<"$out"); "
+noguard && [[ -z "$(find "$W" -mindepth 1 -print -quit)" && -z "$(changing)" && -z "$(ls -A "$RUN/sysd")" && "$(sums)" == "$s0" ]] && ! grep -qE '^(pvesh create|systemd-run)' "$MOCK_LOG" \
     || res+="integrated wrote: $(changing); "
 [[ -z "$res" ]] && ok "plan with the storage plugin: the integration step (prepare and register both) and an integrated first backup (pvesh create .../vzdump) listed with their commands, none run, nothing written" \
     || bad "plan integration: $res"
@@ -700,9 +700,11 @@ out="$("$BIN" init --set INIT_TARGET_TYPE=dir --set "RESTIC_OFFSITE_REPO=$W/offs
 [[ "$(rdc PBO_INTEGRATION)" == integrated ]] && grep -q '^pvesm add pbo pbo ' "$MOCK_LOG" && grep -q '^pbo: pbo' "$RUN/pve/storage.cfg" \
    && grep -qx 'systemctl enable --now pbo.timer' "$MOCK_LOG" && ! grep -q 'pbo-test-restore' <(changing) \
    && grep -qx 'pvesh create /nodes/pve1/vzdump --vmid 101 --storage pbo --mode stop --compress 0' "$MOCK_LOG" && ! grep -q 'start --no-block pbo.service' "$MOCK_LOG" \
+   && grep -qx 'systemd-run --unit pbo-first-backup-101 --collect --quiet pvesh create /nodes/pve1/vzdump --vmid 101 --storage pbo --mode stop --compress 0' "$MOCK_LOG" \
+   && [[ "$out" == *"journalctl -fu pbo-first-backup-101"* ]] \
    && [[ "$(grep -c '^pvesh create' "$MOCK_LOG")" == 1 && "$(grep -c '^pvesm add' "$MOCK_LOG")" == 1 ]] \
    && [[ "$out" == *"init: warning: answer INIT_SFTP_PIN (flag --set) is not used: its question is not asked in this run"* ]] \
-    && ok "integrated: the storage added once (register: pvesm add), pbo.timer in the default set (ingest --pending, the catalogue), the restore test off, the first backup one PVE task in the guest's own mode (stop: VZDUMP_STOP_VMIDS), an unused answer named before the steps" \
+    && ok "integrated: the storage added once (register: pvesm add), pbo.timer in the default set (ingest --pending, the catalogue), the restore test off, the first backup one PVE task in the guest's own mode (stop: VZDUMP_STOP_VMIDS), started in a transient unit (systemd-run: pvesh waits for a task), an unused answer named before the steps" \
     || bad "integrated: rc=$rc $(grep -E '^(pvesm|pvesh create|systemctl enable)' "$MOCK_LOG") $(tail -20 <<<"$out")"
 s0="$(sums)"; : > "$MOCK_LOG"
 GE
@@ -716,8 +718,8 @@ printf '%s\n' '[{"vmid":101,"name":"web","type":"lxc","node":"pve1","status":"ru
     '{"vmid":102,"name":"db","type":"lxc","node":"pve1","status":"running","maxdisk":1000000000}]' > "$RUN/resources-skip.json"
 : > "$MOCK_LOG"
 out="$(MOCK_PVESH_JSON="$RUN/resources-skip.json" TEST_GUARD_NO_WRITE=1 "$BIN" init --plan --set INIT_FIRST_BACKUP=y </dev/null 2>&1)"; rc=$?
-[[ $rc == 0 && "$out" == *'$ pvesh create /nodes/pve1/vzdump --vmid 102 --storage pbo --mode snapshot --compress 0'* && "$out" == *"INIT_FIRST_BACKUP_GUEST      102"* ]] \
-   && ! grep -q '^pvesh create' "$MOCK_LOG" && noguard \
+[[ $rc == 0 && "$out" == *'$ systemd-run --unit pbo-first-backup-102 --collect --quiet pvesh create /nodes/pve1/vzdump --vmid 102 --storage pbo --mode snapshot --compress 0'* && "$out" == *"INIT_FIRST_BACKUP_GUEST      102"* ]] \
+   && ! grep -qE '^(pvesh create|systemd-run)' "$MOCK_LOG" && noguard \
     && ok "integrated first backup: the guest offered is the first one the jobs back up (101 tagged pbo-skip: 102), in its own mode" \
     || bad "first backup default guest: rc=$rc $(grep -A3 '^  first-backup' <<<"$out") $(grep INIT_FIRST <<<"$out")"
 

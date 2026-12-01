@@ -5,7 +5,7 @@
 #   pbo-pve-storage_<version>_all.deb  the Proxmox integration (ADR 0006/0007)
 # Layout: /usr/lib/pbo (program + lib), /usr/sbin/pbo, systemd units in
 # /usr/lib/systemd/system. The config is never shipped as a conffile: postinst
-# creates /etc/pbo and leaves the config to `pbo setup`, the way install.sh
+# creates /etc/pbo and leaves the config to `pbo init`, the way install.sh
 # does (the examples are in /usr/share/doc/pbo/examples).
 set -Eeuo pipefail
 SRC="$(cd "$(dirname "$0")/.." && pwd)"

@@ -1411,14 +1411,34 @@ _init_step_first_backup() {
         # container, VZDUMP_STOP_VMIDS or the tag pbo-stop (pbo's hook refuses
         # such a guest in another mode), else VZDUMP_MODE
         g="$_SV" sid="$(_pve_storage_id)" node="$(_local_node)" gm="$(_effective_mode "$_SV")"
-        # UNVERIFIED: this exact call (the PVE API's vzdump through pvesh,
-        # which returns at once with the task's UPID) is to be checked on a
-        # test node before 0.7.0 is released
-        INIT_CMD_WHAT="a PVE backup task of guest $g (mode $gm) to the storage $sid"
-        _init_cmd pvesh create "/nodes/$node/vzdump" --vmid "$g" --storage "$sid" --mode "${gm:-snapshot}" --compress 0 </dev/null \
-            || { rc="$EX_UNAVAILABLE"; INIT_FAIL_WHAT="the first backup: the PVE task for guest $g did not start (pvesh create /nodes/$node/vzdump)"; }
+        # pvesh waits for the task: the API's vzdump forks its worker without
+        # the background flag, and pvesh runs as a 'cli' environment, where
+        # fork_worker runs the worker in the foreground and prints its log
+        # until it ends (PVE::RESTEnvironment::fork_worker, Proxmox VE 9.3). A
+        # transient unit (systemd-run, as `pbo job start` uses) lets init go
+        # on at once; the task still shows in the GUI, and its output is in
+        # the unit's journal. The parameters and the return value are checked
+        # against the API schema of Proxmox VE 9.3 (`pvesh usage`).
+        # UNVERIFIED: not yet run on a real node.
+        local -a run=()
+        if command -v systemd-run >/dev/null 2>&1; then
+            run=(systemd-run --unit "pbo-first-backup-$g" --collect --quiet)
+            INIT_CMD_WHAT="a PVE backup task of guest $g (mode $gm) to the storage $sid, in the background"
+        else
+            printf '  No systemd-run here: the task runs in the foreground and init waits for it to end.\n'
+            INIT_CMD_WHAT="a PVE backup task of guest $g (mode $gm) to the storage $sid"
+        fi
+        _init_cmd "${run[@]+"${run[@]}"}" pvesh create "/nodes/$node/vzdump" --vmid "$g" --storage "$sid" --mode "${gm:-snapshot}" --compress 0 </dev/null \
+            || { rc="$EX_UNAVAILABLE"; INIT_FAIL_WHAT="the first backup: the PVE task for guest $g did not start$( (( ${#run[@]} )) || printf " or failed") (${run[*]+"${run[*]} "}pvesh create /nodes/$node/vzdump)"; }
         INIT_CMD_WHAT=''
-        (( rc || INIT_PLAN )) || printf '  Started: the task shows in the GUI (Tasks, and the guest'"'"'s Backup view); pbo ingests the archive when the task ends.\n'
+        if (( ! rc && ! INIT_PLAN )); then
+            if (( ${#run[@]} )); then
+                printf '  Started in the background: the task shows in the GUI (Tasks, and the guest'"'"'s Backup view), its log also in\n'
+                printf '  journalctl -fu pbo-first-backup-%s; pbo ingests the archive when the task ends.\n' "$g"
+            else
+                printf '  Done: the task is in the GUI (Tasks, and the guest'"'"'s Backup view); pbo ingests the archive at its end.\n'
+            fi
+        fi
         return "$rc"
     fi
     command -v systemctl >/dev/null 2>&1 || { printf '  No systemctl here: run pbo run-schedule for a first backup.\n'; return 0; }

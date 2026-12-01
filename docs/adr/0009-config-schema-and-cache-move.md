@@ -1,6 +1,8 @@
 # ADR 0009, a config schema, a strict reader, and moving the cache directory
 
-- **Status:** Accepted with the 0.6.0 release. Proposed 2026-11-24.
+- **Status:** Accepted with the 0.6.0 release. Proposed 2026-11-24. The wizard became
+  `pbo init` in 0.7.0, and timers are turned on only by init or the operator
+  ([ADR 0010](0010-init-entry-point-and-timers.md)).
 - **Goal:** make it easy for other installations to choose the cache directory and
   the other settings and to get permissions right, with nothing hard-coded.
 

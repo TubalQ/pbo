@@ -27,6 +27,7 @@ the offsite copy the thing that has to survive when the host doesn't.
 | Backend credentials (S3, B2, Azure, GCS, Swift, rclone) | `RESTIC_ENV_FILE`, default `/etc/pbo/restic.env` | 0600 root (0400 or 0600 the janitor user) | Whatever the provider's key allows, usually read, write and delete on the bucket. |
 | ntfy token | `NTFY_TOKEN` in the config, or `NTFY_CREDS_FILE`, default `/etc/pbo/ntfy.creds` | 0600 root at the default path; 0640 with group sharing works only for a shared file kept outside `/etc/pbo` (set `NTFY_CREDS_FILE` to it), because `/etc/pbo` itself stays 0700 (doctor checks, `doctor --fix` fixes) | Sending notifications. Passed to curl on stdin, never on its command line. The file is read with the strict KEY=VALUE reader, never run. |
 | Janitor copy of the repo password | janitor `/etc/pbo/restic-pass` | 0400 server user | Same as the DR key, plus delete rights on the repo files. |
+| The DR export | where `pbo key export --to FILE` writes it (`/root/pbo-dr-key-<node>.txt` suggested by `pbo init` and the menu) | 0600 root, written atomically, never through a symlink | Everything the DR key does, plus the SFTP key and the rest-server or backend credentials it holds. Move it off the host and delete it there. |
 
 ### The config is data, not code
 
@@ -68,11 +69,24 @@ them. `pbo config set --shared` refuses secret, exec and per-node keys, and
 `CACHE_DIR` with the keys that follow it.
 
 **Writes.** pbo writes the config only through `pbo config set|unset` (also for
-`pbo setup`, the menu and `pbo integrate`): a lock, a temp file in the config's own
+`pbo init`, the menu and `pbo integrate`): a lock, a temp file in the config's own
 directory, the candidate read back by the strict reader and by bash before it
 replaces the file, owner, group, mode and ACL kept, and the change in the audit log
 with secret values masked. `KEY=VALUE` typed as one argument is refused by its key
 name alone, so a secret never reaches a message or the audit record.
+
+**Setup without a terminal.** `pbo init --answers FILE` and its flags never take a
+secret value: the DR key, the rest-server password, backend credentials and an SSH
+key go in by path (`--password-file`, `--rest-pass-file`, `--env-file`, `--ssh-key`)
+or on stdin (`--dr-key-stdin`), and are read by the shell, never passed in a
+program's arguments. The answers file is read by the strict reader and refused
+(78, before any step runs) when it is a symlink or no regular file, not owned by
+root (or the user pbo runs as), has `mode & 027`, lies below `/etc/pbo` or the config's directory (backed up
+by `backup-host`), or holds a secret key (`NTFY_URL`, `NTFY_TOPIC`, `NTFY_TOKEN`,
+`RESTIC_SFTP_COMMAND`, `RESTIC_PASSWORD`-like names), an unknown key or shell code. The DR key and
+rest-server password files are opened once and checked and read through that open
+file, so a file put in place of the path later is never used. A refusal never
+repeats a secret value, and the audit record masks it.
 
 ### RESTIC_ENV_FILE
 
@@ -154,7 +168,7 @@ the mount stop with exit 75 instead of writing into a half-moved tree; while its
 journal says unfinished, those, `restic init` and the vzdump hook refuse to run, so
 no process with the old path creates a new, empty repo there.
 
-An empty cache (a new install, the first `pbo setup`) is not moved: pbo only
+An empty cache (a new install, the first `pbo init`) is not moved: pbo only
 refuses a relative path, a system directory, a symlink at the target itself, a
 non-directory or a non-empty directory, then creates it with the CACHE_DIR
 permission rule. It does not check who owns the directories above it, so put the
@@ -170,7 +184,7 @@ are masked in log lines, job logs, alerts and JSON.
 
 | Attacker | Can | Can't | Mitigation |
 |---|---|---|---|
-| Network on-path | See that you back up, and how much | Read data (restic encrypts client-side); impersonate the target once the host key or cert is pinned | `setup` pins the SFTP host key; `RESTIC_CACERT` pins a rest-server cert |
+| Network on-path | See that you back up, and how much | Read data (restic encrypts client-side); impersonate the target once the host key or cert is pinned | `pbo init` pins the SFTP host key; `RESTIC_CACERT` pins a rest-server cert |
 | Provider / storage operator | Delete, withhold, corrupt | Read data or forge snapshots without the DR key | Encryption; `verify --scheduled` reads every pack over time and fails on corruption; a second target (not built yet) |
 | Root on the PVE host, SFTP target | Read everything, **delete every offsite snapshot**, then the guests | Nothing pbo can stop | Provider snapshots (`STORAGE_BOX_SNAPSHOTS_CONFIRMED`), or move to append-only |
 | Root on the PVE host, append-only target | Read everything, stop new backups, add junk snapshots | Delete or overwrite existing offsite snapshots, remove keys | rest-server `--append-only`; `doctor` proves the server refuses deletes; the janitor flags a host that stops sending |

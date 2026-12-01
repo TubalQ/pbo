@@ -31,7 +31,7 @@ jobs:
           restic version
 
       - name: ShellCheck
-        run: shellcheck --severity=warning -x pbo install.sh lib/*.sh lib/vzdump-hook tests/*.sh tests/mocks/* tests/integration/pve-storage.sh packaging/build-deb.sh
+        run: shellcheck --severity=warning -x pbo install.sh lib/*.sh lib/vzdump-hook tests/*.sh tests/container/*.sh tests/mocks/* tests/integration/pve-storage.sh packaging/build-deb.sh
 
       - name: Syntax check
         run: |
@@ -101,6 +101,21 @@ jobs:
           if ls dist/pbo-web_* 2>/dev/null; then echo "no pbo-web package any more"; exit 1; fi
           dpkg-deb -f dist/pbo_*_all.deb Breaks | grep -qx 'pbo-web'
           if dpkg-deb --contents dist/pbo_*_all.deb | grep 'pbo-web'; then echo "pbo must not ship pbo-web files"; exit 1; fi
+      - name: Lifecycle in a Debian trixie container
+        # both packages on a fresh image without a terminal (the status block,
+        # no live config, no timer enabled, pbo init --plan writes nothing,
+        # pbo setup without answers refused), and the upgrade from the 0.6.0
+        # packages with a config 0.6.0 wrote (kept byte for byte, no timer
+        # enabled); tests/container/deb-lifecycle.sh pins their sha256
+        run: |
+          set -eux
+          mkdir -p old
+          for p in pbo pbo-pve-storage; do
+            curl -fsSL -o "old/${p}_0.6.0_all.deb" "https://github.com/TubalQ/pbo/releases/download/v0.6.0/${p}_0.6.0_all.deb"
+          done
+          for m in fresh upgrade; do
+            docker run --rm -v "$PWD:/src:ro" debian:trixie bash /src/tests/container/deb-lifecycle.sh "$m" /src/dist /src/old
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: pbo-deb

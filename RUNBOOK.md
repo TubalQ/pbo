@@ -12,27 +12,78 @@ throwaway copy to prove an actual restore works.
 ## Installing, including on a fresh host during recovery
 
 ```bash
-git clone https://github.com/TubalQ/pbo && cd pbo
-./install.sh          # installs the tool and units, does not enable the timer
-pbo setup             # cache, offsite target, DR key (an existing one is kept), mode, retention, ntfy, init, guests, timers
+apt install ./pbo_<version>_all.deb ./pbo-pve-storage_<version>_all.deb   # or: git clone https://github.com/TubalQ/pbo && cd pbo && ./install.sh
+pbo init              # target, DR key (an existing one is kept), cache, repos, guests, integration, timers, key export, first backup
 ```
+
+Installing copies files and sets nothing up: it ends with a status block ("Not
+configured. ... Next: pbo init"), enables no timer and leaves the Proxmox integration
+alone. `pbo-pve-storage` (or `install.sh --integration both`) is only needed for the
+Proxmox integration.
+
+On a host that replaces a lost one, give init the same target: it finds the repo
+there and asks for its DR key instead of making a new one. Give it the export you
+kept (`pbo key export` wrote it; a file with a `RESTIC_PASSWORD=` line), or type the
+key; init keeps it only once it opens the repo. Then restore as in [Restore with the
+tool](#restore-with-the-tool).
 
 `install.sh` also leaves a `lxc-offsite` symlink, because that was the old name
 of the tool.
 
-### Running pbo setup again
+### The first hour
 
-`pbo setup` is safe to run again, to change one thing or to check the rest. Every
-question offers the current setting and Enter keeps it; an answer that keeps a
-setting writes nothing, so a run that keeps everything leaves `/etc/pbo/config` as
-it was. Every change goes through `pbo config set`.
+What to check once `pbo init` has finished, in this order:
+
+1. **Read the summary** init printed (the target, the cache, where the key lives, the
+   guests, the mode, each timer and its next run), then run `pbo doctor`. Right after
+   a first setup a guest without a snapshot is a warning, "not backed up yet (next
+   run: ...)", until pbo.timer's first scheduled run plus 12 hours (in integrated
+   mode a fixed window, `DOCTOR_MAX_AGE`); after that it is a failure again. Any
+   other FAIL is real.
+2. **Put the DR key export somewhere else** (a password manager, paper, another
+   site) and delete it from the host. Without the key the offsite copy cannot be
+   read; on the host it does not survive the loss it is meant for.
+3. **Follow the first backup**, if init started one: `journalctl -fu pbo.service` and
+   `pbo status`. The first run uploads every guest in full, the longest run there
+   is; later runs send only what changed. In integrated mode create the Proxmox backup
+   job that `pbo integrate register` printed (Datacenter -> Backup) and use its "Run
+   now", or follow the task init started (the task list at the bottom of the GUI).
+4. **Check that an alert reaches you**: `pbo notify-test`. When init's notifications
+   step said that no matcher of this node reaches a pbo warning or error, add one
+   (Datacenter -> Notifications) or set up ntfy.
+5. **Once the backup is done**, see it from the repo's side: `pbo list` and `pbo
+   guests` (each guest's newest snapshot and how old it is).
+6. **Prove a restore** of one guest: `pbo test-restore <vmid>` restores its newest
+   snapshot to a throwaway vmid, isolated, boots it and destroys it, and records the
+   result (`pbo restore-report`). A real restore always goes to a new vmid.
+7. **Look at the schedule**: `pbo timers`. The weekly restore test is off until you
+   enable it (`pbo timers enable test-restore`; it boots a copy of a guest).
+
+```bash
+pbo doctor
+journalctl -fu pbo.service
+pbo status
+pbo notify-test
+pbo list
+pbo guests
+pbo test-restore <vmid>
+pbo timers
+```
+
+### Running pbo init again
+
+`pbo init` is safe to run again, to change one thing or to check the rest; `pbo
+init --plan` shows first what a run would do. Every question offers the current
+setting and Enter keeps it; an answer that keeps a setting writes nothing, so a run
+that keeps everything leaves `/etc/pbo/config`, storage.cfg, vzdump.conf and the
+timers as they were. Every change goes through `pbo config set`.
 
 - **Cache.** The local filesystems are listed with their free space, the one with
   the most is suggested (`<mount>/pbo-cache`; the default only on a first setup,
   after that a hint: Enter keeps the current CACHE_DIR and writes nothing), and a
   warning says when the root filesystem is smaller than 1.5 times the largest guest
   (all its disks). Another directory goes through `pbo config set CACHE_DIR`
-  ([Moving the cache directory](#moving-the-cache-directory)): the wizard shows the
+  ([Moving the cache directory](#moving-the-cache-directory)): init shows the
   dry run first, offers `--fix-parents` when a CT could not pass a directory above
   it, and moves only on a yes.
 - **Offsite.** A configured repo is shown (its login masked) and kept unless you
@@ -46,21 +97,65 @@ it was. Every change goes through `pbo config set`.
   defaults (port 23, the account as the user) and the question whether the box
   takes snapshots (`STORAGE_BOX_SNAPSHOTS_CONFIRMED`). Replacing a repo asks first:
   pbo moves no snapshot, the old ones stay where they are. ssh options of your own
-  in `RESTIC_SFTP_COMMAND` (a `ProxyJump`, `-F`) stay when you keep the host.
+  in `RESTIC_SFTP_COMMAND` (a `ProxyJump`, `-F`) stay when you keep the host. An
+  SFTP login that fails stops init (69) before the repo or its command is written.
 - **DR key.** The targets are checked first (read only). A repo that exists there
-  is never given a new key: the wizard asks for its key (a password file, an export
+  is never given a new key: init asks for its key (a password file, an export
   with a `RESTIC_PASSWORD=` line, or typed) and writes it only once it opens the
   repo. A target that cannot be reached is asked about ("does it hold a repo
   already?", yes by default); a key that cannot be checked there can be taken
   unchecked, or dropped for a generated one when there is no repo after all. A key
-  file that does not open the repo stops setup.
-- **Timers.** A timer that is off is offered with yes on a first setup and with no
-  on a re-run, so Enter never turns on one you left off.
-- **Short input.** The end of the input stops the wizard at that question (exit 64);
+  file that does not open the repo stops init (78).
+- **Integration.** The mode in use is the default. A node already prepared and
+  registered for that mode is left alone; another mode goes through `pbo integrate
+  prepare` and `register` (or `disable` for standalone), each after its dry run and
+  a yes.
+- **Timers.** Active timers stay as they are, and every "enable" question defaults
+  to no on a rerun, so Enter never turns on one you left off. Only `pbo timers
+  disable` (or `INIT_TIMERS=n` in an answers file) turns one off.
+- **Export and first backup** default to "already done" and no on a rerun.
+- **Short input.** The end of the input stops init at that question (exit 64);
   it never takes a default for an answer it did not get.
 - **Numbers and schedules** are checked against the schema and asked again until
   they are valid; a schedule is written with its timer drop-in.
-- **Last**, `pbo doctor --fix` applies the permission table and shows the report.
+- **Last**, `pbo doctor --fix` applies the permission table and shows the report,
+  then the summary.
+
+## Upgrading to 0.7
+
+Upgrade the way you installed (`apt install ./pbo_<version>_all.deb` and the
+`pbo-pve-storage` package, or `git pull && ./install.sh`). Only the program files
+change: the config, the timers and their schedule drop-ins, storage.cfg and
+vzdump.conf stay as they were, the status block at the end says "Next: pbo doctor",
+and there is no `pbo init` to run. To see that for yourself:
+
+```bash
+sha256sum /etc/pbo/config /etc/pve/storage.cfg /etc/vzdump.conf > /root/pbo-before.sha256
+pbo timers                       # note which timers are on
+# upgrade, then:
+sha256sum -c /root/pbo-before.sha256
+pbo timers
+pbo doctor
+```
+
+What changes for you:
+
+- `pbo init` on a terminal is the whole setup (above); without a terminal, with
+  `--json` and in `pbo job start init` it is the 0.6 `pbo init` (the repos only), with
+  the same JSON and exit codes.
+- `pbo setup` is an alias of `pbo init`. A script that piped answers into `pbo setup`
+  stops with 64: the questions have a new order, so such answers would land on the
+  wrong ones. Write them as `KEY=value` lines and run `pbo init --answers FILE --yes`
+  (`--plan` first shows how each is used).
+- install.sh no longer asks for the integration mode. It keeps the mode of the
+  config; `--integration both|integrated` installs the files of a mode, and `pbo
+  init` (or `pbo integrate`) switches it.
+- Timers are turned on and off with `pbo timers enable|disable`, which also writes
+  the schedule drop-ins and keeps a timer that was off from firing a missed run at
+  once.
+- CACHE_DIR is no longer created at every start; an existing one stays as it is.
+  doctor's grace period for guests without a snapshot applies only to a setup that
+  `pbo init` 0.7 finished, so an upgraded host reports them as before.
 
 ## Upgrading to 0.6
 
@@ -166,7 +261,7 @@ control.
 S3, B2, Azure, Google Cloud Storage, Swift and rclone read their credentials from
 environment variables. They go in `RESTIC_ENV_FILE` (default `/etc/pbo/restic.env`),
 one `KEY=VALUE` per line, in the config's grammar. pbo gives them to restic and to
-nothing else. `pbo setup` writes the file for you when you choose "another restic
+nothing else. `pbo init` writes the file for you when you choose "another restic
 backend"; by hand:
 
 1. Create the file, root's and 0600, before anything goes into it, and write the
@@ -231,12 +326,12 @@ directory; you copy them back to live paths (e.g. `/etc/pve`) by hand.
 `verify` is structure-only by default; `VERIFY_READ_DATA=1 pbo verify` reads every
 pack (slow over SFTP) and `VERIFY_SUBSET=5% pbo verify` reads a cheap sample.
 
-To run nightly backups at 05:00 and weekly retention on Sunday 06:30:
+To run nightly backups at 05:00 and weekly retention on Sunday 06:30 (`pbo init`
+offers these on a first setup):
 
 ```bash
-systemctl enable --now pbo.timer         # run-schedule, 05:00 daily
-systemctl enable --now pbo-prune.timer   # prune --if-owner, Sunday 06:30
-systemctl list-timers 'pbo*'
+pbo timers enable backup prune   # pbo.timer: run-schedule, 05:00 daily; pbo-prune.timer: prune --if-owner, Sunday 06:30
+pbo timers                       # each timer: enabled, its schedule, the next run
 journalctl -u pbo.service -f
 ```
 
@@ -509,7 +604,7 @@ does, step by step, is in README, "Moving the cache directory". The procedure:
    directory by hand while it says a move is unfinished.
 6. **Moving back** is another move: `pbo config set CACHE_DIR <old> --yes`.
 
-`pbo setup` runs the same move from its cache step: it shows the plan of step 2,
+`pbo init` runs the same move from its cache step: it shows the plan of step 2,
 offers `--fix-parents` when the plan needs it, and moves on a yes. On a janitor the
 cache is moved only while it is empty.
 

@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# mock systemd-run: logs the call to $MOCK_LOG, then runs the command after its
+# options in the foreground (the real one starts a transient unit and returns).
+#   MOCK_SYSTEMD_RUN_FAIL=1: exit 1 without running anything
+[ -n "${MOCK_LOG:-}" ] && echo "systemd-run $*" >> "$MOCK_LOG"
+[ "${MOCK_SYSTEMD_RUN_FAIL:-0}" = 1 ] && { echo "mock systemd-run: failed" >&2; exit 1; }
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --unit|--description|-p|--property|--slice|--uid|--gid|-E|--setenv) shift 2 ;;
+        --*) shift ;;
+        *) break ;;
+    esac
+done
+[ $# -gt 0 ] || { echo "mock systemd-run: no command" >&2; exit 1; }
+exec "$@"
