@@ -86,7 +86,7 @@ source "${SELF_DIR}/lib/complete.sh"
 # shellcheck source=lib/manpage.sh
 source "${SELF_DIR}/lib/manpage.sh"
 
-readonly VERSION="0.7.4-dev"
+readonly VERSION="0.7.4"
 
 # ---------------------------------------------------------------------------
 # Global flags (before the subcommand). --json and --dry-run are global and
