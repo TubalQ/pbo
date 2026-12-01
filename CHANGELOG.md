@@ -7,6 +7,16 @@ behaviour; the entry says so when it does.
 
 ### Tested
 
+- **SFTP against a real server**, in CI: OpenSSH on the runner with an
+  account chrooted with sftp only (as on a Storage Box: relative paths), with
+  restic 0.14.0 (RESTIC_MIN) and 0.18.0 (`tests/integration/sftp.sh`, started
+  by `tests/integration/sftp-server.sh`): init, backup and `restic copy`
+  offsite, list, fetch (byte for byte), verify reading every pack, prune,
+  doctor, `pbo key export` (the key and host key `ssh -G` names), `pbo
+  init`'s target step from answers (ssh-keyscan's pin, the login test, the
+  ssh command written and read back, a rerun that changes nothing) and a
+  pinned host key that is not the server's (refused, nothing made there).
+  Until now SFTP was tested against mocks only.
 - **VMs on a real host**: a running VM with the QEMU guest agent and no
   network, backed up in snapshot mode (the agent freezes its filesystems),
   restored with `pbo restore` to a new vmid that boots and holds a marker
@@ -32,6 +42,11 @@ behaviour; the entry says so when it does.
   catalogue when the integration is on, as run-schedule and prune do.
   run-schedule's per-guest backups leave it to run-schedule, which refreshes
   once at the end.
+- **`pbo init` pinned a comment line into known_hosts** along with the
+  server's key: OpenSSH 10's ssh-keyscan prints the server's banner as
+  `# host:port SSH-2.0-...` on stdout. ssh ignores it, but each server
+  upgrade added another; only the key lines are kept now. Found by the SFTP
+  test against a real server.
 - **install.sh on a janitor said "installed, NOT enabled"** and listed the
   first-time steps also when pbo-janitor.timer was enabled already (a
   reinstall or an upgrade). It now says whether the timer is enabled, and

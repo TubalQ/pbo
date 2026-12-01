@@ -1417,7 +1417,9 @@ _setup_sftp_pin() {
         _setup_plan_pending "its host key is pinned in $kh only when init runs"
         return 0
     fi
-    scan="$(ssh-keyscan -p "$port" -H "$host" </dev/null 2>/dev/null)"
+    # the keys only: OpenSSH 10's ssh-keyscan also prints the server's banner
+    # as a "# host:port SSH-2.0-..." line on stdout
+    scan="$(ssh-keyscan -p "$port" -H "$host" </dev/null 2>/dev/null | grep -v '^#' || true)"
     if [[ -z "$scan" ]]; then
         printf '  %sssh-keyscan returned nothing (is the server reachable?): not pinned, trust on first use.%s\n' "$C_Y" "$C_0"; return 0
     fi

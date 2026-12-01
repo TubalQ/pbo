@@ -146,9 +146,11 @@ PBO_CONFIG="$I/config" "$BIN" init --set INIT_TARGET_TYPE=sftp --set "INIT_SFTP_
     --yes </dev/null > "$RUN/i.out" 2>&1; rc=$?
 rd() { env -i bash -c 'source "$1" >/dev/null 2>&1; printf %s "${!2-}"' _ "$I/config" "$1"; }
 want="ssh $U@$H -p $P -i $KEY -o UserKnownHostsFile=$I/w/known_hosts -o StrictHostKeyChecking=yes -s sftp"
+# the pin (hashed, as ssh-keyscan -H writes it): the server's key, and only keys
+pinned="$(ssh-keygen -F "[$H]:$P" -f "$I/w/known_hosts" 2>/dev/null | grep -v '^#' | cut -d' ' -f2,3)"
 [[ "$(rd RESTIC_OFFSITE_REPO)" == "sftp:$U@$H:pbo/init" && "$(rd RESTIC_SFTP_COMMAND)" == "$want" ]] \
-   && [[ "$(cut -d' ' -f2,3 "$I/w/known_hosts" 2>/dev/null)" == "$(cut -d' ' -f2,3 "$PBO_IT_SFTP_KNOWN_HOSTS")" ]] \
-   && grep -q "^\[$H\]:$P " "$I/w/known_hosts" && srv_ls pbo/init | grep -qx config \
+   && [[ "$pinned" == "$(cut -d' ' -f2,3 "$PBO_IT_SFTP_KNOWN_HOSTS")" ]] && ! grep -q '^#' "$I/w/known_hosts" \
+   && srv_ls pbo/init | grep -qx config \
     && ok "init (answers): the server's host key pinned (ssh-keyscan), the login tested, the ssh command written as expected, the repo made on the server (exit $rc)" \
     || bad "init answers: rc=$rc repo=$(rd RESTIC_OFFSITE_REPO) cmd=$(rd RESTIC_SFTP_COMMAND) kh=$(cat "$I/w/known_hosts" 2>&1) server=$(srv_ls pbo/init | tr '\n' ' ') $(tail -25 "$RUN/i.out")"
 grep -qE 'Setup complete|init would|failed' "$RUN/i.out" && printf '    (init said: %s)\n' "$(grep -E 'Setup complete|failed|exit' "$RUN/i.out" | tail -3 | tr '\n' ' ')"
