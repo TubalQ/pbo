@@ -537,6 +537,13 @@ out="$("$BIN" init --answers "$RUN/ans/a1" --yes </dev/null 2>&1)"; rc=$?
 printf '%s\n' "$out" > "$RUN/a1.out"
 noguard && [[ "$out" == *"The answers path: each question takes its answer, or its default."* && "$out" != *"The input ended"* ]] \
     && ok "answers file: init ran every step without a question" || bad "answers a1: rc=$rc $(tail -30 <<<"$out")"
+# the guest step comes before the integration: with the storage plugin it says
+# what the list still does in integrated mode; without the plugin (the first
+# guide run above) it says nothing of it
+[[ "$out" == *"With the Proxmox integration (asked below) a PVE backup job can own guests"* ]] \
+   && ! grep -q 'With the Proxmox integration (asked below)' "$RUN/first.out" \
+    && ok "the guest step: with the storage plugin a note that in integrated mode the job chooses the guests and the list shapes the job; none without the plugin" \
+    || bad "guest step note: $(grep -A4 -- '— Guests —' <<<"$out" | head -6)"
 [[ "$(rdc RESTIC_OFFSITE_REPO)" == "sftp:pbo@backup.example:pbo" \
    && "$(rdc RESTIC_SFTP_COMMAND)" == "ssh pbo@backup.example -p 2222 -i $RUN/keys/id_ed25519 -o UserKnownHostsFile=$W/known_hosts -o StrictHostKeyChecking=yes -s sftp" ]] \
    && grep -q '^\[backup.example\]:2222 ssh-ed25519 ' "$W/known_hosts" && grep -q '^sftp .*backup.example' "$MOCK_LOG" \

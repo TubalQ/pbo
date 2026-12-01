@@ -5,6 +5,15 @@ behaviour; the entry says so when it does.
 
 ## 0.7.3 (unreleased)
 
+### Changed
+
+- **The guest step of `pbo init` says what its answer does with the Proxmox
+  integration** when the storage plugin is installed: the integration step
+  comes after it, and in integrated mode the PVE backup job chooses the
+  guests; the list then shapes the job init prints and the guest a first
+  backup offers. Found on the test node: a first setup in integrated mode
+  asked about guests without saying why.
+
 ### Tested
 
 - **pbo 0.7.2 on a fresh Proxmox VE 9.3.1 node** (a nested test node,

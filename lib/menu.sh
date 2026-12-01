@@ -1979,6 +1979,12 @@ _setup_guests_step() {
     local ln ao=y; ln="$(_local_node 2>/dev/null)"
     printf '  Discovered on %s:\n' "${ln:-this node}"
     _menu_guests_tsv | awk -F'\t' -v n="$ln" 'n=="" || $4==n {printf "    %-6s %-22s %-4s %s\n",$1,$2,$3,$5}'
+    # the integration step comes later; with the storage plugin here a PVE
+    # backup job may take the guests, and this list still shapes that job
+    if [[ -f "$(_integ_plugin_path)" ]]; then
+        printf '  %sWith the Proxmox integration (asked below) a PVE backup job can own guests: in integrated mode the\n' "$C_D"
+        printf '  job chooses them all, and this list only shapes the job init prints and the guest a first backup offers.%s\n' "$C_0"
+    fi
     [[ "${BACKUP_ORDER:-auto}" == auto ]] || ao=n
     if _setup_yn BACKUP_ORDER=auto "Back up ALL of this node's guests automatically (BACKUP_ORDER=auto)?" "$ao"; then
         _setup_set BACKUP_ORDER auto || return 1
