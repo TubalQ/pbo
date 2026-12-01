@@ -82,7 +82,7 @@ source "${SELF_DIR}/lib/init.sh"
 # shellcheck source=lib/key.sh
 source "${SELF_DIR}/lib/key.sh"
 
-readonly VERSION="0.7.1-dev"
+readonly VERSION="0.7.1"
 
 # ---------------------------------------------------------------------------
 # Global flags (before the subcommand). --json and --dry-run are global and
