@@ -3,7 +3,7 @@
 Versions follow [semver](https://semver.org/). Until 1.0, a minor bump can change
 behaviour; the entry says so when it does.
 
-## 0.7.2 (unreleased)
+## 0.7.2 (2026-12-01)
 
 ### Changed
 
