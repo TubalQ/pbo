@@ -95,7 +95,8 @@ do_run_schedule() {
         log_info "run-schedule: → backup $id"
         # Capture output so a failure carries WHY into the log and the alert,
         # instead of just "$id FAILED" with the reason buried in the job file.
-        if out="$("$self" backup --queue "$id" 2>&1)"; then
+        # the catalogue is refreshed once after the loop, not after each guest
+        if out="$(PBO_BACKUP_NO_REFRESH=1 "$self" backup --queue "$id" 2>&1)"; then
             okc=$((okc+1))
         else
             failc=$((failc+1)); failed+=("$id")

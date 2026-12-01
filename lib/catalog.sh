@@ -590,8 +590,10 @@ _catalog_mount_fstype() {
     return 0
 }
 
-# _catalog_refresh_hook <what>: after run-schedule and prune, with the
-# integration on, refresh the index in a child pbo. A failure is a warning and
+# _catalog_refresh_hook <what>: after run-schedule, prune, ingest --pending and
+# a backup of its own (`pbo backup`; run-schedule's per-guest backups set
+# PBO_BACKUP_NO_REFRESH), with the integration on, refresh the index in a
+# child pbo. A failure is a warning and
 # never fails the caller (the pbo-catalog.timer tries again within 15 minutes).
 _catalog_refresh_hook() {
     _integration_standalone && return 0

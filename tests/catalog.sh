@@ -365,13 +365,19 @@ H '_catalog_add_entry 8001 2026_03_04-05_06_07 lxc vzdump-lxc-8001-2026_03_04-05
 
 # --- refresh hooks: run-schedule and prune refresh the index only with the integration on ---
 rm -f "$RUN/catalog/index.json"
-$BIN run-schedule >/dev/null 2>&1; $BIN prune >/dev/null 2>&1
-[[ ! -e "$RUN/catalog/index.json" ]] && ok "standalone: run-schedule and prune do not touch the catalogue" || bad "standalone wrote the catalogue"
+$BIN run-schedule >/dev/null 2>&1; $BIN prune >/dev/null 2>&1; $BIN backup 8001 >/dev/null 2>&1
+[[ ! -e "$RUN/catalog/index.json" ]] && ok "standalone: run-schedule, prune and backup do not touch the catalogue" || bad "standalone wrote the catalogue"
 mkcfg "$RUN/config-both" "PBO_INTEGRATION=both"
 PBO_CONFIG="$RUN/config-both" $BIN run-schedule > "$RUN/rs.out" 2>&1; rc=$?
 newest="$(R "$RUN/repo-cache" snapshots --json --tag vmid=8001 2>/dev/null | jq -r 'sort_by(.time) | .[-1].id')"
 [[ $rc == 0 ]] && jq -e --arg id "$newest" 'any(.entries[]; .snapshots.cache == $id)' "$RUN/catalog/index.json" >/dev/null 2>&1 \
-    && grep -q 'run-schedule: catalogue refreshed' "$RUN/rs.out" && ok "both: run-schedule refreshes the catalogue (the new 8001 is in it)" || bad "run-schedule hook rc=$rc $(tail -3 "$RUN/rs.out")"
+    && grep -q 'run-schedule: catalogue refreshed' "$RUN/rs.out" && [[ -d "$RUN/log" ]] && ! grep -rq 'backup: catalogue refreshed' "$RUN/log" \
+    && ok "both: run-schedule refreshes the catalogue once (the new 8001 is in it), its per-guest backup leaves that to it" || bad "run-schedule hook rc=$rc $(tail -3 "$RUN/rs.out")"
+# a backup of its own refreshes it at once (not at the next timer run)
+PBO_CONFIG="$RUN/config-both" $BIN backup 8001 > "$RUN/bk.out" 2>&1; rc=$?
+newest="$(R "$RUN/repo-cache" snapshots --json --tag vmid=8001 2>/dev/null | jq -r 'sort_by(.time) | .[-1].id')"
+[[ $rc == 0 ]] && jq -e --arg id "$newest" 'any(.entries[]; .snapshots.cache == $id)' "$RUN/catalog/index.json" >/dev/null 2>&1 \
+    && grep -q 'backup: catalogue refreshed' "$RUN/bk.out" && ok "both: pbo backup refreshes the catalogue (its new snapshot is in it)" || bad "backup hook rc=$rc $(tail -3 "$RUN/bk.out")"
 gen="$(jq .generated "$RUN/catalog/index.json")"; sleep 1.1
 PBO_CONFIG="$RUN/config-both" $BIN --json prune > "$RUN/pr.out" 2>"$RUN/pr.err"; rc=$?
 [[ $rc == 0 && "$(jq .generated "$RUN/catalog/index.json")" -gt "$gen" ]] && jq -e '.ok' "$RUN/pr.out" >/dev/null 2>&1 \

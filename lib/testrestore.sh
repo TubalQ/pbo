@@ -69,10 +69,12 @@ _tr_isolate_net() {
 # (_tr_strip_host), and _tr_isolated refuses the boot if anything unsafe remains.
 # meta: read-only metadata pve-container writes itself (creation/restore time, a
 # uid); it binds nothing to the host and cannot be deleted (pct refuses).
+# serialN: only `socket` (a unix socket of this VM's own, what `qm terminal`
+# and a serial console use); a host device (/dev/ttyS0) is passthrough.
 # raw lxc keys: only uid/gid maps, resource limits and dropping capabilities;
 # device access (lxc.cgroup2.devices.*), apparmor profiles and the rest are not safe.
 _TR_LXC_SAFE='^(arch|parent|cmode|console|cores|cpulimit|cpuunits|digest|features|hostname|lock|memory|meta|nameserver|onboot|ostype|protection|rootfs|searchdomain|startup|swap|tags|template|timezone|tty|unprivileged|unused[0-9]+|mp[0-9]+|lxc\.idmap|lxc\.cgroup2?\.(cpu|cpuset|memory|pids|io|blkio)\.[a-z0-9_.]+|lxc\.cap\.drop)$'
-_TR_QEMU_SAFE='^(acpi|parent|agent|balloon|bios|boot|bootdisk|cores|cpu|cpulimit|cpuunits|digest|efidisk[0-9]+|hotplug|kvm|localtime|lock|machine|memory|meta|name|numa|onboot|ostype|protection|scsihw|smbios1|sockets|startup|tablet|tags|template|tpmstate[0-9]+|vcpus|vga|vmgenid|unused[0-9]+|(ide|sata|scsi|virtio)[0-9]+)$'
+_TR_QEMU_SAFE='^(acpi|parent|agent|balloon|bios|boot|bootdisk|cores|cpu|cpulimit|cpuunits|digest|efidisk[0-9]+|hotplug|kvm|localtime|lock|machine|memory|meta|name|numa|onboot|ostype|protection|scsihw|serial[0-3]|smbios1|sockets|startup|tablet|tags|template|tpmstate[0-9]+|vcpus|vga|vmgenid|unused[0-9]+|(ide|sata|scsi|virtio)[0-9]+)$'
 
 _tr_conf_file() { [[ "$1" == qemu ]] && printf '%s/%s.conf' "${PBO_PVE_QEMU_DIR:-/etc/pve/qemu-server}" "$2" || printf '%s/%s.conf' "${PBO_PVE_LXC_DIR:-/etc/pve/lxc}" "$2"; }
 
@@ -95,6 +97,7 @@ _tr_unsafe_keys() {
             # restore --start keeps its NICs, but only disconnected (link_down=1)
             if (ENVIRON["ALLOWNET"] == "1" && k ~ /^net[0-9]+$/ && v ~ /(^|,)link_down=1(,|$)/) next
             if (k !~ ENVIRON["SAFE"]) { print k; next }
+            if (k ~ /^serial[0-3]$/ && v != "socket") { print k; next }
             # features: only nesting, keyctl, fuse (mount=, force_rw_sys= etc. reach the host)
             if (k == "features") { n = split(v, f, ","); for (i = 1; i <= n; i++) if (f[i] !~ /^(nesting|keyctl|fuse)=[01]$/) { print k; next } }
             # disks / mount points / unused: only volumes OWNED by the throwaway
@@ -124,6 +127,15 @@ _tr_strip_host() {
                else pct set "$id" --delete "$k" >/dev/null 2>&1 && TR_STRIPPED+=("$k") || failed=1; fi ;;
         esac
     done
+    # a display on a serial port that was just removed (vga: serialN for a host
+    # device serialN) would leave the copy without a console: back to the default
+    if [[ "$t" == qemu ]]; then
+        local vga
+        vga="$(awk '/^\[/ { exit } /^vga:/ { sub(/^vga:[[:space:]]*/, ""); print; exit }' "$(_tr_conf_file "$t" "$id")" 2>/dev/null)"
+        if [[ "$vga" =~ ^(serial[0-3])(,|$) ]] && ! grep -qE "^${BASH_REMATCH[1]}:" "$(_tr_conf_file "$t" "$id")" 2>/dev/null; then
+            qm set "$id" --delete vga >/dev/null 2>&1 && TR_STRIPPED+=(vga) || failed=1
+        fi
+    fi
     # raw lxc.* keys cannot be removed with pct set: rewrite the main section
     if (( ${#raw[@]} )); then
         f="$(_tr_conf_file "$t" "$id")"

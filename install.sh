@@ -550,14 +550,26 @@ inst_post_install() {
 }
 
 inst_janitor_units() {
-    echo "==> systemd units (installed, NOT enabled)"
+    echo "==> systemd units (installed; install.sh never enables or disables a timer)"
     sed "s/^User=.*/User=$JUSER/; s/^Group=.*/Group=$JUSER/" "$SRC/systemd/pbo-janitor.service" > "$UNITDIR/pbo-janitor.service"
     chmod 0644 "$UNITDIR/pbo-janitor.service"
     install -m 0644 "$SRC/systemd/pbo-janitor.timer" "$UNITDIR/pbo-janitor.timer"
     "$SYSTEMCTL" daemon-reload
+    # a reinstall or an upgrade of a janitor that runs already: its state, not
+    # the first-time steps
+    if inst_unit_enabled pbo-janitor.timer; then
+        cat <<EOF
+
+Installed: pbo janitor (runs as $JUSER). pbo-janitor.timer: enabled, as before.
+
+  Check it:   $BIN doctor        (drops to $JUSER by itself)
+  Its runs:   $BIN timers        (the schedule and the next run: SCHEDULE_JANITOR)
+EOF
+        return 0
+    fi
     cat <<EOF
 
-Installed: pbo janitor (runs as $JUSER).
+Installed: pbo janitor (runs as $JUSER). pbo-janitor.timer: not enabled.
 
   1. Edit $CFGDIR/config: uncomment RESTIC_OFFSITE_REPO and set it to the repo
      directory on this disk.

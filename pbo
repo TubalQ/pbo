@@ -82,7 +82,7 @@ source "${SELF_DIR}/lib/init.sh"
 # shellcheck source=lib/key.sh
 source "${SELF_DIR}/lib/key.sh"
 
-readonly VERSION="0.7.0"
+readonly VERSION="0.7.1-dev"
 
 # ---------------------------------------------------------------------------
 # Global flags (before the subcommand). --json and --dry-run are global and
@@ -347,7 +347,13 @@ cmd_backup() {
     fi
 
     # dump + local verify + meta + upload.
-    do_backup "$vmid"
+    local brc=0
+    do_backup "$vmid" || brc=$?
+    # the Proxmox storage view (integration on): a backup of its own shows
+    # there now, not at the next pbo-catalog.timer run; run-schedule's
+    # per-guest backups leave it to run-schedule, which refreshes once
+    (( brc != 0 )) || [[ "${PBO_BACKUP_NO_REFRESH:-0}" == 1 ]] || _catalog_refresh_hook backup
+    return "$brc"
 }
 
 # preflight <vmid>, run the preflight checks only (also an internal part of backup).

@@ -103,6 +103,23 @@ grep -q '^pbo_guest_last_test_restore_success{vmid="8002",type="lxc"} 0$' <<<"$m
     && ok "metrics: per-guest restore-test success" || bad "metrics ($(grep test_restore <<<"$m"))"
 grep -q '^pbo_test_restore_last_success 0$' <<<"$m" && ok "metrics: last test_restore event" || bad "metrics event ($(grep pbo_test_restore <<<"$m"))"
 
+# --- a VM's serial ports: a socket is its own (kept), a host device is not
+# (stripped), and a display on a stripped port goes back to the default ---
+mkdir -p "$RUN/vmiso/qemu" "$RUN/vmiso/bin"
+printf '%s\n' '#!/usr/bin/env bash' '# fake qm: set <id> --delete <key> removes the key from the main section' \
+    'f="$PBO_PVE_QEMU_DIR/$2.conf"; [[ "$1 $3" == "set --delete" ]] || exit 1' \
+    'awk -v k="$4" '"'"'/^\[/ { s = 1 } { split($0, a, ":"); if (!s && a[1] == k) next; print }'"'"' "$f" > "$f.new" && mv "$f.new" "$f"' > "$RUN/vmiso/bin/qm"
+chmod +x "$RUN/vmiso/bin/qm"
+printf '%s\n' 'agent: enabled=1' 'name: v' 'scsi0: local-zfs:vm-9050-disk-0,size=4G' 'serial0: socket' 'vga: serial0' > "$RUN/vmiso/qemu/9050.conf"
+printf '%s\n' 'agent: enabled=1' 'name: w' 'scsi0: local-zfs:vm-9051-disk-0,size=4G' 'serial0: socket' 'serial1: /dev/ttyS0' 'vga: serial1' > "$RUN/vmiso/qemu/9051.conf"
+viso="$(PATH="$RUN/vmiso/bin:$PATH" PBO_PVE_QEMU_DIR="$RUN/vmiso/qemu" bash -c 'source lib/testrestore.sh
+    printf "unsafe9050=[%s]\n" "$(_tr_unsafe_keys qemu 9050 | tr "\n" " ")"
+    _tr_strip_host qemu 9051; printf "rc=%s stripped9051=[%s]\n" "$?" "${TR_STRIPPED[*]}"' 2>&1)"
+[[ "$viso" == *"unsafe9050=[]"* && "$viso" == *"rc=0 stripped9051=[serial1 vga]"* ]] \
+   && grep -qx 'serial0: socket' "$RUN/vmiso/qemu/9051.conf" && ! grep -qE '^(serial1|vga):' "$RUN/vmiso/qemu/9051.conf" \
+    && ok "VM isolation: serialN: socket is kept (with vga: serialN), a host serial device is stripped and a display on it reset to the default" \
+    || bad "VM serial isolation: $viso $(cat "$RUN/vmiso/qemu/9051.conf")"
+
 # --- host bindings are stripped before boot; if that fails, no boot ---
 cat > "$RUN/restored.conf" <<'CONF'
 arch: amd64

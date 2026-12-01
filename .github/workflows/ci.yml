@@ -31,7 +31,7 @@ jobs:
           restic version
 
       - name: ShellCheck
-        run: shellcheck --severity=warning -x pbo install.sh lib/*.sh lib/vzdump-hook tests/*.sh tests/container/*.sh tests/mocks/* tests/integration/pve-storage.sh packaging/build-deb.sh
+        run: shellcheck --severity=warning -x pbo install.sh lib/*.sh lib/vzdump-hook tests/*.sh tests/container/*.sh tests/mocks/* tests/integration/pve-storage.sh tests/integration/sftp.sh tests/integration/sftp-server.sh packaging/build-deb.sh
 
       - name: Syntax check
         run: |
@@ -68,6 +68,34 @@ jobs:
           rc=0; bash tests/all.sh 2>&1 | tee /tmp/tests.log || rc=$?
           sed 's/\x1b\[[0-9;]*m//g' /tmp/tests.log | grep -E '^(=== |  FAIL )' | awk '/^=== /{s=$2; next} {sub(/^  FAIL /,""); print "::error title=" s "::" substr($0,1,900)}' || true
           exit $rc
+
+  sftp:
+    # pbo against a real SFTP server (OpenSSH on the runner, an account
+    # chrooted with sftp only, as on a Storage Box), with the oldest restic
+    # pbo supports (RESTIC_MIN) and the one the suites pin
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        restic: ['0.14.0', '0.18.0']
+    name: sftp (restic ${{ matrix.restic }})
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies (openssh-server, jq, zstd, acl, restic)
+        run: |
+          set -eux
+          sudo apt-get update -qq
+          sudo apt-get install -y openssh-server openssh-client jq zstd acl
+          curl -fsSL -o /tmp/restic.bz2 \
+            "https://github.com/restic/restic/releases/download/v${{ matrix.restic }}/restic_${{ matrix.restic }}_linux_amd64.bz2"
+          bunzip2 /tmp/restic.bz2
+          sudo install -m 0755 /tmp/restic /usr/local/bin/restic
+          restic version
+      - name: Start the SFTP server
+        run: sudo bash tests/integration/sftp-server.sh setup "$RUNNER_TEMP/sftp"
+      - name: pbo against it
+        run: bash tests/integration/sftp.sh "$RUNNER_TEMP/sftp"
 
   deb:
     needs: [test]

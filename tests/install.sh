@@ -434,6 +434,15 @@ out="$(CI 'ROLE=janitor; JUSER=backupuser; inst_config')"
 [[ -f "$C/etc/config" ]] && grep -qx 'JANITOR_USER=backupuser' "$C/etc/config" && grep -q '^#RESTIC_OFFSITE_REPO=' "$C/etc/config" \
     && ! grep -q '^RESTIC_OFFSITE_REPO=' "$C/etc/config" && [[ "$out" == *"set RESTIC_OFFSITE_REPO (commented out)"* ]] \
     && ok "inst_config --janitor: its config from the janitor example, the repo placeholder commented out (no repo until it is set)" || bad "inst_config janitor: $out; $(grep -E 'JANITOR_USER|OFFSITE_REPO' "$C/etc/config" 2>&1)"
+# the janitor's units and closing text: the timer's state, never "NOT enabled"
+# for one that runs; the first-time steps only while it is off
+mkdir -p "$RUN/junits"
+JU() { MOCK_SYSTEMCTL_ENABLED="$1" PBO_INSTALL_UNITDIR="$RUN/junits" S 'ROLE=janitor; JUSER=backupuser; inst_janitor_units' 2>&1; }
+out="$(JU pbo-janitor.timer)"; out2="$(JU '')"
+[[ "$out" == *"pbo-janitor.timer: enabled, as before."* && "$out" != *"NOT enabled"* && "$out" != *"Enable it"* \
+   && "$out2" == *"pbo-janitor.timer: not enabled."* && "$out2" == *"timers enable default"* && "$out2" != *"NOT enabled"* \
+   && "$(grep -c '^User=backupuser$' "$RUN/junits/pbo-janitor.service")" == 1 ]] \
+    && ok "inst_janitor_units: a running janitor's timer is reported enabled (no first-time steps); one that is off gets the steps" || bad "janitor units: $out ---- $out2"
 # the janitor example itself: no live repo path
 ! grep -qE '^RESTIC_OFFSITE_REPO=' etc/config.janitor.example && ok "etc/config.janitor.example sets no repo path (the placeholder is a comment)" || bad "janitor example: $(grep -n OFFSITE_REPO etc/config.janitor.example)"
 

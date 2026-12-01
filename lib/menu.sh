@@ -303,6 +303,10 @@ _menu_status_tier() {           # <label> <cache|offsite>
 
 # One tier, DETAILED: every snapshot listed individually, grouped by guest
 # (newest first within each guest). Reads the tier via the PBO_REPO override.
+# No field of a row may be empty: read splits on tabs, which count as
+# whitespace, so an empty retention code would shift keep into its place and
+# "(prunes next)" would go missing ("-" stands for no code). keep is false
+# only when list says so (jq's `//` would take a false for missing).
 _menu_status_detail_tier() {    # <label> <cache|offsite>
     local label="$1" which="$2" ls
     printf '  %s%s%s\n' "$C_B" "$label" "$C_0"
@@ -322,6 +326,7 @@ _menu_status_detail_tier() {    # <label> <cache|offsite>
         printf '    %s%-14s%s %-18s %s(%s)%s\n' "$C_C" "$vmid" "$C_0" "${nm:-–}" "$C_D" "$nsnap" "$C_0"
         while IFS=$'\t' read -r modt size snap code keep; do
             [[ -n "$modt" ]] || continue
+            [[ "$code" != - ]] || code=''
             local tag; tag="[${code:-?}]"
             local row; row="$(printf '        %-19s  %-8s  %8s  %-6s %s' \
                 "$(sed 's/T/ /;s/\..*//' <<<"$modt")" "$(_ago "$modt" "$now")" "$(_hsize "$size")" "$tag" "${snap:0:8}")"
@@ -338,7 +343,7 @@ _menu_status_detail_tier() {    # <label> <cache|offsite>
                   (if any($r[];test("monthly")) then "m" else empty end),
                   (if any($r[];test("yearly"))  then "y" else empty end),
                   (if any($r[];test("last"))    then "L" else empty end) ] | join("") ) as $code
-            | [.modtime,.size_bytes,.snapshot,$code,(.keep//true)]|@tsv' | sort -r)
+            | [.modtime,(.size_bytes // 0),.snapshot,($code | if . == "" then "-" else . end),(if .keep == false then false else true end)]|@tsv' | sort -r)
     done < <(_menu_archive_guests "$ls" | sort)
     printf '\n'
 }

@@ -159,6 +159,17 @@ eq "detail: guest groups" "$(wc -l <<<"$det")" "2"
 first="$(jq -r --arg v 8202 '.archives[]|select(.vmid==$v)|[.modtime,.size_bytes,.snapshot]|@tsv' <<<"$LIST" | sort -r | head -1 | cut -f3)"
 eq "detail: 8202 newest snapshot id" "$first" "aaaa"
 
+# the detailed tier itself: a snapshot that no retention rule keeps has an
+# empty code; its row still says "(prunes next)", and the code shows as [?]
+mkdir -p "$PWD/run/menu-detail"
+printf '%s\n' '#!/usr/bin/env bash' "cat <<'J'" \
+    '{"archives":[{"vmid":"8202","modtime":"2026-11-30T05:00:00+01:00","size_bytes":1000,"snapshot":"aaaa1111","reasons":["daily snapshot"],"keep":true},' \
+    '{"vmid":"8202","modtime":"2026-11-01T05:00:00+01:00","size_bytes":2000,"snapshot":"bbbb2222","reasons":[],"keep":false}]}' 'J' > "$PWD/run/menu-detail/pbo"
+chmod +x "$PWD/run/menu-detail/pbo"
+dtier="$(_menu_guests_tsv() { :; }; PBO_BIN="$PWD/run/menu-detail/pbo" _menu_status_detail_tier Offsite offsite 2>&1)"
+[[ "$(grep -c 'prunes next' <<<"$dtier")" == 1 && "$(grep 'bbbb2222' <<<"$dtier")" == *"[?]"*"(prunes next)"* && "$(grep 'aaaa1111' <<<"$dtier")" == *"[d]"* && "$(grep 'aaaa1111' <<<"$dtier")" != *"prunes next"* ]] \
+    && ok "detail: a snapshot no rule keeps (empty code) still says (prunes next), its code [?]; a kept one does not" || bad "detail prunes next: $dtier"
+
 # --- detailed view: reasons -> policy letter code (d/w/m/y/L) ---
 polcode() {
     jq -r '(.reasons//[]) as $r

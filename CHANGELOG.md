@@ -3,6 +3,40 @@
 Versions follow [semver](https://semver.org/). Until 1.0, a minor bump can change
 behaviour; the entry says so when it does.
 
+## 0.7.1 (unreleased)
+
+### Tested
+
+- **VMs on a real host**: a running VM with the QEMU guest agent and no
+  network, backed up in snapshot mode (the agent freezes its filesystems),
+  restored with `pbo restore` to a new vmid that boots and holds a marker
+  written before the backup, `pbo test-restore` (the agent answers), and
+  through the storage plugin Show Configuration and a restore of the `.vma`
+  with the API the GUI uses. README's compatibility table says so.
+
+### Fixed
+
+- **The menu's detailed status never said "(prunes next)"**: it read the
+  `keep` flag of `pbo --json list --reasons` with jq's `//`, which takes a
+  `false` for a missing value, so every snapshot counted as kept. And a
+  snapshot that no retention rule keeps has an empty retention code, so
+  reading its row by tabs (which count as whitespace) moved the flag into the
+  code's place. Both are fixed; the code shows as `[?]` there, as before.
+- **A restored VM had no console** (`pbo restore`, `pbo test-restore`): the
+  isolation removed `serial0: socket`, which is the VM's own socket and binds
+  nothing to the host, and left `vga: serial0` pointing at it. A serial port
+  that is a socket is kept now; a host device (`/dev/ttyS0`) is still
+  removed, and a display on a removed port goes back to the default.
+- **A backup of its own did not show in the Proxmox GUI until the next
+  catalogue run** (up to 15 minutes): `pbo backup` now refreshes the
+  catalogue when the integration is on, as run-schedule and prune do.
+  run-schedule's per-guest backups leave it to run-schedule, which refreshes
+  once at the end.
+- **install.sh on a janitor said "installed, NOT enabled"** and listed the
+  first-time steps also when pbo-janitor.timer was enabled already (a
+  reinstall or an upgrade). It now says whether the timer is enabled, and
+  shows the steps only while it is not.
+
 ## 0.7.0 (2026-12-01)
 
 `pbo init` is the one entry point of a setup: on a terminal it walks through
