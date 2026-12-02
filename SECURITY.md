@@ -293,7 +293,8 @@ its root helper. If you ran it, close TCP 8008 in the firewall.
   Check a key you fetched with `gpg --show-keys` against the table above.
 - **What CI checks before it publishes** (`.github/workflows/apt.yml`,
   `packaging/publish-apt-repo.sh`): every package comes from a published release
-  and matches its `.sha256`; a `-dev` build is never published; every signature
+  and matches the hash in its `.sha256` (`packaging/check-release-debs.sh`); a `-dev`
+  build is never published; every signature
   verifies with sqv (what apt on Debian 13 uses) against the committed public key
   (`packaging/keyring/`), so a wrong or foreign key in the CI secret fails the build,
   not your apt. The indices are offered by hash (`Acquire-By-Hash`). On every push the

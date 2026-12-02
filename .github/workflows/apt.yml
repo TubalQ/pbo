@@ -40,14 +40,20 @@ jobs:
       - name: The packages of every published release (each checked against its .sha256)
         env:
           GH_TOKEN: ${{ github.token }}
+        # a release without packages is left out; a download that fails, or a
+        # package whose hash differs from its .sha256, stops the run
+        # (packaging/check-release-debs.sh compares by content: GitHub stores
+        # a "~" in an asset's name as ".")
         run: |
           set -eu
           mkdir -p dl debs
           for t in $(gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --json tagName,isDraft --jq '.[] | select(.isDraft | not) | .tagName'); do
+            n="$(gh release view "$t" --repo "$GITHUB_REPOSITORY" --json assets --jq '[.assets[].name | select(endswith(".deb"))] | length')"
+            [ "$n" -gt 0 ] || { echo "$t: no packages"; continue; }
             mkdir -p "dl/$t"
-            gh release download "$t" --repo "$GITHUB_REPOSITORY" --pattern '*.deb' --pattern '*.deb.sha256' --dir "dl/$t" || continue
-            ( cd "dl/$t" && ls *.deb >/dev/null 2>&1 && sha256sum -c ./*.sha256 )
-            cp dl/"$t"/*.deb debs/ 2>/dev/null || true
+            gh release download "$t" --repo "$GITHUB_REPOSITORY" --pattern '*.deb' --pattern '*.deb.sha256' --dir "dl/$t"
+            bash packaging/check-release-debs.sh "dl/$t"
+            cp dl/"$t"/*.deb debs/
           done
           ls -l debs
       - name: Build, sign and verify the repository (Debian trixie)

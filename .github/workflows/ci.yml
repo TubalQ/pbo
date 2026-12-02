@@ -31,7 +31,7 @@ jobs:
           restic version
 
       - name: ShellCheck
-        run: shellcheck --severity=warning -x pbo install.sh lib/*.sh lib/vzdump-hook tests/*.sh tests/container/*.sh tests/mocks/* tests/integration/pve-storage.sh tests/integration/sftp.sh tests/integration/sftp-server.sh packaging/build-deb.sh packaging/gen-man.sh packaging/build-apt-repo.sh packaging/publish-apt-repo.sh
+        run: shellcheck --severity=warning -x pbo install.sh lib/*.sh lib/vzdump-hook tests/*.sh tests/container/*.sh tests/mocks/* tests/integration/pve-storage.sh tests/integration/sftp.sh tests/integration/sftp-server.sh packaging/build-deb.sh packaging/gen-man.sh packaging/build-apt-repo.sh packaging/publish-apt-repo.sh packaging/check-release-debs.sh
 
       - name: Syntax check
         run: |
@@ -165,7 +165,11 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
-        # vX.Y.Z-rcN → a pre-release (not "latest")
+        # vX.Y.Z-rcN → a pre-release (not "latest"). GitHub stores a "~" in
+        # an asset's name as ".": the files (x.y.z~rcN) and the names in their
+        # .sha256 are renamed that way first, so `sha256sum -c` finds them
         run: |
+          for f in dist/*~*; do if [[ -e "$f" ]]; then mv "$f" "${f//\~/.}"; fi; done
+          sed -i 's/~/./g' dist/*.sha256
           pre=(); [[ "$GITHUB_REF_NAME" == *-rc* ]] && pre=(--prerelease)
           gh release create "$GITHUB_REF_NAME" dist/* --title "pbo ${GITHUB_REF_NAME#v}" --notes "See CHANGELOG.md." --verify-tag "${pre[@]}"
