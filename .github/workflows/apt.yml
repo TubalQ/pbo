@@ -1,0 +1,73 @@
+name: apt
+
+# pbo's signed apt repository on GitHub Pages (https://tubalq.github.io/pbo/apt):
+# built from the packages of every published release (stable: the x.y.z
+# releases; testing: every release, -rc included), signed with the CI signing
+# subkey (secrets PBO_APT_SIGNING_KEY and PBO_APT_SIGNING_PASSPHRASE; the
+# primary key is offline) and verified with sqv against
+# packaging/keyring/pbo-archive-keyring.pgp before it is published
+# (packaging/publish-apt-repo.sh). It runs after ci succeeds for a release
+# tag (the deb job has attached that release's packages), or by hand.
+
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # by hand, or after a successful ci run of a pushed release tag of this
+    # repository (never a pull request's or a fork's run)
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository &&
+       startsWith(github.event.workflow_run.head_branch, 'v'))
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: The packages of every published release (each checked against its .sha256)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          mkdir -p dl debs
+          for t in $(gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --json tagName,isDraft --jq '.[] | select(.isDraft | not) | .tagName'); do
+            mkdir -p "dl/$t"
+            gh release download "$t" --repo "$GITHUB_REPOSITORY" --pattern '*.deb' --pattern '*.deb.sha256' --dir "dl/$t" || continue
+            ( cd "dl/$t" && ls *.deb >/dev/null 2>&1 && sha256sum -c ./*.sha256 )
+            cp dl/"$t"/*.deb debs/ 2>/dev/null || true
+          done
+          ls -l debs
+      - name: Build, sign and verify the repository (Debian trixie)
+        env:
+          PBO_APT_SIGNING_KEY: ${{ secrets.PBO_APT_SIGNING_KEY }}
+          PBO_APT_SIGNING_PASSPHRASE: ${{ secrets.PBO_APT_SIGNING_PASSPHRASE }}
+        run: |
+          docker run --rm -e PBO_APT_SIGNING_KEY -e PBO_APT_SIGNING_PASSPHRASE \
+            -v "$PWD:/src" debian:trixie bash /src/packaging/publish-apt-repo.sh /src/debs /src/site
+          sudo chown -R "$(id -u):$(id -g)" site
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4

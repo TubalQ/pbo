@@ -7,6 +7,25 @@ behaviour; the entry says so when it does.
 
 ### Added
 
+- **A signed apt repository**: `https://tubalq.github.io/pbo/apt`, suites
+  `stable` (the releases) and `testing` (the release candidates too), built
+  from the packages of every published release and signed with pbo's own
+  OpenPGP key (primary `B7A96A8DB1D1217E8332E726B0B7819F481FB306`, offline;
+  CI signs with its subkey). A third package, **pbo-archive-keyring**,
+  installs the public key in `/usr/share/keyrings/pbo-archive-keyring.pgp`
+  and the deb822 source with `Signed-By` (a conffile), so apt trusts the key
+  for this repository only. `packaging/build-apt-repo.sh` builds the tree
+  (one pool per suite, Packages for amd64 and arm64, `Acquire-By-Hash`,
+  `InRelease` and `Release.gpg` with SHA-512, no `Valid-Until` yet) and
+  verifies every signature with sqv against the committed key;
+  `packaging/publish-apt-repo.sh` and `.github/workflows/apt.yml` sign with
+  the CI secret and publish to GitHub Pages after a release tag's CI. The
+  deb job builds the repository with a throwaway key on every push, and apt
+  in a Debian container installs pbo from it and refuses a changed index and
+  a repository signed by another key (`tests/container/apt-repo.sh`).
+  SECURITY.md has the fingerprints and the supply chain; README installs
+  from the repository first.
+
 - **The packages check the storage plugin after a Proxmox VE upgrade.**
   pbo-pve-storage has a file trigger on `/usr/share/perl5/PVE/Storage.pm`: an
   upgrade that replaces PVE::Storage runs its postinst again, which runs the

@@ -285,3 +285,41 @@ pdeb="$OUT/pbo-pve-storage_${DEBVER}_all.deb"
 dpkg-deb --root-owner-group -Zxz --build "$PROOT" "$pdeb" >/dev/null
 ( cd "$OUT" && sha256sum "$(basename "$pdeb")" > "$(basename "$pdeb").sha256" )
 echo "$pdeb"
+
+# --- pbo-archive-keyring (all): the key of pbo's apt repository ------------
+# The public key (packaging/keyring/, its fingerprint in SECURITY.md) and the
+# deb822 source that names it with Signed-By, as Proxmox VE's own sources do:
+# the key signs this repository only, never anything else apt trusts.
+KROOT="$(mktemp -d)"; chmod 0755 "$KROOT"
+trap 'rm -rf "$ROOT" "$PROOT" "$KROOT"' EXIT
+install -d "$KROOT/DEBIAN" "$KROOT/usr/share/keyrings" "$KROOT/etc/apt/sources.list.d"
+install -m 0644 "$SRC/packaging/keyring/pbo-archive-keyring.pgp" "$KROOT/usr/share/keyrings/pbo-archive-keyring.pgp"
+cat > "$KROOT/etc/apt/sources.list.d/pbo.sources" <<'SRC'
+# pbo's apt repository: stable (the releases); testing adds the release candidates
+Types: deb
+URIs: https://tubalq.github.io/pbo/apt
+Suites: stable
+Components: main
+Signed-By: /usr/share/keyrings/pbo-archive-keyring.pgp
+SRC
+chmod 0644 "$KROOT/etc/apt/sources.list.d/pbo.sources"
+echo /etc/apt/sources.list.d/pbo.sources > "$KROOT/DEBIAN/conffiles"
+cat > "$KROOT/DEBIAN/control" <<CTL
+Package: pbo-archive-keyring
+Version: $DEBVER
+Architecture: all
+Maintainer: $MAINT
+Section: misc
+Priority: optional
+Homepage: https://github.com/TubalQ/pbo
+Description: OpenPGP key and apt source of pbo's repository
+ The public key that signs https://tubalq.github.io/pbo/apt and the apt
+ source that uses it (Signed-By, so the key is trusted for that repository
+ only). Install it once from a release; apt keeps pbo up to date from then on.
+CTL
+deb_doc "$KROOT" pbo-archive-keyring
+deb_finish "$KROOT"
+kdeb="$OUT/pbo-archive-keyring_${DEBVER}_all.deb"
+dpkg-deb --root-owner-group -Zxz --build "$KROOT" "$kdeb" >/dev/null
+( cd "$OUT" && sha256sum "$(basename "$kdeb")" > "$(basename "$kdeb").sha256" )
+echo "$kdeb"

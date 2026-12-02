@@ -276,6 +276,36 @@ disable` (and the package's prerm) remove the line first.
 pbo 0.4 had a web UI (`pbo-web`, port 8008); it was removed in 0.5 (first released in 0.6.0), together with
 its root helper. If you ran it, close TCP 8008 in the firewall.
 
+### Supply chain
+
+- **Releases** are signed git tags (an SSH signing key); CI builds the packages from
+  the tag and attaches them, each with its `.sha256`, to the GitHub release.
+- **The apt repository** (`https://tubalq.github.io/pbo/apt`, suites `stable` and
+  `testing`) is signed with an OpenPGP key of its own, used for nothing else:
+
+  | Key | Fingerprint | Use |
+  |---|---|---|
+  | primary (Ed25519, certify only, until 2031-12) | `B7A9 6A8D B1D1 217E 8332  E726 B0B7 819F 481F B306` | kept offline; makes, renews and revokes the subkey |
+  | subkey (Ed25519, sign, until 2028-12) | `DB89 6962 433F F9EB 1EDA  50BC 7E3E 509E 9594 8F83` | CI signs `Release` with it (`InRelease`, `Release.gpg`, SHA-512) |
+
+  `pbo-archive-keyring` installs the key as `/usr/share/keyrings/pbo-archive-keyring.pgp`
+  and a deb822 source with `Signed-By`: apt trusts the key for this repository only.
+  Check a key you fetched with `gpg --show-keys` against the table above.
+- **What CI checks before it publishes** (`.github/workflows/apt.yml`,
+  `packaging/publish-apt-repo.sh`): every package comes from a published release
+  and matches its `.sha256`; a `-dev` build is never published; every signature
+  verifies with sqv (what apt on Debian 13 uses) against the committed public key
+  (`packaging/keyring/`), so a wrong or foreign key in the CI secret fails the build,
+  not your apt. The indices are offered by hash (`Acquire-By-Hash`). On every push the
+  repository is also built with a throwaway key and apt in a Debian container must
+  install from it and refuse a changed index and another key.
+- **If the subkey leaks**, the offline primary key revokes it and certifies a new one;
+  a new `pbo-archive-keyring` carries the updated key. Until a host has it, apt still
+  accepts the old subkey's signatures.
+- **Not done yet**: the `Release` files have no `Valid-Until`, so a mirror or a
+  network attacker who serves an old, validly signed repository can hold a host back
+  from updates (not give it a package pbo never released).
+
 ### Out of scope
 
 Compromise of the Proxmox host's own boot chain or hypervisor, guests that are

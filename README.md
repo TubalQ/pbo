@@ -73,8 +73,29 @@ with a short status block (the version, "Not configured.", which timers run, "Ne
 pbo init"), enables no timer and leaves the Proxmox integration alone. `pbo init` does
 the setup.
 
-The packages of a [release](https://github.com/TubalQ/pbo/releases) (built by CI,
-`packaging/build-deb.sh` builds the same locally):
+From pbo's apt repository, signed with the key `B7A9 6A8D B1D1 217E 8332 E726 B0B7
+819F 481F B306` (see [SECURITY.md](SECURITY.md), "Supply chain"); apt keeps pbo up to
+date from then on:
+
+```bash
+curl -fsSLo /usr/share/keyrings/pbo-archive-keyring.pgp https://tubalq.github.io/pbo/apt/pbo-archive-keyring.pgp
+gpg --show-keys /usr/share/keyrings/pbo-archive-keyring.pgp   # check the fingerprint above
+cat > /etc/apt/sources.list.d/pbo.sources <<'EOF'
+Types: deb
+URIs: https://tubalq.github.io/pbo/apt
+Suites: stable
+Components: main
+Signed-By: /usr/share/keyrings/pbo-archive-keyring.pgp
+EOF
+apt update
+apt install pbo pbo-archive-keyring   # pbo-pve-storage too for the Proxmox integration
+pbo init
+```
+
+`pbo-archive-keyring` then owns the key and that source file (the suite `testing` adds
+the release candidates). Or the packages of a
+[release](https://github.com/TubalQ/pbo/releases) by hand (built by CI,
+`packaging/build-deb.sh` builds the same locally; each has a `.sha256`):
 
 ```bash
 apt install ./pbo_<version>_all.deb               # pulls restic, jq, zstd, ...

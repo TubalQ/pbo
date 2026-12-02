@@ -31,7 +31,7 @@ jobs:
           restic version
 
       - name: ShellCheck
-        run: shellcheck --severity=warning -x pbo install.sh lib/*.sh lib/vzdump-hook tests/*.sh tests/container/*.sh tests/mocks/* tests/integration/pve-storage.sh tests/integration/sftp.sh tests/integration/sftp-server.sh packaging/build-deb.sh packaging/gen-man.sh
+        run: shellcheck --severity=warning -x pbo install.sh lib/*.sh lib/vzdump-hook tests/*.sh tests/container/*.sh tests/mocks/* tests/integration/pve-storage.sh tests/integration/sftp.sh tests/integration/sftp-server.sh packaging/build-deb.sh packaging/gen-man.sh packaging/build-apt-repo.sh packaging/publish-apt-repo.sh
 
       - name: Syntax check
         run: |
@@ -151,6 +151,12 @@ jobs:
           for m in fresh upgrade remove; do
             docker run --rm -v "$PWD:/src:ro" debian:trixie bash /src/tests/container/deb-lifecycle.sh "$m" /src/dist /src/old
           done
+      - name: The apt repository in a Debian trixie container
+        # built and signed from these packages with a throwaway key (the real
+        # one signs only in the apt workflow); apt installs pbo from it and
+        # refuses a changed index and a repository signed by another key
+        # (tests/container/apt-repo.sh)
+        run: docker run --rm -v "$PWD:/src:ro" debian:trixie bash /src/tests/container/apt-repo.sh /src/dist
       - uses: actions/upload-artifact@v4
         with:
           name: pbo-deb
