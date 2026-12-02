@@ -3,6 +3,47 @@
 Versions follow [semver](https://semver.org/). Until 1.0, a minor bump can change
 behaviour; the entry says so when it does.
 
+## 0.7.5 (unreleased)
+
+### Added
+
+- **The packages check the storage plugin after a Proxmox VE upgrade.**
+  pbo-pve-storage has a file trigger on `/usr/share/perl5/PVE/Storage.pm`: an
+  upgrade that replaces PVE::Storage runs its postinst again, which runs the
+  hidden `pbo _plugin-check` (also after the package's own install or
+  upgrade). When PVE::Storage does not load the plugin (PVE then skips it:
+  the pbo storage is gone from the GUI and its backup jobs fail) it prints a
+  loud warning, logs an error and sends an alert at error level (ntfy and/or
+  Proxmox notifications, as configured). It never fails: a postinst that
+  fails would leave apt half done in the middle of a PVE upgrade. doctor
+  reports the same as a FAIL, as before.
+- **Removing pbo turns its timers off first** (prerm, on remove, not on an
+  upgrade: `pbo timers disable all`; offline where systemd does not run), so
+  no timer is left to start a unit whose program is gone.
+- **Purging pbo removes what pbo wrote itself**: the timers' schedule
+  drop-ins (`schedule.conf`) and the janitor's `User=` drop-in, and the
+  notification templates in `/etc/pve` that are still byte for byte the ones
+  it shipped, on a single node only (pmxcfs shares them with every node of a
+  cluster, where others may still use pbo). A drop-in of the admin's own, a
+  template the admin changed, `/etc/pbo` (the DR key), the cache (the local
+  repo), the state and the logs stay; purge says so.
+
+### Changed
+
+- **Package hygiene, lintian clean**: both packages carry `DEBIAN/md5sums`,
+  `Installed-Size`, a `changelog.gz` in Debian's format (pointing at the
+  compressed CHANGELOG.md) and a machine-readable copyright file with the
+  licence text; `Depends: util-linux (>= 2.38)` (an essential package needs a
+  version), `Breaks: pbo-web (<< 0.6~)`; the maintainer scripts call `pbo`
+  through PATH; a lintian override for pbo-mount.service, which is started on
+  demand and never enabled. CI runs lintian in the Debian container and fails
+  on an error.
+- The container test covers the rest of the packages' life: lintian, the
+  file trigger (a stand-in PVE upgrade that breaks PVE::Storage: a warning,
+  apt still ends with 0, nothing half configured), the removal guard of
+  pbo-pve-storage, remove (the timers disabled) and purge (only pbo's own
+  files go).
+
 ## 0.7.4 (2026-12-01)
 
 ### Added

@@ -86,7 +86,7 @@ source "${SELF_DIR}/lib/complete.sh"
 # shellcheck source=lib/manpage.sh
 source "${SELF_DIR}/lib/manpage.sh"
 
-readonly VERSION="0.7.4"
+readonly VERSION="0.7.5-dev"
 
 # ---------------------------------------------------------------------------
 # Global flags (before the subcommand). --json and --dry-run are global and
@@ -724,6 +724,7 @@ main() {
         _vzdump-hook)  rdo_vzdump_hook "$@" ;;
         integrate)     rdo_integrate "$@" ;;
         key)           rdo_key "$@" ;;
+        _plugin-check) _plugin_check "$@" ;;   # hidden: pbo-pve-storage's postinst (lib/integrate.sh)
         notify-test)   rdo_notify_test ;;
         metrics)       cmd_metrics "$@" ;;
         # help and config template: _pbo_stateless, before load_config

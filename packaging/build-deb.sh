@@ -18,6 +18,45 @@ trap 'rm -rf "$ROOT" "$PROOT"' EXIT
 # unit files point at the install.sh paths; packages use /usr/lib/pbo and /usr/sbin
 unit_rewrite() { sed 's#/usr/local/lib/pbo/#/usr/lib/pbo/#g; s#/usr/local/sbin/pbo#/usr/sbin/pbo#g' "$1"; }
 
+# The date of this version: the release date in CHANGELOG.md, else
+# SOURCE_DATE_EPOCH, else the last commit, else now (a -dev build).
+deb_date() {
+    local d e
+    d="$(sed -n "s/^## ${VER} (\([0-9]\{4\}-[0-9]\{2\}-[0-9]\{2\}\))$/\1/p" "$SRC/CHANGELOG.md" | head -1)"
+    if [[ -n "$d" ]]; then e="$(date -u -d "$d 12:00" +%s)"
+    elif [[ -n "${SOURCE_DATE_EPOCH:-}" ]]; then e="$SOURCE_DATE_EPOCH"
+    else e="$(git -C "$SRC" log -1 --format=%ct 2>/dev/null || date -u +%s)"; fi
+    LC_ALL=C date -u -R -d "@$e"
+}
+# deb_doc ROOT PKG: the package's changelog.gz (a native package: Debian's
+# format, one entry pointing at CHANGELOG.md) and its copyright in the
+# machine-readable format (DEP-5) with the licence text
+deb_doc() {
+    local root="$1" pkg="$2" doc="$1/usr/share/doc/$2"
+    install -d "$doc"
+    printf '%s (%s) unstable; urgency=medium\n\n  * pbo %s: the changes are in /usr/share/doc/pbo/CHANGELOG.md.gz.\n\n -- %s  %s\n' \
+        "$pkg" "$DEBVER" "$VER" "$MAINT" "$(deb_date)" | gzip -9n > "$doc/changelog.gz"
+    {
+        printf 'Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/\nUpstream-Name: pbo\n'
+        printf 'Upstream-Contact: https://github.com/TubalQ/pbo/issues\nSource: https://github.com/TubalQ/pbo\n\n'
+        printf 'Files: *\nCopyright: 2025-2026 TubalQ\nLicense: AGPL-3.0-or-later\n\nLicense: AGPL-3.0-or-later\n'
+        sed -e 's/^[[:space:]]*$/./' -e 's/^/ /' "$SRC/LICENSE"
+    } > "$doc/copyright"
+    chmod 0644 "$doc/changelog.gz" "$doc/copyright"
+}
+# deb_finish ROOT: DEBIAN/md5sums (every file but the conffiles, as
+# dh_md5sums makes it) and Installed-Size (KiB) in DEBIAN/control
+deb_finish() {
+    local root="$1" size
+    ( cd "$root" && find . -path ./DEBIAN -prune -o -type f -print | sed 's#^\./##' | LC_ALL=C sort \
+        | grep -vxF -f <(sed 's#^/##' DEBIAN/conffiles 2>/dev/null || true) \
+        | xargs -r -d '\n' md5sum > DEBIAN/md5sums )
+    chmod 0644 "$root/DEBIAN/md5sums"
+    size="$(du -s -k --apparent-size --exclude=DEBIAN "$root" | cut -f1)"
+    sed -i "/^Architecture:/a Installed-Size: $size" "$root/DEBIAN/control"
+}
+MAINT='TubalQ <71977914+TubalQ@users.noreply.github.com>'
+
 install -d "$ROOT/DEBIAN" "$ROOT/usr/lib/pbo/lib" "$ROOT/usr/sbin" \
            "$ROOT/usr/lib/systemd/system" "$ROOT/usr/share/doc/pbo/examples"
 install -m 0755 "$SRC/pbo" "$ROOT/usr/lib/pbo/pbo"
@@ -38,8 +77,9 @@ printf "complete -o default -C '/usr/sbin/pbo _complete' pbo\n" > "$ROOT/usr/sha
 chmod 0644 "$ROOT/usr/share/man/man8/pbo.8.gz" "$ROOT/usr/share/man/man5/pbo.conf.5.gz" "$ROOT/usr/share/bash-completion/completions/pbo"
 install -d "$ROOT/etc/logrotate.d"; install -m 0644 "$SRC/etc/logrotate.d/pbo" "$ROOT/etc/logrotate.d/pbo"
 install -d "$ROOT/usr/share/pbo/templates"; install -m 0644 "$SRC"/templates/pbo-*.hbs "$ROOT/usr/share/pbo/templates/"
-install -m 0644 "$SRC"/README.md "$SRC"/RUNBOOK.md "$SRC"/SECURITY.md "$SRC"/CHANGELOG.md "$ROOT/usr/share/doc/pbo/"
-install -m 0644 "$SRC"/LICENSE "$ROOT/usr/share/doc/pbo/copyright"
+install -m 0644 "$SRC"/README.md "$SRC"/RUNBOOK.md "$SRC"/SECURITY.md "$ROOT/usr/share/doc/pbo/"
+gzip -9n -c "$SRC/CHANGELOG.md" > "$ROOT/usr/share/doc/pbo/CHANGELOG.md.gz"; chmod 0644 "$ROOT/usr/share/doc/pbo/CHANGELOG.md.gz"
+deb_doc "$ROOT" pbo
 
 # restic >= 0.14.0: the default of RESTIC_MIN (lib/config_schema.sh; doctor and
 # install.sh check the config's own minimum). acl: setfacl/getfacl for the
@@ -49,9 +89,9 @@ Package: pbo
 Version: $DEBVER
 Architecture: all
 Maintainer: TubalQ <71977914+TubalQ@users.noreply.github.com>
-Depends: bash (>= 5), restic (>= 0.14.0), jq, zstd, util-linux, acl, curl, openssl, openssh-client
+Depends: bash (>= 5), restic (>= 0.14.0), jq, zstd, util-linux (>= 2.38), acl, curl, openssl, openssh-client
 Suggests: proxmox-ve
-Breaks: pbo-web
+Breaks: pbo-web (<< 0.6~)
 Section: admin
 Priority: optional
 Homepage: https://github.com/TubalQ/pbo
@@ -82,7 +122,7 @@ if [ "$1" = configure ]; then
     # this re-applies a config edited by hand), the template check and the
     # status block. It asks nothing, never enables or disables a timer, never
     # touches the Proxmox integration, and never fails configure.
-    /usr/sbin/pbo _post-install --layout deb --quiet </dev/null || true
+    pbo _post-install --layout deb --quiet </dev/null || true
     if [ ! -f /etc/pbo/config ]; then
         # the status block names 'pbo init', the whole setup of a PVE host; a
         # janitor is set up by hand
@@ -91,14 +131,56 @@ if [ "$1" = configure ]; then
     fi
 fi
 PI
+cat > "$ROOT/DEBIAN/prerm" <<'PR'
+#!/bin/sh
+set -e
+# remove (not an upgrade): the timers off before the program goes, so none of
+# them starts a unit whose program is gone. `pbo timers disable all` is the one
+# switch; without a running systemd (a chroot, a container) the units are
+# disabled offline. Never fails: a prerm that fails blocks the removal.
+case "$1" in
+    remove|deconfigure)
+        pbo timers disable all </dev/null >/dev/null 2>&1 \
+            || systemctl disable pbo.timer pbo-prune.timer pbo-verify.timer pbo-test-restore.timer pbo-janitor.timer >/dev/null 2>&1 \
+            || true
+        ;;
+esac
+exit 0
+PR
 cat > "$ROOT/DEBIAN/postrm" <<'PR'
 #!/bin/sh
 set -e
 command -v systemctl >/dev/null 2>&1 && systemctl daemon-reload || true
-# purge keeps /etc/pbo: it holds the DR key, and losing it loses the backups.
-if [ "$1" = purge ]; then echo "pbo: /etc/pbo left in place (DR key). Remove it yourself when you're sure."; fi
+if [ "$1" = purge ]; then
+    # what pbo wrote itself: the timers' schedule drop-ins (pbo timers apply)
+    # and the janitor's User= drop-in; a drop-in of the admin's own stays
+    for f in /etc/systemd/system/pbo*.timer.d/schedule.conf /etc/systemd/system/pbo-janitor.service.d/user.conf; do
+        [ -f "$f" ] || continue
+        rm -f "$f"; rmdir "${f%/*}" 2>/dev/null || true
+    done
+    # the notification templates pbo copied into /etc/pve, only those still
+    # byte for byte the ones it shipped, and only on a single node: pmxcfs
+    # shares them with every node of a cluster, where others may still use pbo
+    T=/etc/pve/notification-templates/default
+    if [ -d "$T" ] && [ ! -e /etc/pve/corosync.conf ]; then
+        echo "@TEMPLATE_SUMS@" | while read -r sum name; do
+            [ -n "$name" ] && [ -f "$T/$name" ] || continue
+            [ "$(sha256sum "$T/$name" | cut -d' ' -f1)" = "$sum" ] && rm -f "$T/$name"
+        done
+    elif [ -d "$T" ]; then
+        echo "pbo: a cluster: the notification templates in $T stay (other nodes may use them)."
+    fi
+    command -v systemctl >/dev/null 2>&1 && systemctl daemon-reload || true
+    # purge keeps /etc/pbo: it holds the DR key, and losing it loses the backups;
+    # the cache (the local repo), the state and the logs stay as well
+    echo "pbo: /etc/pbo left in place (DR key), and /var/cache/pbo, /var/lib/pbo, /var/log/pbo. Remove them yourself when you're sure."
+fi
 PR
-chmod 0755 "$ROOT/DEBIAN/postinst" "$ROOT/DEBIAN/postrm"
+# the sha256 of each shipped template, one "sum name" per line, into postrm
+tsums="$(cd "$SRC/templates" && sha256sum pbo-*.hbs | sed 's/  / /')"
+TSUMS="$tsums" perl -0pi -e 's/\@TEMPLATE_SUMS\@/$ENV{TSUMS}/' "$ROOT/DEBIAN/postrm"
+chmod 0755 "$ROOT/DEBIAN/postinst" "$ROOT/DEBIAN/prerm" "$ROOT/DEBIAN/postrm"
+deb_finish "$ROOT"
 
 mkdir -p "$OUT"
 deb="$OUT/pbo_${DEBVER}_all.deb"
@@ -121,7 +203,11 @@ for u in pbo-catalog.service pbo-catalog.timer pbo-mount.service; do
 done
 # the vzdump hook (ADR 0006 amendment 8): `pbo integrate enable` names it in vzdump.conf
 install -d "$PROOT/usr/lib/pbo"; install -m 0755 "$SRC/lib/vzdump-hook" "$PROOT/usr/lib/pbo/vzdump-hook"
-install -m 0644 "$SRC"/LICENSE "$PROOT/usr/share/doc/pbo-pve-storage/copyright"
+deb_doc "$PROOT" pbo-pve-storage
+# pbo-mount.service is started on demand (by pbo catalog mount), never enabled
+install -d "$PROOT/usr/share/lintian/overrides"
+printf 'pbo-pve-storage: systemd-service-file-missing-install-key [usr/lib/systemd/system/pbo-mount.service]\n' > "$PROOT/usr/share/lintian/overrides/pbo-pve-storage"
+chmod 0644 "$PROOT/usr/share/lintian/overrides/pbo-pve-storage"
 cat > "$PROOT/DEBIAN/control" <<CTL
 Package: pbo-pve-storage
 Version: $DEBVER
@@ -140,7 +226,9 @@ Description: Proxmox VE storage plugin for pbo
 CTL
 # pve-manager restarts pvedaemon, pveproxy, pvestatd and pvescheduler on this
 # trigger, so they load (or unload) the plugin.
-echo "activate-noawait pve-api-updates" > "$PROOT/DEBIAN/triggers"
+# The file trigger: a PVE upgrade that replaces PVE::Storage runs this
+# package's postinst (triggered), which checks that the plugin still loads.
+printf 'activate-noawait pve-api-updates\ninterest-noawait /usr/share/perl5/PVE/Storage.pm\n' > "$PROOT/DEBIAN/triggers"
 cat > "$PROOT/DEBIAN/postinst" <<'PI'
 #!/bin/sh
 set -e
@@ -151,8 +239,17 @@ if [ "$1" = configure ]; then
     # the same end as pbo's own postinst (lib/init.sh): the catalogue and mount
     # units are new here, and the status block names the timers that run. It
     # never enables a timer, never adds the storage, never fails configure.
-    /usr/sbin/pbo _post-install --layout deb --quiet </dev/null || true
+    pbo _post-install --layout deb --quiet </dev/null || true
+    # does PVE::Storage load the plugin? A loud warning and an alert if not
+    pbo _plugin-check --quiet </dev/null || true
 fi
+# a PVE upgrade replaced PVE::Storage (the file trigger): check again. A
+# failing check never fails this script: a postinst that fails would leave
+# apt half done in the middle of a PVE upgrade.
+if [ "$1" = triggered ]; then
+    pbo _plugin-check </dev/null || true
+fi
+exit 0
 PI
 cat > "$PROOT/DEBIAN/prerm" <<'PR'
 #!/bin/sh
@@ -183,6 +280,7 @@ set -e
 command -v systemctl >/dev/null 2>&1 && systemctl daemon-reload || true
 PR
 chmod 0755 "$PROOT/DEBIAN/postinst" "$PROOT/DEBIAN/prerm" "$PROOT/DEBIAN/postrm"
+deb_finish "$PROOT"
 pdeb="$OUT/pbo-pve-storage_${DEBVER}_all.deb"
 dpkg-deb --root-owner-group -Zxz --build "$PROOT" "$pdeb" >/dev/null
 ( cd "$OUT" && sha256sum "$(basename "$pdeb")" > "$(basename "$pdeb").sha256" )

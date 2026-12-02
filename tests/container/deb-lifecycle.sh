@@ -5,6 +5,9 @@
 #   deb-lifecycle.sh fresh   DIST          both packages on a clean image
 #   deb-lifecycle.sh upgrade DIST OLD      the 0.6.0 packages, a config written
 #                                          by 0.6.0, then the upgrade to DIST
+#   deb-lifecycle.sh remove  DIST          lintian; the file trigger (a PVE
+#                                          upgrade that breaks PVE::Storage);
+#                                          the removal guard; remove; purge
 #
 # DIST holds the packages under test (packaging/build-deb.sh), OLD the 0.6.0
 # release packages (their sha256 is pinned below). Run as root, inside a
@@ -18,9 +21,9 @@
 # host, and the timer state is read from the unit symlinks.
 set -uo pipefail
 mode="${1:-}"; dist="${2:-}"; old="${3:-}"
-case "$mode" in fresh|upgrade) ;; *) echo "usage: $0 fresh DIST | upgrade DIST OLD" >&2; exit 64 ;; esac
+case "$mode" in fresh|upgrade|remove) ;; *) echo "usage: $0 fresh DIST | upgrade DIST OLD | remove DIST" >&2; exit 64 ;; esac
 [[ -d "$dist" ]] || { echo "no package directory: $dist" >&2; exit 64; }
-[[ "$mode" == fresh || -d "$old" ]] || { echo "no 0.6.0 package directory: $old" >&2; exit 64; }
+[[ "$mode" != upgrade || -d "$old" ]] || { echo "no 0.6.0 package directory: $old" >&2; exit 64; }
 (( EUID == 0 )) || { echo "run as root, in a throwaway container" >&2; exit 64; }
 
 pass=0 fail=0
@@ -40,10 +43,11 @@ apt-get install -y -qq --no-install-recommends systemd >"$W/apt-systemd.log" 2>&
     || { show "$W/apt-systemd.log"; echo "installing systemd failed"; exit 1; }
 
 # the stand-ins for the two Proxmox packages pbo-pve-storage depends on
-standin() {   # NAME VERSION
-    local d="$W/standin-$1"
+standin() {   # NAME VERSION [PATH CONTENT]: PATH (with CONTENT) is the one file it ships
+    local d="$W/standin-$1-$2"
     mkdir -p "$d/DEBIAN"
-    printf 'Package: %s\nVersion: %s\nArchitecture: all\nMaintainer: pbo CI <ci@invalid>\nDescription: empty stand-in for CI\n pbo test image only; carries no files.\n' "$1" "$2" > "$d/DEBIAN/control"
+    printf 'Package: %s\nVersion: %s\nArchitecture: all\nMaintainer: pbo CI <ci@invalid>\nDescription: stand-in for CI\n pbo test image only.\n' "$1" "$2" > "$d/DEBIAN/control"
+    if [[ -n "${3:-}" ]]; then mkdir -p "$d/$(dirname "$3")"; printf '%s\n' "$4" > "$d/$3"; fi
     dpkg-deb --root-owner-group --build "$d" "$W/$1_$2_all.deb" >/dev/null
 }
 standin libpve-storage-perl 9.1.26
@@ -71,7 +75,7 @@ install_pkgs() {
 if [[ "$mode" == fresh ]]; then
     echo "== fresh: pbo $new_ver and pbo-pve-storage on a clean image"
     install_pkgs "both packages install without a terminal" "$W/install.log" \
-        "$W"/libpve-storage-perl_*.deb "$W"/pve-manager_*.deb "$new_pbo" "$new_pve"
+        "$W"/libpve-storage-perl_9.1.26_all.deb "$W"/pve-manager_*.deb "$new_pbo" "$new_pve"
     show "$W/install.log" | grep -E '^    \| (pbo|pbo-pve-storage|Not configured|Configured|Timers|Next):?' || true
     check "the status block names the version and the layout" \
         grep -qF "pbo $(/usr/sbin/pbo --version 2>/dev/null | awk '{print $NF}') installed (layout: deb)." "$W/install.log"
@@ -102,6 +106,55 @@ if [[ "$mode" == fresh ]]; then
         ok "pbo setup with stdin not a terminal is refused (64) and names pbo init --answers"
     else bad "pbo setup with stdin not a terminal is refused (64) and names pbo init --answers (exit $rc)"; show "$W/setup.log"; fi
     check "the refused setup writes no config" test ! -e /etc/pbo/config
+elif [[ "$mode" == remove ]]; then
+    echo "== remove: lintian, the file trigger, the removal guard, remove, purge ($new_ver)"
+    install_pkgs "both packages install" "$W/install.log" "$W"/libpve-storage-perl_9.1.26_all.deb "$W"/pve-manager_*.deb "$new_pbo" "$new_pve"
+    # lintian: Debian's own checks of the packages; an error fails the test
+    apt-get install -y -qq --no-install-recommends lintian >"$W/apt-lintian.log" 2>&1 || { show "$W/apt-lintian.log"; echo "installing lintian failed"; exit 1; }
+    rc=0; lintian --fail-on error --tag-display-limit 0 --display-info "$new_pbo" "$new_pve" >"$W/lintian.log" 2>&1 || rc=$?
+    if (( rc == 0 )); then ok "lintian: no error ($(grep -c '^[WI]:' "$W/lintian.log") warning/info tag(s))"; else bad "lintian: errors (exit $rc)"; fi
+    show "$W/lintian.log"
+    # the file trigger: a PVE upgrade that replaces PVE::Storage with one the
+    # plugin cannot load into: a loud warning, and apt still ends with 0
+    standin libpve-storage-perl 9.1.27 usr/share/perl5/PVE/Storage.pm 'package PVE::Storage; die "stand-in: broken on purpose\n"; 1;'
+    install_pkgs "a PVE upgrade that breaks PVE::Storage installs (apt exit 0)" "$W/trigger.log" "$W"/libpve-storage-perl_9.1.27_all.deb
+    check "the file trigger ran the plugin check: a loud warning" grep -q 'pbo: WARNING: PVE::Storage does not load the pbo storage plugin' "$W/trigger.log"
+    check "no package is left half configured" test -z "$(dpkg --audit 2>&1)"
+    # the removal guard of pbo-pve-storage: refused while a pbo storage is configured
+    mkdir -p /etc/pve; printf 'pbo: pbo\n\tpath /var/cache/pbo/spool\n' > /etc/pve/storage.cfg
+    rc=0; apt-get remove -y pbo-pve-storage </dev/null >"$W/remove-guard.log" 2>&1 || rc=$?
+    sed -i 's/\r$//' "$W/remove-guard.log"
+    if (( rc != 0 )) && grep -q 'a storage of type pbo is still configured' "$W/remove-guard.log" && [[ "$(dpkg-query -W -f='${Status}' pbo-pve-storage 2>/dev/null)" == "install ok installed" ]]; then
+        ok "removing pbo-pve-storage is refused while storage.cfg has a pbo storage (the package stays)"
+    else bad "removal guard (apt exit $rc)"; show "$W/remove-guard.log"; fi
+    rm -f /etc/pve/storage.cfg
+    dpkg --configure -a >/dev/null 2>&1 || true
+    install_pkgs "with the storage gone, pbo-pve-storage is removed" "$W/remove-pve.log" pbo-pve-storage-
+    # remove pbo with timers enabled: they are disabled first; /etc/pbo stays
+    systemctl enable pbo.timer pbo-prune.timer >/dev/null 2>&1 || true
+    check "two timers enabled before the removal" test "$(wants | wc -l)" -ge 2
+    install_pkgs "pbo is removed" "$W/remove-pbo.log" pbo-
+    check "the removal disabled the timers" test -z "$(wants)"
+    check "remove keeps /etc/pbo" test -d /etc/pbo
+    check "pbo is removed, its config files kept" test "$(dpkg-query -W -f='${Status}' pbo 2>/dev/null)" = "deinstall ok config-files"
+    # purge: what pbo wrote goes (its schedule drop-ins, the templates as
+    # shipped on a single node); the admin's own drop-in, a changed template
+    # and /etc/pbo stay
+    mkdir -p /etc/systemd/system/pbo.timer.d /etc/systemd/system/pbo.service.d /etc/pve/notification-templates/default "$W/x"
+    printf '[Timer]\nOnCalendar=\nOnCalendar=*-*-* 03:00:00\n' > /etc/systemd/system/pbo.timer.d/schedule.conf
+    printf '[Service]\nEnvironment=LOCAL=1\n' > /etc/systemd/system/pbo.service.d/10-local.conf
+    dpkg-deb --fsys-tarfile "$new_pbo" | tar -x -C "$W/x" ./usr/share/pbo/templates
+    cp "$W"/x/usr/share/pbo/templates/pbo-*.hbs /etc/pve/notification-templates/default/
+    printf 'changed by the admin\n' >> /etc/pve/notification-templates/default/pbo-body.html.hbs
+    printf 'pbo: /etc/pbo is kept\n' > /etc/pbo/marker
+    install_pkgs "pbo is purged" "$W/purge.log" pbo_
+    check "purge says what it leaves" grep -q '/etc/pbo left in place' "$W/purge.log"
+    check "purge removed pbo's schedule drop-in (and its empty directory)" test ! -e /etc/systemd/system/pbo.timer.d
+    check "purge kept the admin's own drop-in" test -f /etc/systemd/system/pbo.service.d/10-local.conf
+    check "purge removed the templates still as shipped" test ! -e /etc/pve/notification-templates/default/pbo-subject.txt.hbs -a ! -e /etc/pve/notification-templates/default/pbo-body.txt.hbs
+    check "purge kept a template the admin changed" test -f /etc/pve/notification-templates/default/pbo-body.html.hbs
+    check "purge kept /etc/pbo (the DR key lives there)" test -f /etc/pbo/marker
+    check "pbo is gone" test -z "$(dpkg-query -W -f='${Status}' pbo 2>/dev/null | grep -v 'not-installed')"
 else
     echo "== upgrade: pbo 0.6.0 with a config, then pbo $new_ver"
     old_pbo="$old/pbo_0.6.0_all.deb" old_pve="$old/pbo-pve-storage_0.6.0_all.deb"
@@ -111,7 +164,7 @@ else
         sh -c "printf '%s  %s\n' $OLD_SHA_PVE '$old_pve' | sha256sum -c --quiet"
     (( fail == 0 )) || { echo "== $mode: $pass passed, $fail failed"; exit 1; }
     install_pkgs "the 0.6.0 packages install" "$W/install-old.log" \
-        "$W"/libpve-storage-perl_*.deb "$W"/pve-manager_*.deb "$old_pbo" "$old_pve"
+        "$W"/libpve-storage-perl_9.1.26_all.deb "$W"/pve-manager_*.deb "$old_pbo" "$old_pve"
     rc=0; /usr/sbin/pbo config set KEEP_OFFSITE_DAILY 9 --yes </dev/null >"$W/set.log" 2>&1 || rc=$?
     if (( rc == 0 )) && [[ -f /etc/pbo/config ]]; then ok "0.6.0 writes a config (pbo config set)"
     else bad "0.6.0 writes a config (pbo config set, exit $rc)"; show "$W/set.log"; fi

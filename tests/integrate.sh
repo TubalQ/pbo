@@ -169,6 +169,17 @@ PBO_PVE_PLUGIN_PATH="$RUN/plugin/nope.pm" P integrate enable both --yes
     && ok "plugin missing: refused, with the install step of this layout (a checkout: its install.sh)" || bad "plugin missing: rc=$rc $(tail -1 "$RUN/err")"
 PBO_PVE_PLUGIN_CHECK=false P integrate enable both --yes
 [[ $rc == 69 ]] && grep -q 'does not load into PVE::Storage' "$RUN/err" && ok "plugin not loadable: refused" || bad "plugin load: rc=$rc $(tail -1 "$RUN/err")"
+# _plugin-check (pbo-pve-storage's postinst, and its file trigger after a PVE
+# upgrade): a plugin that loads says so; one that does not gives a loud
+# warning and an error log line, never a failing exit; no plugin: nothing
+P _plugin-check </dev/null
+[[ $rc == 0 && "$out" == *"the storage plugin loads into PVE::Storage"* ]] && ok "_plugin-check: a plugin that loads (exit 0)" || bad "plugin-check ok: rc=$rc $out $(cat "$RUN/err")"
+: > "$RUN/log/pbo.log"
+PBO_PVE_PLUGIN_CHECK=false P _plugin-check --quiet </dev/null
+[[ $rc == 0 && -z "$out" ]] && grep -q 'pbo: WARNING: PVE::Storage does not load the pbo storage plugin' "$RUN/err" && grep -q 'plugin check: PVE::Storage does not load' "$RUN/log/pbo.log" \
+    && ok "_plugin-check: a plugin that does not load: a warning on stderr and in the log, still exit 0 (a postinst never fails apt)" || bad "plugin-check fail: rc=$rc $out $(cat "$RUN/err")"
+PBO_PVE_PLUGIN_PATH="$RUN/plugin/nope.pm" P _plugin-check --quiet </dev/null
+[[ $rc == 0 && -z "$out" && ! -s "$RUN/err" ]] && ok "_plugin-check without the plugin: nothing to check, silent" || bad "plugin-check none: rc=$rc $out $(cat "$RUN/err")"
 PBO_VZDUMP_HOOK="$RUN/nohook" P integrate enable both --yes
 [[ $rc == 69 ]] && grep -q "the vzdump hook $RUN/nohook is missing or not executable" "$RUN/err" && ok "hook missing: refused (a script: line to nothing fails every vzdump)" || bad "hook missing: rc=$rc $(tail -1 "$RUN/err")"
 TEST_ALLOW=/proc/pbo-spool PVE_SPOOL_DIR=/proc/pbo-spool P integrate enable both --yes

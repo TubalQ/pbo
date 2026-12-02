@@ -301,8 +301,8 @@ if command -v dpkg-deb >/dev/null 2>&1; then
         deb_ok=1
         ok "the .deb packages build (TMPDIR in the run directory)"
         ctl="$(dpkg-deb -f "$RUN"/dist/pbo_*_all.deb Depends)"
-        [[ ", $ctl," == *", acl,"* && ", $ctl," == *", util-linux,"* && "$ctl" == *"restic (>= 0.14.0)"* ]] \
-            && ok "deb Depends: acl, util-linux, restic >= 0.14.0 (RESTIC_MIN's default)" || bad "Depends: $ctl"
+        [[ ", $ctl," == *", acl,"* && ", $ctl," == *", util-linux (>= 2.38),"* && "$ctl" == *"restic (>= 0.14.0)"* ]] \
+            && ok "deb Depends: acl, util-linux (>= 2.38: an essential package needs a version), restic >= 0.14.0 (RESTIC_MIN's default)" || bad "Depends: $ctl"
     else
         bad "build-deb.sh failed: $(tail -5 "$RUN/build-deb.log")"
     fi
@@ -402,8 +402,14 @@ else
     [[ $rc == 0 && -s "$PI/pbo.calls" ]] && ok "deb postinst: a pbo _post-install that fails never fails configure" || bad "postinst fail: rc=$rc $out"
     : > "$PI/pbo.calls"
     out="$(STUB_RC=1 PATH="$PI/bin:$RUN/bin:$PATH" MOCK_LOG="$PI/systemctl.calls" sh "$PI/ppostinst" configure </dev/null 2>&1)"; rc=$?
-    [[ $rc == 0 && "$(cat "$PI/pbo.calls")" == '_post-install --layout deb --quiet' ]] && grep -q 'storage.cfg was not changed' <<<"$out" \
-        && ok "pbo-pve-storage's postinst calls pbo _post-install --layout deb --quiet too, and never fails configure on it" || bad "ppostinst: rc=$rc $(cat "$PI/pbo.calls") $out"
+    [[ $rc == 0 && "$(cat "$PI/pbo.calls")" == $'_post-install --layout deb --quiet\n_plugin-check --quiet' ]] && grep -q 'storage.cfg was not changed' <<<"$out" \
+        && ok "pbo-pve-storage's postinst calls pbo _post-install --layout deb --quiet too, then the plugin check, and never fails configure on them" || bad "ppostinst: rc=$rc $(cat "$PI/pbo.calls") $out"
+    # the file trigger (a PVE upgrade replaced PVE::Storage): the plugin check
+    # again, and a failing one never fails the trigger either
+    : > "$PI/pbo.calls"
+    out="$(STUB_RC=1 PATH="$PI/bin:$RUN/bin:$PATH" MOCK_LOG="$PI/systemctl.calls" sh "$PI/ppostinst" triggered /usr/share/perl5/PVE/Storage.pm </dev/null 2>&1)"; rc=$?
+    [[ $rc == 0 && "$(cat "$PI/pbo.calls")" == '_plugin-check' ]] && ! grep -q 'storage.cfg was not changed' <<<"$out" \
+        && ok "pbo-pve-storage's postinst triggered (PVE::Storage replaced): the plugin check only, never failing" || bad "ppostinst triggered: rc=$rc $(cat "$PI/pbo.calls") $out"
 fi
 
 # ============================================================================

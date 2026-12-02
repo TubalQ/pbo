@@ -154,6 +154,30 @@ _integ_plugin_loads() {
     "${t[@]}" perl -MPVE::Storage -e 'PVE::Storage::Plugin->lookup("pbo") or die' >/dev/null 2>&1
 }
 
+# _plugin_check [--quiet] (hidden `pbo _plugin-check`): pbo-pve-storage's
+# postinst runs it after an install or upgrade of the package (configure) and
+# when a PVE upgrade replaced PVE::Storage (its file trigger). It asks whether
+# PVE::Storage loads the plugin; if not, a loud warning on stderr and an alert
+# at error level (ntfy and/or Proxmox notifications, as configured): PVE then
+# skips the plugin, so the pbo storage is gone from the GUI and its backup jobs
+# fail. It always returns 0: a postinst that fails would leave apt half done
+# in the middle of a PVE upgrade. doctor reports the same as a FAIL.
+_plugin_check() {
+    local quiet=0 pp msg
+    [[ "${1:-}" == --quiet ]] && quiet=1
+    pp="$(_integ_plugin_path)"
+    [[ -f "$pp" ]] || { (( quiet )) || echo "pbo: no storage plugin at $pp: nothing to check"; return 0; }
+    if _integ_plugin_loads; then
+        (( quiet )) || echo "pbo: the storage plugin loads into PVE::Storage ($pp)"
+        return 0
+    fi
+    msg="PVE::Storage does not load the pbo storage plugin ($pp): PVE skips it, so the pbo storage is not available and the PVE backup jobs to it fail. Check: journalctl -u pvedaemon; pbo doctor; after a fix: systemctl reload-or-restart pvedaemon pveproxy pvestatd pvescheduler"
+    printf 'pbo: WARNING: %s\n' "$msg" >&2
+    log_error "plugin check: $msg"
+    _notify high error "pbo: the storage plugin does not load on $(_local_node 2>/dev/null || hostname -s)" "$msg"
+    return 0
+}
+
 # _integ_id_valid ID: a storage id PVE takes: PVE::JSONSchema::parse_id (the
 # check behind the pve-storage-id format): at least 2 characters, a letter
 # first, then letters, digits, '-', '_' and '.', and a letter or digit last,
