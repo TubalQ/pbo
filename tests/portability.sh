@@ -341,13 +341,13 @@ if command -v dpkg-deb >/dev/null 2>&1; then
         # packaging/check-release-debs.sh (the apt workflow): by content, so a
         # release candidate's package passes under the name GitHub gives it
         # ("~" stored as "."); a changed package or one without .sha256 fails
-        CK="$RUN/check-debs"; mkdir -p "$CK/ok" "$CK/changed" "$CK/unlisted"
+        mkdir -p "$PRE/ck/ok" "$PRE/ck/changed" "$PRE/ck/unlisted"   # (PRE: the run directory above)
         d1="$(ls "$RUN"/dist/pbo_*_all.deb | head -1)"
-        cp "$d1" "$CK/ok/pbo_0.6.0.rc1_all.deb"
-        printf '%s  pbo_0.6.0~rc1_all.deb\n' "$(sha256sum < "$d1" | cut -d' ' -f1)" > "$CK/ok/pbo_0.6.0.rc1_all.deb.sha256"
-        cp "$CK"/ok/* "$CK/changed/"; printf 'x' >> "$CK/changed/pbo_0.6.0.rc1_all.deb"
-        cp "$CK/ok/pbo_0.6.0.rc1_all.deb" "$CK/unlisted/"
-        res=''; for c in ok changed unlisted; do bash packaging/check-release-debs.sh "$CK/$c" > /dev/null 2>&1; res+="$? "; done
+        cp "$d1" "$PRE/ck/ok/pbo_0.6.0.rc1_all.deb"
+        printf '%s  pbo_0.6.0~rc1_all.deb\n' "$(sha256sum < "$d1" | cut -d' ' -f1)" > "$PRE/ck/ok/pbo_0.6.0.rc1_all.deb.sha256"
+        cp "$PRE"/ck/ok/* "$PRE/ck/changed/"; printf 'x' >> "$PRE/ck/changed/pbo_0.6.0.rc1_all.deb"
+        cp "$PRE/ck/ok/pbo_0.6.0.rc1_all.deb" "$PRE/ck/unlisted/"
+        res=''; for c in ok changed unlisted; do bash packaging/check-release-debs.sh "$PRE/ck/$c" > /dev/null 2>&1; res+="$? "; done
         [[ "$res" == "0 1 1 " ]] && ok "check-release-debs.sh: a release candidate's package under GitHub's asset name passes its .sha256 by content; a changed one or one without .sha256 fails" \
             || bad "check-release-debs.sh: got '$res', want '0 1 1 '"
     else
