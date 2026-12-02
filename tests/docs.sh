@@ -420,5 +420,14 @@ grep -q 'pve_versions.sh"' lib/integrate.sh || users+="lib/integrate.sh "
 ! grep -qE '^(MIN_PVE_MANAGER|readonly INTEG_MIN_PVE_MANAGER)=[0-9]' install.sh lib/integrate.sh || users+="(a literal minimum is back) "
 [[ -z "$users" ]] && ok "install.sh, lib/integrate.sh and build-deb.sh take the minimums from lib/pve_versions.sh" || bad "not from lib/pve_versions.sh: $users"
 
+# The apt source in README's install steps is pbo-archive-keyring's conffile,
+# line for line: dpkg then takes the file over without asking (a file that
+# differs stops apt install at the conffile prompt, and fails it without a
+# terminal).
+readme_src="$(awk '/^cat > \/etc\/apt\/sources.list.d\/pbo.sources <<.EOF.$/ { s = 1; next } s && /^EOF$/ { exit } s' README.md)"
+deb_src="$(awk '/^cat > "\$KROOT\/etc\/apt\/sources.list.d\/pbo.sources" <<.SRC.$/ { s = 1; next } s && /^SRC$/ { exit } s' packaging/build-deb.sh)"
+[[ -n "$readme_src" && "$readme_src" == "$deb_src" ]] && ok "README's apt source is pbo-archive-keyring's pbo.sources, line for line" \
+    || bad "README's pbo.sources differs from the one build-deb.sh packages: $(diff <(printf '%s\n' "$readme_src") <(printf '%s\n' "$deb_src") | tr '\n' ' ')"
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 (( fail == 0 ))

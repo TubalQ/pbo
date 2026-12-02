@@ -29,9 +29,9 @@ mkdir -p "$RUN"/{lxc,qemu,state/runs/12,state/runs/7,home,tmp}
 : > "$RUN/lxc/101.conf"; : > "$RUN/lxc/105.conf"; : > "$RUN/qemu/230.conf"
 printf 'dir: local\n\tpath /var/lib/vz\n\ncephfs: shared-fs\n\tpath /mnt/x\n\npbo: pbo\n\tpath /x\n' > "$RUN/storage.cfg"
 printf '%s\n' '{"version":1,"entries":[' \
-  '{"volname":"backup/vzdump-lxc-101-2026_11_30-05_00_10.tar","vmid":101,"ts":"2026_11_30-05_00_10"},' \
-  '{"volname":"backup/vzdump-lxc-101-2026_12_01-05_00_08.tar","vmid":101,"ts":"2026_12_01-05_00_08"},' \
-  '{"volname":"backup/vzdump-qemu-230-2026_12_01-05_10_00.vma","vmid":230,"ts":"2026_12_01-05_10_00"}]}' > "$RUN/index.json"
+  '{"volname":"backup/vzdump-lxc-101-2026_01_20-02_15_10.tar","vmid":101,"ts":"2026_01_20-02_15_10"},' \
+  '{"volname":"backup/vzdump-lxc-101-2026_01_21-02_15_08.tar","vmid":101,"ts":"2026_01_21-02_15_08"},' \
+  '{"volname":"backup/vzdump-qemu-230-2026_01_21-02_25_00.vma","vmid":230,"ts":"2026_01_21-02_25_00"}]}' > "$RUN/index.json"
 export PBO_CONFIG="$RUN/none/config" HOME="$RUN/home" TMPDIR="$RUN/tmp" \
     PBO_PVE_LXC_DIR="$RUN/lxc" PBO_PVE_QEMU_DIR="$RUN/qemu" PVE_STORAGE_CFG="$RUN/storage.cfg" \
     PBO_CATALOG="$RUN/index.json" STATE_DIR="$RUN/state"
@@ -64,7 +64,7 @@ eqc "job: its subcommands" "$(C 'pbo job ')" "cancel list log show start"
 eqc "key: export" "$(C 'pbo key ')" "export"
 f="$(C 'pbo init --')"
 has "init: its flags (--plan)" "$f" --plan; has "init: --answers" "$f" --answers; has "init: --dr-key-stdin" "$f" --dr-key-stdin
-f="$(C 'pbo restore 101 2026_12_01-05_00_08 --')"
+f="$(C 'pbo restore 101 2026_01_21-02_15_08 --')"
 has "restore: --to" "$f" --to; has "restore: --storage" "$f" --storage; has "restore: --start" "$f" --start
 eqc "key export: its flags" "$(C 'pbo key export --')" "--force --no-ssh-key --ssh-key --to"
 k="$(C 'pbo config set ')"
@@ -75,13 +75,13 @@ eqc "config set: a bool key's values" "$(C 'pbo config set LOCAL_REPO ')" "false
 has "config set: the next key after a value" "$(C 'pbo config set LOCAL_REPO true ')" KEEP_LOCAL
 has "config get: the keys" "$(C 'pbo config get KEEP_O')" KEEP_OFFSITE_DAILY
 eqc "backup: this node's vmids" "$(C 'pbo backup ')" "101 105 230"
-eqc "restore: vmids, then that guest's snapshot times (catalogue, newest first as sorted)" "$(C 'pbo restore 101 ')" "2026_11_30-05_00_10 2026_12_01-05_00_08"
-eqc "restore --storage: storage ids" "$(C 'pbo restore 101 2026_12_01-05_00_08 --to 9001 --storage ')" "local pbo shared-fs"
+eqc "restore: vmids, then that guest's snapshot times (catalogue, newest first as sorted)" "$(C 'pbo restore 101 ')" "2026_01_20-02_15_10 2026_01_21-02_15_08"
+eqc "restore --storage: storage ids" "$(C 'pbo restore 101 2026_01_21-02_15_08 --to 9001 --storage ')" "local pbo shared-fs"
 eqc "timers enable: the set names" "$(C 'pbo timers enable ')" "backup catalog default janitor prune test-restore verify"
 has "timers disable: all" "$(C 'pbo timers disable ')" all
 eqc "integrate prepare: the modes" "$(C 'pbo integrate prepare ')" "both integrated"
 eqc "job show: the job ids" "$(C 'pbo job show ')" "12 7"
-has "catalog materialize: the archives" "$(C 'pbo catalog materialize ')" vzdump-qemu-230-2026_12_01-05_10_00.vma
+has "catalog materialize: the archives" "$(C 'pbo catalog materialize ')" vzdump-qemu-230-2026_01_21-02_25_00.vma
 eqc "policy set --skip: on, off" "$(C 'pbo policy set 101 --skip ')" "off on"
 eqc "key export --to: nothing (bash offers file names)" "$(C 'pbo key export --to ')" ""
 eqc "init --answers: nothing (file names)" "$(C 'pbo init --answers ')" ""

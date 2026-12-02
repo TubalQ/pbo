@@ -81,6 +81,7 @@ date from then on:
 curl -fsSLo /usr/share/keyrings/pbo-archive-keyring.pgp https://tubalq.github.io/pbo/apt/pbo-archive-keyring.pgp
 gpg --show-keys /usr/share/keyrings/pbo-archive-keyring.pgp   # check the fingerprint above
 cat > /etc/apt/sources.list.d/pbo.sources <<'EOF'
+# pbo's apt repository: stable (the releases); testing adds the release candidates
 Types: deb
 URIs: https://tubalq.github.io/pbo/apt
 Suites: stable
@@ -92,8 +93,9 @@ apt install pbo pbo-archive-keyring   # pbo-pve-storage too for the Proxmox inte
 pbo init
 ```
 
-`pbo-archive-keyring` then owns the key and that source file (the suite `testing` adds
-the release candidates). Or the packages of a
+`pbo-archive-keyring` then owns the key and that source file (the file is the
+package's, line for line, so dpkg takes it over without asking; the suite `testing`
+adds the release candidates). Or the packages of a
 [release](https://github.com/TubalQ/pbo/releases) by hand (built by CI,
 `packaging/build-deb.sh` builds the same locally; each has a `.sha256`):
 

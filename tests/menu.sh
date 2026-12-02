@@ -127,10 +127,10 @@ eq "snapshot rows: newest first, no false 'as' marker under the same name, the r
 eq "snapshot rows: the retention code, '-' for none" "${codes[*]}" "d - -"
 eq "taken as: never for a host backup" "$(_menu_taken_as "pve1" "host config" host-pve1)" ""
 # the newest snapshot by time, not by its modtime string: the UTC offset
-# changed between the two (07:00+01:00 is 06:00Z, older than 06:30Z); one
+# changed between the two (03:00-03:00 is 06:00Z, older than 06:30Z); one
 # whose age list could not compute never counts as the newest
 olist='{"archives":[
-  {"vmid":"8302","archive":"vzdump-lxc-8302-2026_01_15-07_00_00.tar","modtime":"2026-01-15T07:00:00+01:00","age_seconds":3600,"name":"old-ct"},
+  {"vmid":"8302","archive":"vzdump-lxc-8302-2026_01_15-03_00_00.tar","modtime":"2026-01-15T03:00:00-03:00","age_seconds":3600,"name":"old-ct"},
   {"vmid":"8302","archive":"vzdump-lxc-8302-2026_01_15-06_30_00.tar","modtime":"2026-01-15T06:30:00Z","age_seconds":1800,"name":"new-ct"},
   {"vmid":"8302","archive":"vzdump-lxc-8302-2026_01_15-09_00_00.tar","modtime":"2026-01-15T09:00:00+05:00","age_seconds":null,"name":"bad-age"},
   {"vmid":"8303","archive":"vzdump-lxc-8303-2026_01_15-05_00_00.tar","modtime":"2026-01-15T05:00:00Z","name":"one"},
@@ -163,8 +163,8 @@ eq "detail: 8202 newest snapshot id" "$first" "aaaa"
 # empty code; its row still says "(prunes next)", and the code shows as [?]
 mkdir -p "$PWD/run/menu-detail"
 printf '%s\n' '#!/usr/bin/env bash' "cat <<'J'" \
-    '{"archives":[{"vmid":"8202","modtime":"2026-11-30T05:00:00+01:00","size_bytes":1000,"snapshot":"aaaa1111","reasons":["daily snapshot"],"keep":true},' \
-    '{"vmid":"8202","modtime":"2026-11-01T05:00:00+01:00","size_bytes":2000,"snapshot":"bbbb2222","reasons":[],"keep":false}]}' 'J' > "$PWD/run/menu-detail/pbo"
+    '{"archives":[{"vmid":"8202","modtime":"2026-01-16T03:20:00Z","size_bytes":1000,"snapshot":"aaaa1111","reasons":["daily snapshot"],"keep":true},' \
+    '{"vmid":"8202","modtime":"2026-01-02T03:20:00Z","size_bytes":2000,"snapshot":"bbbb2222","reasons":[],"keep":false}]}' 'J' > "$PWD/run/menu-detail/pbo"
 chmod +x "$PWD/run/menu-detail/pbo"
 dtier="$(_menu_guests_tsv() { :; }; PBO_BIN="$PWD/run/menu-detail/pbo" _menu_status_detail_tier Offsite offsite 2>&1)"
 [[ "$(grep -c 'prunes next' <<<"$dtier")" == 1 && "$(grep 'bbbb2222' <<<"$dtier")" == *"[?]"*"(prunes next)"* && "$(grep 'aaaa1111' <<<"$dtier")" == *"[d]"* && "$(grep 'aaaa1111' <<<"$dtier")" != *"prunes next"* ]] \

@@ -6,8 +6,9 @@
 #   - packaging/build-apt-repo.sh builds and signs it, and checks the
 #     signatures with sqv;
 #   - apt reads it through a file:// source with Signed-By, installs pbo and
-#     pbo-archive-keyring from it, and the keyring package's own source names
-#     the published URL and key;
+#     pbo-archive-keyring from it (over the key and source file README's
+#     install steps put in place, without a terminal), and the keyring
+#     package's own source names the published URL and key;
 #   - apt refuses an index that was changed after signing (hash sum mismatch)
 #     and a repository signed by another key.
 set -uo pipefail
@@ -55,8 +56,15 @@ install -m 0644 "$W/k1/keyring.pgp" /usr/share/keyrings/pbo-test.pgp
 printf 'Types: deb\nURIs: file://%s/repo\nSuites: testing\nComponents: main\nSigned-By: /usr/share/keyrings/pbo-test.pgp\n' "$W" > /etc/apt/sources.list.d/pbo-test.sources
 if apt-get update >"$W/upd.log" 2>&1 && ! grep -qiE '^(W|E):' "$W/upd.log"; then ok "apt update reads it: signature good, no warning"
 else bad "apt update"; show "$W/upd.log"; fi
-if apt-get install -y --no-install-recommends pbo pbo-archive-keyring </dev/null >"$W/inst.log" 2>&1; then ok "apt installs pbo and pbo-archive-keyring from it"
+# README's install steps put the key and the source file in place first: the
+# keyring package takes both over, and dpkg asks nothing (no terminal here)
+install -m 0644 "$src/packaging/keyring/pbo-archive-keyring.pgp" /usr/share/keyrings/pbo-archive-keyring.pgp
+awk '/^cat > \/etc\/apt\/sources.list.d\/pbo.sources <<.EOF.$/ { s = 1; next } s && /^EOF$/ { exit } s' "$src/README.md" > /etc/apt/sources.list.d/pbo.sources
+if apt-get install -y --no-install-recommends pbo pbo-archive-keyring </dev/null >"$W/inst.log" 2>&1; then ok "apt installs pbo and pbo-archive-keyring from it, over README's key and source file, without a terminal"
 else bad "apt install"; show "$W/inst.log"; fi
+[[ "$(dpkg-query -S /etc/apt/sources.list.d/pbo.sources 2>/dev/null)" == "pbo-archive-keyring: /etc/apt/sources.list.d/pbo.sources" ]] \
+   && ! ls /etc/apt/sources.list.d/pbo.sources.dpkg-* >/dev/null 2>&1 \
+    && ok "dpkg took README's source file over as the keyring package's conffile (no .dpkg-new, no .dpkg-dist)" || bad "conffile takeover: $(ls /etc/apt/sources.list.d/)"
 [[ "$(dpkg-query -W -f='${Version}' pbo 2>/dev/null)" == "$(dpkg-deb -f "$(ls "$dist"/pbo_*_all.deb | head -1)" Version)" ]] && /usr/sbin/pbo --version >/dev/null 2>&1 \
     && ok "the installed pbo is the version of DIST and runs" || bad "installed version"
 grep -qx 'URIs: https://tubalq.github.io/pbo/apt' /etc/apt/sources.list.d/pbo.sources 2>/dev/null \
