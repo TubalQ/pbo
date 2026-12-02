@@ -489,6 +489,8 @@ Commands:
   config set <KEY> <VALUE> [<KEY> <VALUE>...] [--shared] [--yes] [--force]
   config unset <KEY>... [--shared] [--yes]
                               change the config (checked, quoted, comments and mode kept)
+  config migrate [--check] [--yes]
+                              rewrite deprecated keys to what replaces them (nothing pbo does changes)
   config set CACHE_DIR <dir> [--yes] [--keep-old] [--fix-parents] [--verify-data] [--force]
   config set CACHE_DIR <dir> --resume|--abort
                               move the cache with its data (see Moving the cache directory)

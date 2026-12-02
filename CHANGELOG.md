@@ -7,6 +7,25 @@ behaviour; the entry says so when it does.
 
 ### Added
 
+- **`pbo config migrate [--check] [--yes]`** rewrites the deprecated forms
+  of the local config to what replaces them (pbo 0.5's `NTFY_ON_SUCCESS`
+  becomes `NOTIFY_LEVEL`) through the config writer, with a copy of the
+  file as it was in `<file>.pre-migrate`. It only makes changes that leave
+  what pbo does on the node as it is: the notification level the node uses
+  now is the level it uses after, also when the cluster-shared file sets
+  the old key. What would change something (`RETENTION_GROUP_BY=paths`: the
+  retention) or sits in the cluster-shared file is listed with the command
+  that does it and never done. `--check` writes nothing and exits 1 when
+  there is something to do; without a terminal it needs `--yes`. The
+  packages do not run it: an upgrade never rewrites the config.
+- **A preinst guard in both packages** for config forms a version no longer
+  reads (`packaging/config-refused.tsv`, embedded at build time, since the
+  new pbo is not unpacked when the preinst runs). From 0.8.0 on, a
+  `RETENTION_GROUP_BY=paths` line in `/etc/pbo/config` or the cluster-shared
+  file stops the upgrade before either package is unpacked, with the
+  command that fixes it; the installed pbo keeps running. 0.7.x refuses
+  nothing. The container test builds this tree as 0.8.0 and checks both.
+
 - **A signed apt repository**: `https://tubalq.github.io/pbo/apt`, suites
   `stable` (the releases) and `testing` (the release candidates too), built
   from the packages of every published release and signed with pbo's own
@@ -48,6 +67,16 @@ behaviour; the entry says so when it does.
   repo), the state and the logs stay; purge says so.
 
 ### Changed
+
+- **One place for the PVE versions**: `lib/pve_versions.sh` holds the
+  integration's minimums and the tested set. install.sh, `lib/integrate.sh`
+  and pbo-pve-storage's `Depends` (build-deb.sh) read them from there;
+  `tests/docs.sh` checks that they do and that README names the same pair,
+  and `tests/integrate.sh` holds the plugin's `%TESTED` to the tested set.
+- The fix doctor names for `RETENTION_GROUP_BY=paths` is in the right order
+  now: set it to `guest`, then `pbo --dry-run prune` before the next prune
+  shows what it forgets (with `paths` still set, the dry run showed the
+  0.5 retention).
 
 - **Package hygiene, lintian clean**: both packages carry `DEBIAN/md5sums`,
   `Installed-Size`, a `changelog.gz` in Debian's format (pointing at the

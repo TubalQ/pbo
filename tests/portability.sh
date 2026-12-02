@@ -303,6 +303,41 @@ if command -v dpkg-deb >/dev/null 2>&1; then
         ctl="$(dpkg-deb -f "$RUN"/dist/pbo_*_all.deb Depends)"
         [[ ", $ctl," == *", acl,"* && ", $ctl," == *", util-linux (>= 2.38),"* && "$ctl" == *"restic (>= 0.14.0)"* ]] \
             && ok "deb Depends: acl, util-linux (>= 2.38: an essential package needs a version), restic >= 0.14.0 (RESTIC_MIN's default)" || bad "Depends: $ctl"
+        # the preinst guard (packaging/config-refused.tsv) of both packages,
+        # its config paths moved below the run directory: this version's
+        # refuses nothing (paths is read until 0.8), and this tree built as
+        # 0.8.0 refuses RETENTION_GROUP_BY=paths, local or cluster-shared,
+        # with the command that fixes it
+        PRE="$RUN/preinst"; mkdir -p "$PRE/t80"
+        tar --exclude=./.git --exclude='./run*' --exclude=./dist -cf - . | tar -C "$PRE/t80" -xf -
+        sed -i 's/^readonly VERSION=".*"$/readonly VERSION="0.8.0"/' "$PRE/t80/pbo"
+        if bash "$PRE/t80/packaging/build-deb.sh" "$PRE/v80" > "$PRE/build.log" 2>&1; then
+            pre() {   # pre DEB OUT: DEB's preinst with the config paths in $PRE
+                dpkg-deb --ctrl-tarfile "$1" | tar -xO ./preinst | sed "s#/etc/pbo/config#$PRE/local.cfg#; s#/etc/pve/pbo/config#$PRE/shared.cfg#" > "$2"
+            }
+            res=''
+            for d in "$RUN"/dist/pbo_*_all.deb "$RUN"/dist/pbo-pve-storage_*_all.deb "$PRE"/v80/pbo_0.8.0_all.deb "$PRE"/v80/pbo-pve-storage_0.8.0_all.deb; do
+                pre "$d" "$PRE/p.sh"; n="${d##*/}"; n="${n%_all.deb}"
+                rm -f "$PRE/local.cfg" "$PRE/shared.cfg"
+                printf 'KEEP_LOCAL=2\nRETENTION_GROUP_BY=paths\n' > "$PRE/local.cfg"
+                sh "$PRE/p.sh" upgrade 0.7.4 > "$PRE/out" 2>&1; r1=$?
+                sh "$PRE/p.sh" install > /dev/null 2>&1; r2=$?
+                sh "$PRE/p.sh" abort-upgrade 0.8.0 > /dev/null 2>&1; r3=$?
+                printf 'RETENTION_GROUP_BY="guest"\n' > "$PRE/local.cfg"; printf "RETENTION_GROUP_BY='paths'  # 0.5\n" > "$PRE/shared.cfg"
+                sh "$PRE/p.sh" upgrade 0.7.4 > "$PRE/out2" 2>&1; r4=$?
+                rm -f "$PRE/shared.cfg"; sh "$PRE/p.sh" upgrade 0.7.4 > /dev/null 2>&1; r5=$?
+                fixl=0; grep -q "fix it with the pbo installed now: 'pbo config set RETENTION_GROUP_BY guest'" "$PRE/out" && fixl=1
+                fixs=0; grep -q "'pbo config set --shared RETENTION_GROUP_BY guest'" "$PRE/out2" && fixs=1
+                res+="$n:$r1$r2$r3$r4$r5$fixl$fixs "
+            done
+            # this version: every run 0; 0.8.0: upgrade and install refused,
+            # abort-upgrade not, the shared file refused, a guest config not
+            want="$(for d in "$RUN"/dist/pbo_*_all.deb "$RUN"/dist/pbo-pve-storage_*_all.deb; do n="${d##*/}"; printf '%s:0000000 ' "${n%_all.deb}"; done; printf 'pbo_0.8.0:1101011 pbo-pve-storage_0.8.0:1101011 ')"
+            [[ "$res" == "$want" ]] && ok "preinst guard: this version refuses nothing; built as 0.8.0 both packages stop on RETENTION_GROUP_BY=paths (local, quoted, cluster-shared) with the command that fixes it, before unpacking" \
+                || bad "preinst guard: got '$res', want '$want' $(cat "$PRE/out")"
+        else
+            bad "this tree does not build as 0.8.0: $(tail -5 "$PRE/build.log")"
+        fi
     else
         bad "build-deb.sh failed: $(tail -5 "$RUN/build-deb.log")"
     fi

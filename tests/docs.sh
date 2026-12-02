@@ -392,20 +392,16 @@ P -V; [[ $rc == 0 && "$out" == "pbo "* ]] || errs+="-V rc=$rc; "
 P --version; [[ $rc == 0 ]] || errs+="--version rc=$rc; "
 [[ -z "$errs" ]] && ok "the global flags pbo help names (--json, --dry-run, -h/--help, -V/--version) are accepted" || bad "global flags: $errs"
 
-# The minimum PVE versions of the Proxmox integration are stated in five
-# places: the pbo-pve-storage Depends (what apt enforces), install.sh's and
-# integrate.sh's checks (what refuses), and README's two sentences (what an
-# operator reads). One that drifts makes a host pass one check and fail
-# another: each pair must name the same versions.
+# The minimum PVE versions of the Proxmox integration: lib/pve_versions.sh is
+# the one place; install.sh, lib/integrate.sh and packaging/build-deb.sh
+# (pbo-pve-storage's Depends, what apt enforces) take them from it (checked
+# below), and README's two sentences (what an operator reads) must name the
+# same pair.
 pvemin() {   # pvemin <label> <pve-manager> <libpve-storage-perl>: one place's pair, "label pm ls"
     printf '%s %s %s\n' "$1" "${2:-?}" "${3:-?}"
 }
 mins="$(
-    pvemin build-deb "$(sed -nE 's/^Depends: pbo .*pve-manager \(>= ([0-9.]+)\).*/\1/p' packaging/build-deb.sh)" \
-                     "$(sed -nE 's/^Depends: pbo .*libpve-storage-perl \(>= ([0-9.]+)\).*/\1/p' packaging/build-deb.sh)"
-    pvemin install.sh "$(sed -nE 's/^MIN_PVE_MANAGER=([0-9.]+)$/\1/p' install.sh)" "$(sed -nE 's/^MIN_LIBPVE_STORAGE=([0-9.]+)$/\1/p' install.sh)"
-    pvemin integrate.sh "$(sed -nE 's/^readonly INTEG_MIN_PVE_MANAGER=([0-9.]+)$/\1/p' lib/integrate.sh)" \
-                        "$(sed -nE 's/^readonly INTEG_MIN_LIBPVE_STORAGE=([0-9.]+)$/\1/p' lib/integrate.sh)"
+    pvemin pve_versions.sh "$(sed -nE 's/^PVE_MIN_MANAGER=([0-9.]+)$/\1/p' lib/pve_versions.sh)" "$(sed -nE 's/^PVE_MIN_STORAGE=([0-9.]+)$/\1/p' lib/pve_versions.sh)"
     pvemin README-requirements "$(grep -oE 'needs pve-manager >= [0-9.]+[0-9] and libpve-storage-perl >= [0-9.]+[0-9]' README.md | head -1 | awk '{print $4}')" \
                                "$(grep -oE 'needs pve-manager >= [0-9.]+[0-9] and libpve-storage-perl >= [0-9.]+[0-9]' README.md | head -1 | awk '{print $8}')"
     pvemin README-gui "$(grep -oE 'On Proxmox VE [0-9.]+[0-9] or later \(libpve-storage-perl [0-9.]+[0-9]\)' README.md | head -1 | awk '{print $4}')" \
@@ -416,6 +412,13 @@ if [[ "$(awk '{print $2, $3}' <<<"$mins" | sort -u | wc -l)" == 1 && "$mins" != 
 else
     bad "the minimum PVE versions differ (or one place was not found): $(tr '\n' ';' <<<"$mins")"
 fi
+users=''
+grep -q 'source "$SRC/lib/pve_versions.sh"' install.sh || users+="install.sh "
+grep -q 'pve_versions.sh"' lib/integrate.sh || users+="lib/integrate.sh "
+{ grep -q 'source "$SRC/lib/pve_versions.sh"' packaging/build-deb.sh \
+  && grep -qF 'libpve-storage-perl (>= $PVE_MIN_STORAGE), pve-manager (>= $PVE_MIN_MANAGER)' packaging/build-deb.sh; } || users+="packaging/build-deb.sh "
+! grep -qE '^(MIN_PVE_MANAGER|readonly INTEG_MIN_PVE_MANAGER)=[0-9]' install.sh lib/integrate.sh || users+="(a literal minimum is back) "
+[[ -z "$users" ]] && ok "install.sh, lib/integrate.sh and build-deb.sh take the minimums from lib/pve_versions.sh" || bad "not from lib/pve_versions.sh: $users"
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 (( fail == 0 ))

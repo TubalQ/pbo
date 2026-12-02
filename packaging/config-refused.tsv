@@ -1,0 +1,14 @@
+# packaging/config-refused.tsv: config forms a pbo version no longer reads.
+# build-deb.sh embeds the entries the version it builds has reached into the
+# preinst of pbo and pbo-pve-storage: on an upgrade (or an install over the
+# config files a removed pbo left), before anything is unpacked, a config line
+# that matches stops the package with the command that fixes it, and the
+# installed pbo keeps running (the new reader is not unpacked yet, so it cannot
+# be asked). An entry goes in before the release that refuses the form, and its
+# fix must work with the pbo that is installed when the preinst stops.
+# Fields, one tab between each:
+#   FROM   the first version that refuses the form (0.8.0 also covers 0.8.0~rc1)
+#   ERE    grep -E for one line of /etc/pbo/config or /etc/pve/pbo/config
+#   WHAT   what the line is and why it is refused
+#   FIX    the command(s); @SHARED@ becomes " --shared" for the cluster-shared file
+0.8.0	^[[:space:]]*RETENTION_GROUP_BY=(paths|"paths"|'paths')([[:space:]]+#.*)?[[:space:]]*$	RETENTION_GROUP_BY=paths (the 0.5 grouping per snapshot path): this pbo retains per guest only	'pbo config set@SHARED@ RETENTION_GROUP_BY guest', then 'pbo --dry-run prune' before the next prune shows what it forgets (only a guest whose snapshots have more than one path set differs)

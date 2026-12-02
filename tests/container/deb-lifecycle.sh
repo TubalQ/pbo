@@ -4,7 +4,9 @@
 #
 #   deb-lifecycle.sh fresh   DIST          both packages on a clean image
 #   deb-lifecycle.sh upgrade DIST OLD      the 0.6.0 packages, a config written
-#                                          by 0.6.0, then the upgrade to DIST
+#                                          by 0.6.0, then the upgrade to DIST;
+#                                          the preinst guard (this tree built
+#                                          as 0.8.0 against RETENTION_GROUP_BY=paths)
 #   deb-lifecycle.sh remove  DIST          lintian; the file trigger (a PVE
 #                                          upgrade that breaks PVE::Storage);
 #                                          the removal guard; remove; purge
@@ -191,6 +193,34 @@ else
         ok "pbo --json init without a DR key: the 0.6 answer (78, one JSON object)"
     else bad "pbo --json init without a DR key: the 0.6 answer (78, one JSON object; exit $rc)"; printf '%s\n' "$out" | sed 's/^/    | /'; show "$W/init.err"; fi
     check "the config is still the same after init" test "$cfg_sum" = "$(sha256sum /etc/pbo/config 2>/dev/null)"
+
+    # the preinst guard (packaging/config-refused.tsv): packages of this tree
+    # built as 0.8.0, the version that refuses RETENTION_GROUP_BY=paths. With
+    # paths in the config apt stops before either package is unpacked and the
+    # installed pair stays as it was; after the fix the upgrade goes through.
+    echo "== upgrade: the preinst guard (this tree built as 0.8.0)"
+    src="$(cd "$(dirname "$0")/../.." && pwd)"
+    mkdir -p "$W/t80" "$W/v80"
+    tar -C "$src" --exclude=./.git --exclude='./run*' --exclude=./dist --exclude=./old -cf - . | tar -C "$W/t80" -xf -
+    sed -i 's/^readonly VERSION=".*"$/readonly VERSION="0.8.0"/' "$W/t80/pbo"
+    rc=0; bash "$W/t80/packaging/build-deb.sh" "$W/v80" >"$W/build80.log" 2>&1 || rc=$?
+    if (( rc == 0 )); then ok "this tree builds as 0.8.0"; else bad "this tree builds as 0.8.0 (exit $rc)"; show "$W/build80.log"; fi
+    rc=0; /usr/sbin/pbo config set RETENTION_GROUP_BY paths --yes </dev/null >"$W/paths.log" 2>&1 || rc=$?
+    if (( rc == 0 )); then ok "the installed pbo sets RETENTION_GROUP_BY=paths (it still reads it)"; else bad "config set paths (exit $rc)"; show "$W/paths.log"; fi
+    rc=0; apt-get install -y --no-install-recommends "$W"/v80/pbo_0.8.0_all.deb "$W"/v80/pbo-pve-storage_0.8.0_all.deb </dev/null >"$W/guard.log" 2>&1 || rc=$?
+    sed -i 's/\r$//' "$W/guard.log"
+    if (( rc != 0 )) && grep -q "pbo: /etc/pbo/config: RETENTION_GROUP_BY=paths" "$W/guard.log" \
+       && grep -q "fix it with the pbo installed now: 'pbo config set RETENTION_GROUP_BY guest'" "$W/guard.log"; then
+        ok "apt stops at the preinst: the config line and the command that fixes it"
+    else bad "the preinst guard (apt exit $rc)"; show "$W/guard.log"; fi
+    check "both packages are still the installed version" \
+        test "$(dpkg-query -W -f='${Version} ${Status}|' pbo pbo-pve-storage 2>/dev/null)" = "$new_ver install ok installed|$new_ver install ok installed|"
+    check "no package is left half installed" test -z "$(dpkg --audit 2>&1)"
+    rc=0; /usr/sbin/pbo config set RETENTION_GROUP_BY guest --yes </dev/null >"$W/guest.log" 2>&1 || rc=$?
+    install_pkgs "after 'pbo config set RETENTION_GROUP_BY guest' the upgrade goes through" "$W/guard2.log" \
+        "$W"/v80/pbo_0.8.0_all.deb "$W"/v80/pbo-pve-storage_0.8.0_all.deb
+    check "both packages are 0.8.0" \
+        test "$(dpkg-query -W -f='${Version}|' pbo pbo-pve-storage 2>/dev/null)" = "0.8.0|0.8.0|"
 fi
 
 echo "== $mode: $pass passed, $fail failed"

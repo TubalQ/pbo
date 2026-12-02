@@ -1647,18 +1647,168 @@ _config_change_report() {
     return 0
 }
 
-readonly CONFIG_SUBCOMMANDS="show, list [--all], get KEY, set KEY VALUE... [--shared] [--yes] [--force] (CACHE_DIR also [--resume|--abort] [--keep-old] [--fix-parents] [--verify-data]), unset KEY... [--shared] [--yes], template [--role host|janitor], check [--file F [--shared]] [--role host|janitor] [--compare-bash]"
+# --- pbo config migrate (0.7.5) -------------------------------------------------------------
+# The local config's deprecated forms rewritten to what replaces them, through
+# the writer (_cfg_write: the lock, an atomic write that keeps the file's
+# owner, mode and ACL, every value read back), with a copy of the file as it
+# was in <file>.pre-migrate. Only steps that change nothing pbo does on this
+# node. A step that would (RETENTION_GROUP_BY=paths: the retention), or a form
+# in the cluster-shared file (each node's own config decides what it means
+# there), is listed with the command that does it and never run here. A file
+# migrate writes reads the same with pbo 0.6.0 (NOTIFY_LEVEL is a 0.6.0 key).
+# --check lists and writes nothing: exit 1 when there is something to do.
+# Every key the schema marks deprecated= has a step here (tests/config_write.sh
+# compares CFG_MIGRATE_KEYS with the schema).
+readonly CFG_MIGRATE_KEYS="NTFY_ON_SUCCESS"
+
+# _cfg_notify_level NOTIFY_LEVEL NTFY_ON_SUCCESS: the level pbo uses for them
+# (lib/notify.sh: an empty NOTIFY_LEVEL is fail, or all with the 0.5 key true).
+_cfg_notify_level() { if [[ -n "$1" ]]; then printf '%s' "$1"; elif [[ "$2" == true ]]; then printf all; else printf fail; fi; }
+
+# _cfg_file_has FILE KEY: FILE alone sets KEY (the strict reader's reading). A
+# subshell: the reader's results of load_config stay as they are.
+_cfg_file_has() {
+    [[ -r "$1" ]] || return 1
+    ( _cfg_reset; _cfg_parse_file "$1" local >/dev/null 2>&1 || true; [[ -n "${CFG_VAL[$2]+x}" ]] )
+}
+
+# _cfg_migrate_plan LOCAL SHARED: the steps. _CMG_OPS: the writer's ops on
+# LOCAL; _CMG_DONE: what each does, a line each; _CMG_MANUAL: what is left to
+# do by hand, "what<US>command" each.
+_cfg_migrate_plan() {
+    local f="$1" sf="$2" v sv cur after
+    _CMG_OPS=() _CMG_DONE=() _CMG_MANUAL=()
+    # NTFY_ON_SUCCESS (0.5) -> NOTIFY_LEVEL (0.6.0). LOCAL wins over the shared
+    # file: the level this node uses now stays the level it uses after.
+    if _cfg_target_value NTFY_ON_SUCCESS "$f"; then
+        v="$_CFG_TV" sv=false
+        _cfg_file_has "$sf" NTFY_ON_SUCCESS && sv="$(_cfg_file_value "$sf" NTFY_ON_SUCCESS)"
+        cur="$(_cfg_notify_level "${NOTIFY_LEVEL-}" "$v")"
+        after="$(_cfg_notify_level "${NOTIFY_LEVEL-}" "$sv")"
+        if [[ "$after" == "$cur" ]]; then
+            _CMG_OPS+=(unset NTFY_ON_SUCCESS)
+            _CMG_DONE+=("NTFY_ON_SUCCESS=$v removed (pbo 0.5's key; the notification level stays $cur)")
+        else
+            _CMG_OPS+=(set NOTIFY_LEVEL "$cur" unset NTFY_ON_SUCCESS)
+            _CMG_DONE+=("NTFY_ON_SUCCESS=$v -> NOTIFY_LEVEL=$cur (pbo 0.5's key; the notification level stays $cur)")
+        fi
+    fi
+    if [[ -n "$sf" && "$sf" != "$f" ]] && _cfg_file_has "$sf" NTFY_ON_SUCCESS; then
+        sv="$(_cfg_file_value "$sf" NTFY_ON_SUCCESS)"
+        if [[ "$sv" == true ]] && [[ -z "$(_cfg_file_value "$sf" NOTIFY_LEVEL)" ]]; then
+            _CMG_MANUAL+=("NTFY_ON_SUCCESS=true in the cluster-shared $sf (pbo 0.5's key; each node's own config decides what it means there)"$'\x1f'"pbo config set --shared NOTIFY_LEVEL all, then pbo config unset --shared NTFY_ON_SUCCESS")
+        else
+            _CMG_MANUAL+=("NTFY_ON_SUCCESS=$sv in the cluster-shared $sf (pbo 0.5's key; each node's own config decides what it means there)"$'\x1f'"pbo config unset --shared NTFY_ON_SUCCESS")
+        fi
+    fi
+    # RETENTION_GROUP_BY=paths: the retention changes when it goes (pbo 0.8
+    # retains per guest only), so it is the operator's step
+    if [[ "${RETENTION_GROUP_BY:-}" == paths ]]; then
+        local where="$f" shared=''
+        if ! _cfg_target_value RETENTION_GROUP_BY "$f" && [[ -n "$sf" ]] && _cfg_target_value RETENTION_GROUP_BY "$sf"; then where="$sf" shared=' --shared'; fi
+        _CMG_MANUAL+=("RETENTION_GROUP_BY=paths in $where (the 0.5 grouping per snapshot path, removed in pbo 0.8: the retention changes, so migrate leaves it)"$'\x1f'"pbo config set$shared RETENTION_GROUP_BY guest, then pbo --dry-run prune before the next prune shows what it forgets (only a guest whose snapshots have more than one path set differs)")
+    fi
+    return 0
+}
+
+_config_migrate_cmd() {
+    local check=0 yes=0 a i f='' sf='' rc=0 bak='' line w c
+    while (( $# )); do
+        case "$1" in
+            --check) check=1 ;;
+            --yes|-y) yes=1 ;;
+            --dry-run) DRY_RUN=1 ;;
+            *) die "$EX_USAGE" "config migrate: unknown argument '$1' (use --check, --yes, --dry-run)" ;;
+        esac
+        shift
+    done
+    (( ! check )) || AUDIT_RO_OVERRIDE=1
+    _cs_load
+    _cfg_config_files
+    for i in "${!_CFG_FPATH[@]}"; do
+        case "${_CFG_FORIGIN[i]}" in local) f="${_CFG_FPATH[i]}" ;; shared) sf="${_CFG_FPATH[i]}" ;; esac
+    done
+    [[ -n "$f" ]] || die "$EX_SOFTWARE" "config migrate: internal: no local config file"
+    [[ -f "$f" ]] || die "$EX_CONFIG" "config migrate: $f does not exist (nothing to migrate; 'pbo init' writes a new one)"
+    _cfg_migrate_plan "$f" "$sf"
+    local nd=${#_CMG_DONE[@]} nm=${#_CMG_MANUAL[@]}
+    # what will be done, before anything is asked or written
+    if [[ "${JSON_OUTPUT:-0}" != 1 ]]; then
+        if (( nd )); then
+            printf 'config migrate: %s\n' "$f"
+            for line in "${_CMG_DONE[@]}"; do printf '  %s\n' "$line"; done
+        else
+            printf 'config migrate: nothing to rewrite in %s\n' "$f"
+        fi
+        if (( nm )); then
+            printf 'by hand (migrate changes nothing pbo does, these would):\n'
+            for line in "${_CMG_MANUAL[@]}"; do printf '  %s\n    %s\n' "${line%%$'\x1f'*}" "${line#*$'\x1f'}"; done
+        fi
+    fi
+    if (( check || nd == 0 )); then
+        _config_migrate_report "$f" "$check" 0 ''
+        # exit 1 is the answer, not a failure: no "stopped unexpectedly"
+        if (( check && nd + nm > 0 )); then PBO_ERROR_LOGGED=1; return 1; fi
+        return "$EX_OK"
+    fi
+    if [[ "${DRY_RUN:-0}" != 1 && "$yes" != 1 ]]; then
+        [[ -t 0 ]] || die "$EX_USAGE" "config migrate: not a terminal: add --yes to rewrite $f (or --check to list only)"
+        read -r -p "Rewrite $f? [y/N] " a || a=''
+        [[ "$a" == [yYjJ]* ]] || die "$EX_USAGE" "config migrate: cancelled, nothing was changed"
+    fi
+    # the file as it was, next to it: a new file of the same mode and owner,
+    # renamed into place (a link there is replaced, never followed)
+    if [[ "${DRY_RUN:-0}" != 1 ]]; then
+        bak="$f.pre-migrate"
+        # (mktemp makes it 0600: the secrets in it are never open to others,
+        # and cp gives it the file's mode, ACL and owner after the content)
+        w="$(mktemp "$(dirname -- "$f")/.config.pbo.XXXXXX")" || die "$EX_CANTCREAT" "config migrate: cannot write next to $f"
+        if ! cp --preserve=mode,ownership,timestamps -- "$f" "$w" || ! mv -f -- "$w" "$bak"; then
+            rm -f -- "$w"; die "$EX_CANTCREAT" "config migrate: cannot copy $f to $bak, nothing was changed"
+        fi
+    fi
+    _cfg_write "${_CMG_OPS[@]}" || rc=$?
+    (( rc == 0 )) || die "$rc" "config migrate: $CFGW_ERR${bak:+ (the copy $bak is the file as it is)}"
+    if (( CFGW_WRITTEN )); then
+        c=''; for line in "${_CMG_DONE[@]}"; do c+="${c:+; }${line%% (*}"; done
+        audit_log "config migrate file=$CFGW_FILE backup=$bak steps=$(printf '%q' "$c")"
+    fi
+    if [[ "${JSON_OUTPUT:-0}" != 1 ]]; then
+        if [[ "${DRY_RUN:-0}" == 1 ]]; then printf '%s\n' "$CFGW_DIFF"; printf 'dry run: %s not changed\n' "$f"
+        elif (( CFGW_WRITTEN )); then printf 'written: %s (as it was: %s)\n' "$f" "$bak"
+        else printf 'nothing to change in %s\n' "$f"; fi
+    fi
+    _config_migrate_report "$f" 0 "$CFGW_WRITTEN" "$bak"
+    return "$EX_OK"
+}
+
+# _config_migrate_report FILE CHECK WRITTEN BACKUP: the JSON of config migrate
+# (the text is printed as it goes).
+_config_migrate_report() {
+    [[ "${JSON_OUTPUT:-0}" == 1 ]] || return 0
+    local d='' m='' line
+    for line in "${_CMG_DONE[@]+"${_CMG_DONE[@]}"}"; do d+="$line"$'\x1e'; done
+    for line in "${_CMG_MANUAL[@]+"${_CMG_MANUAL[@]}"}"; do m+="$line"$'\x1e'; done
+    json_emit "$(jq -cn --arg f "$1" --argjson check "$2" --argjson written "$3" --arg bak "$4" --arg d "$d" --arg m "$m" --argjson dry "${DRY_RUN:-0}" '
+        def recs: split("\u001e") | map(select(length > 0));
+        { status: "ok", ok: true, action: "migrate", file: $f, check: ($check == 1), dry_run: ($dry == 1),
+          steps: [ $d | recs[] ], manual: [ $m | recs[] | split("\u001f") | { what: .[0], command: .[1] } ],
+          written: ($written == 1), backup: (if $bak == "" then null else $bak end) }')"
+}
+
+readonly CONFIG_SUBCOMMANDS="show, list [--all], get KEY, set KEY VALUE... [--shared] [--yes] [--force] (CACHE_DIR also [--resume|--abort] [--keep-old] [--fix-parents] [--verify-data]), unset KEY... [--shared] [--yes], migrate [--check] [--yes], template [--role host|janitor], check [--file F [--shared]] [--role host|janitor] [--compare-bash]"
 
 rdo_config() {
     local sub="${1:-show}"; [[ $# -gt 0 ]] && shift
     # only set and unset change anything: the others keep the audit record read-only
-    case "$sub" in set|unset) ;; *) AUDIT_RO_OVERRIDE=1 ;; esac
+    case "$sub" in set|unset|migrate) ;; *) AUDIT_RO_OVERRIDE=1 ;; esac
     case "$sub" in
         show|list) _config_view "$sub" "$@" ;;
         get)       _config_get "$@" ;;
         template)  _config_template_cmd "$@" ;;
         check)     _config_check_cmd "$@" ;;
         set|unset) _config_change_cmd "$sub" "$@" ;;
+        migrate)   _config_migrate_cmd "$@" ;;
         *) die "$EX_USAGE" "config: unknown subcommand '$sub' (valid: $CONFIG_SUBCOMMANDS)" ;;
     esac
 }

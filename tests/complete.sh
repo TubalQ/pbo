@@ -57,7 +57,7 @@ done
 eqc "a prefix narrows them" "$(C 'pbo con')" "config"
 eqc "the global flags" "$(C 'pbo --')" "--dry-run --help --json --version"
 has "a global flag before the command is skipped" "$(C 'pbo --json con')" config
-eqc "config: its subcommands" "$(C 'pbo config ')" "check get list set show template unset"
+eqc "config: its subcommands" "$(C 'pbo config ')" "check get list migrate set show template unset"
 eqc "timers: its subcommands" "$(C 'pbo timers ')" "apply disable enable"
 eqc "integrate: its subcommands" "$(C 'pbo integrate ')" "disable enable prepare register status"
 eqc "job: its subcommands" "$(C 'pbo job ')" "cancel list log show start"

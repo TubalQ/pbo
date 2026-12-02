@@ -538,6 +538,56 @@ out="$(unset PBO_TEST_CONFIG_LOG; $BIN config set BACKUP_ORDER 102 2>&1)"; rc=$?
 [[ $rc == 0 && "$(rd "$CFG" BACKUP_ORDER)" == 102 && "$(bs "$CFG" BACKUP_ORDER)" == 102 ]] && ! grep -q $'\r' "$CFG" \
     && ok "a CRLF line on the key being set: written, and bash reads it clean" || bad "crlf same: rc=$rc $out $(grep -n BACKUP_ORDER "$CFG" | od -c | head -3)"
 
+# --- pbo config migrate -------------------------------------------------------------------------------
+# every key the schema marks deprecated= has a step in migrate
+want="$(bash -c 'source lib/config_schema.sh; _cs_load; for k in "${CS_ORDER[@]}"; do [[ ",${CS_FLAGS[$k]}" == *,deprecated=* ]] && echo "$k"; done' | sort | tr '\n' ' ')"
+got="$(sed -nE 's/^readonly CFG_MIGRATE_KEYS="(.*)"$/\1/p' lib/config.sh | tr ' ' '\n' | grep . | sort | tr '\n' ' ')"
+[[ -n "$want" && "$want" == "$got" ]] && ok "config migrate has a step for every deprecated key of the schema ($want)" || bad "migrate keys: schema '$want', migrate '$got'"
+# NTFY_ON_SUCCESS=true with an empty NOTIFY_LEVEL: NOTIFY_LEVEL=all, the copy is the file as it was
+mk NTFY_ON_SUCCESS=true; sed -i 's/^NOTIFY_LEVEL=fail/NOTIFY_LEVEL=/' "$CFG"; rm -f "$CFG.pre-migrate"; cp "$CFG" "$RUN/before"
+out="$($BIN config migrate --check 2>&1)"; rc=$?
+[[ $rc == 1 ]] && grep -q 'NTFY_ON_SUCCESS=true -> NOTIFY_LEVEL=all' <<<"$out" && cmp -s "$CFG" "$RUN/before" && [[ ! -e "$CFG.pre-migrate" ]] && ! grep -q 'stopped unexpectedly' <<<"$out" \
+    && ok "migrate --check: lists the step, exit 1, writes nothing" || bad "migrate check: rc=$rc $out"
+out="$($BIN config migrate </dev/null 2>&1)"; rc=$?
+[[ $rc == 64 ]] && grep -q 'add --yes' <<<"$out" && cmp -s "$CFG" "$RUN/before" && [[ ! -e "$CFG.pre-migrate" ]] \
+    && ok "migrate without a terminal and without --yes: refused (64), nothing written" || bad "migrate no tty: rc=$rc $out"
+out="$($BIN --dry-run config migrate 2>&1)"; rc=$?
+[[ $rc == 0 ]] && grep -q '^-NTFY_ON_SUCCESS=true' <<<"$out" && grep -q 'dry run:' <<<"$out" && cmp -s "$CFG" "$RUN/before" && [[ ! -e "$CFG.pre-migrate" ]] \
+    && ok "migrate --dry-run: the diff, nothing written" || bad "migrate dry: rc=$rc $out"
+out="$($BIN config migrate --yes 2>&1)"; rc=$?
+[[ $rc == 0 && "$(rd "$CFG" NOTIFY_LEVEL)" == all && "$(rd "$CFG" NTFY_ON_SUCCESS)" == '<unset>' && "$(bs "$CFG" NOTIFY_LEVEL)" == all ]] \
+    && cmp -s "$CFG.pre-migrate" "$RUN/before" && [[ "$(stat -c %a "$CFG.pre-migrate")" == 600 && "$(stat -c %a "$CFG")" == 600 ]] \
+    && [[ "$(grep -vE '^(NOTIFY_LEVEL|NTFY_ON_SUCCESS)=' "$CFG")" == "$(grep -vE '^(NOTIFY_LEVEL|NTFY_ON_SUCCESS)=' "$RUN/before")" ]] && ! tmpleft \
+    && grep -q 'config migrate file=' "$RUN/log/audit.log" \
+    && ok "migrate --yes: NTFY_ON_SUCCESS=true becomes NOTIFY_LEVEL=all, every other line kept, the file as it was in config.pre-migrate (0600), audited" \
+    || bad "migrate yes: rc=$rc $out $(grep -E '^(NOTIFY_LEVEL|NTFY)' "$CFG")"
+out="$($BIN config migrate --check 2>&1)"; rc=$?
+[[ $rc == 0 ]] && grep -q 'nothing to rewrite' <<<"$out" && ok "migrate --check afterwards: nothing to do (exit 0)" || bad "migrate check after: rc=$rc $out"
+# a NOTIFY_LEVEL in the file decides already: NTFY_ON_SUCCESS only goes
+mk NTFY_ON_SUCCESS=true; sed -i 's/^NOTIFY_LEVEL=fail/NOTIFY_LEVEL=warn/' "$CFG"
+out="$($BIN config migrate --yes 2>&1)"; rc=$?
+[[ $rc == 0 && "$(rd "$CFG" NOTIFY_LEVEL)" == warn && "$(rd "$CFG" NTFY_ON_SUCCESS)" == '<unset>' ]] && grep -q 'level stays warn' <<<"$out" \
+    && ok "migrate: with NOTIFY_LEVEL=warn in the file the 0.5 key only goes (the level stays warn)" || bad "migrate warn: rc=$rc $out"
+# RETENTION_GROUP_BY=paths: listed with its commands, never changed
+mk RETENTION_GROUP_BY=paths; rm -f "$CFG.pre-migrate"; cp "$CFG" "$RUN/before"
+out="$($BIN config migrate --yes 2>&1)"; rc=$?
+[[ $rc == 0 ]] && grep -q 'nothing to rewrite' <<<"$out" && grep -q "pbo config set RETENTION_GROUP_BY guest, then pbo --dry-run prune before the next prune" <<<"$out" \
+    && cmp -s "$CFG" "$RUN/before" && [[ ! -e "$CFG.pre-migrate" ]] \
+    && ok "migrate: RETENTION_GROUP_BY=paths is listed with its commands and left as it is (it would change the retention)" || bad "migrate paths: rc=$rc $out"
+out="$($BIN --json config migrate --check 2>/dev/null)"; rc=$?
+[[ $rc == 1 ]] && jq -e '.action == "migrate" and .check == true and (.steps | length) == 0 and (.manual[0].command | test("RETENTION_GROUP_BY guest")) and .written == false' <<<"$out" >/dev/null \
+    && ok "migrate --check --json: the manual step with its command, exit 1" || bad "migrate json: rc=$rc $out"
+# the cluster-shared file: its NTFY_ON_SUCCESS=true is listed (each node decides
+# what it means), and the local false that wins over it now becomes
+# NOTIFY_LEVEL=fail: removing it alone would hand the node the shared true
+printf '%s\n' "LOCK_DIR=$RUN/lock" "LOG_DIR=$RUN/log" "STATE_DIR=$RUN/state" "NTFY_ON_SUCCESS=false" > "$RUN/local.cfg"; chmod 600 "$RUN/local.cfg"
+printf '%s\n' "NTFY_ON_SUCCESS=true" > "$SH"; chmod 600 "$SH"; cp "$SH" "$RUN/sh.before"
+out="$(TB config migrate --yes 2>&1)"; rc=$?
+[[ $rc == 0 && "$(rd "$RUN/local.cfg" NOTIFY_LEVEL)" == fail && "$(rd "$RUN/local.cfg" NTFY_ON_SUCCESS)" == '<unset>' ]] && cmp -s "$SH" "$RUN/sh.before" \
+    && grep -q 'NTFY_ON_SUCCESS=false -> NOTIFY_LEVEL=fail' <<<"$out" && grep -q "pbo config set --shared NOTIFY_LEVEL all, then pbo config unset --shared NTFY_ON_SUCCESS" <<<"$out" \
+    && ok "migrate with a cluster-shared file: the local key pinned to the level it gave (fail), the shared file listed, not written" || bad "migrate shared: rc=$rc $out"
+rm -f "$SH" "$RUN/local.cfg" "$RUN/local.cfg.pre-migrate"
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [[ -n "${KEEP_RUN:-}" ]] || rm -rf "$RUN"
 (( fail == 0 ))

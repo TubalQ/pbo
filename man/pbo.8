@@ -115,6 +115,9 @@ finish an interrupted move, or undo one that has not written the config yet (a f
 .B config unset <KEY>... [\-\-shared] [\-\-yes]
 remove keys from the file: the default (or the shared file) applies
 .TP
+.B config migrate [\-\-check] [\-\-yes]
+rewrite the deprecated forms of the local config (pbo 0.5's NTFY_ON_SUCCESS) to what replaces them, changing nothing pbo does; the file as it was stays as <file>.pre\-migrate. What would change something (RETENTION_GROUP_BY=paths) is listed with its command, never done; \-\-check lists only (exit 1: something to do)
+.TP
 .B config template [\-\-role host|janitor]
 the example config generated from the schema (etc/config.example)
 .TP

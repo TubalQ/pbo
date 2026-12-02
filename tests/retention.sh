@@ -378,7 +378,7 @@ jq -e '[.findings[] | select(.level == "warn" and (.message | test("RETENTION_GR
     && ok "doctor with paths: a warning (the old paths are never pruned)" || bad "doctor paths: $(jq -c '.findings[]|select(.message|test("path"))' <<<"$res")"
 # paths still works and goes in 0.8: doctor and config check say so, with the way out
 res="$(P "$RUN/sdp.cfg" doctor 2>&1)"
-grep -q 'WARN.*RETENTION_GROUP_BY=paths .*deprecated and will be removed in pbo 0.8.*pbo --dry-run prune.*pbo config unset RETENTION_GROUP_BY' <<<"$res" \
+grep -q "WARN.*RETENTION_GROUP_BY=paths .*deprecated and will be removed in pbo 0.8.*'pbo config set RETENTION_GROUP_BY guest', then 'pbo --dry-run prune' before the next prune" <<<"$res" \
     && ok "doctor: RETENTION_GROUP_BY=paths is deprecated, removed in 0.8 (WARN with the commands to switch)" || bad "paths deprecation: $res"
 res="$(P "$RUN/sd.cfg" doctor 2>&1)"
 ! grep -q 'removed in pbo 0.8' <<<"$res" && ok "doctor: no deprecation warning with the default grouping" || bad "paths warn with guest: $(grep 0.8 <<<"$res")"

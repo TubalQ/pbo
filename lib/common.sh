@@ -333,7 +333,7 @@ _config_check() {
     # said now, with the fix, so that the release that drops it changes no
     # host's retention unannounced
     if [[ "${RETENTION_GROUP_BY:-}" == paths ]]; then
-        CC_LINES+=("RETENTION_GROUP_BY=paths (the 0.5 grouping per snapshot path) is deprecated and will be removed in pbo 0.8, which retains per guest only: check what changes with 'pbo --dry-run prune', then 'pbo config unset RETENTION_GROUP_BY' (or set it to guest)")
+        CC_LINES+=("RETENTION_GROUP_BY=paths (the 0.5 grouping per snapshot path) is deprecated and will be removed in pbo 0.8, which retains per guest only: 'pbo config set RETENTION_GROUP_BY guest', then 'pbo --dry-run prune' before the next prune shows what it forgets (only a guest whose snapshots have more than one path set differs)")
         CC_WARNS=1
     fi
     # Deprecated keys that still change something: name the replacement.

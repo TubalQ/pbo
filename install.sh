@@ -87,8 +87,11 @@ if [[ "${PBO_INSTALL_TEST:-0}" == 1 ]]; then
 fi
 PLUGIN_FILE="$PLUGIN_DIR/PboPlugin.pm"
 # the minimums of the Proxmox integration (lib/integrate.sh, the pbo-pve-storage package)
-MIN_PVE_MANAGER=9.2.29
-MIN_LIBPVE_STORAGE=9.1.18
+# the integration's PVE minimums: lib/pve_versions.sh, the one place for them
+# shellcheck source=lib/pve_versions.sh
+source "$SRC/lib/pve_versions.sh"
+MIN_PVE_MANAGER="$PVE_MIN_MANAGER"
+MIN_LIBPVE_STORAGE="$PVE_MIN_STORAGE"
 # PVE daemons that load storage plugins (pve-manager's trigger on /usr/share/perl5/PVE)
 PVE_DAEMONS=(pvedaemon pveproxy pvestatd pvescheduler)
 

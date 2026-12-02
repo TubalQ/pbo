@@ -66,11 +66,14 @@
 # PVE_STORAGE_CFG; PBO_INTEGRATE_ALLOW_NONROOT=1 lets enable/disable run without
 # root (the test suite only, like PBO_JANITOR_ALLOW_ROOT).
 
-readonly INTEG_MIN_PVE_MANAGER=9.2.29
-readonly INTEG_MIN_LIBPVE_STORAGE=9.1.18
-# The set the plugin was tested with: keep in sync with %TESTED in
-# pve-plugin/PboPlugin.pm (tests/integrate.sh compares them).
-readonly INTEG_TESTED="pve-manager=9.3.1 libpve-storage-perl=9.1.26 qemu-server=9.2.24 pve-container=6.1.29"
+# The minimums and the set the plugin was tested with: lib/pve_versions.sh,
+# the one place for them (%TESTED in pve-plugin/PboPlugin.pm is held to it by
+# tests/integrate.sh)
+# shellcheck source=lib/pve_versions.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/pve_versions.sh"
+readonly INTEG_MIN_PVE_MANAGER="$PVE_MIN_MANAGER"
+readonly INTEG_MIN_LIBPVE_STORAGE="$PVE_MIN_STORAGE"
+readonly INTEG_TESTED="$PVE_TESTED"
 readonly INTEG_PACKAGES="pve-manager libpve-storage-perl qemu-server pve-container"
 readonly INTEG_HOOK_MARKER="# pbo: added by 'pbo integrate enable' (remove with 'pbo integrate disable')"
 readonly PBO_CATALOG_TIMER=pbo-catalog.timer

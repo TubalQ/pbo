@@ -13,6 +13,9 @@ OUT="${1:-$SRC/dist}"
 VER="$(sed -n 's/^readonly VERSION="\(.*\)"$/\1/p' "$SRC/pbo")"
 [[ -n "$VER" ]] || { echo "cannot read VERSION from pbo" >&2; exit 1; }
 DEBVER="${VER//-/\~}"   # 0.2.0-dev → 0.2.0~dev sorts before 0.2.0
+# the integration's PVE minimums (pbo-pve-storage's Depends): lib/pve_versions.sh
+# shellcheck source=lib/pve_versions.sh
+source "$SRC/lib/pve_versions.sh"
 ROOT="$(mktemp -d)"; PROOT="$(mktemp -d)"; chmod 0755 "$ROOT" "$PROOT"
 trap 'rm -rf "$ROOT" "$PROOT"' EXIT
 # unit files point at the install.sh paths; packages use /usr/lib/pbo and /usr/sbin
@@ -56,6 +59,62 @@ deb_finish() {
     sed -i "/^Architecture:/a Installed-Size: $size" "$root/DEBIAN/control"
 }
 MAINT='TubalQ <71977914+TubalQ@users.noreply.github.com>'
+
+# deb_preinst ROOT PKG: PKG's preinst, the guard for config forms this version
+# no longer reads (packaging/config-refused.tsv, the entries whose FROM this
+# version has reached, a -dev or -rc build of FROM included). Both packages
+# carry it, so neither is unpacked while the other is refused. A version with
+# no such entry gets the guard with nothing to check.
+deb_preinst() {
+    local root="$1" pkg="$2" from ere what fix checks='' q
+    while IFS=$'\t' read -r from ere what fix; do
+        [[ -n "$from" && "$from" != \#* ]] || continue
+        [[ -n "$ere" && -n "$what" && -n "$fix" ]] || { echo "config-refused.tsv: a line without four fields: $from" >&2; exit 1; }
+        dpkg --compare-versions "$DEBVER" ge "${from}~" || continue
+        q="${ere//\'/\'\\\'\'}"
+        # WHAT and FIX in double quotes: \ " $ ` escaped, then @SHARED@ -> $2
+        what="$(sed 's/[\\"$`]/\\&/g' <<<"$what")"
+        fix="$(sed 's/[\\"$`]/\\&/g; s/@SHARED@/$2/g' <<<"$fix")"
+        checks+="    if grep -Eq '$q' \"\$1\"; then
+        echo \"pbo: \$1: $what.\" >&2
+        echo \"pbo:   fix it with the pbo installed now: $fix\" >&2
+        refused=1
+    fi
+"
+    done < "$SRC/packaging/config-refused.tsv"
+    {
+        cat <<PRE
+#!/bin/sh
+# $pkg $DEBVER preinst: before anything of this version is unpacked (an
+# upgrade, or an install over the config files a removed pbo left), stop when
+# the config holds a form this pbo no longer reads. The new pbo is not
+# unpacked yet, so the forms are embedded at build time
+# (packaging/config-refused.tsv). Nothing is changed: the installed pbo keeps
+# running, and the message names the command that fixes the config.
+set -e
+case "\$1" in install|upgrade) ;; *) exit 0 ;; esac
+refused=0
+check() {   # check FILE SHARED: SHARED is " --shared" for the cluster-shared file
+    [ -r "\$1" ] || return 0
+PRE
+        printf '%s' "$checks"
+        cat <<PRE
+    return 0
+}
+check /etc/pbo/config ''
+check /etc/pve/pbo/config ' --shared'
+if [ "\$refused" = 1 ]; then
+    echo "pbo: $pkg $DEBVER was not installed and nothing was changed: the installed pbo keeps running." >&2
+    echo "pbo: fix the config as above, then upgrade again." >&2
+    exit 1
+fi
+exit 0
+PRE
+    } > "$root/DEBIAN/preinst"
+    chmod 0755 "$root/DEBIAN/preinst"
+    sh -n "$root/DEBIAN/preinst" || { echo "the generated preinst of $pkg is not valid sh" >&2; exit 1; }
+}
+
 
 install -d "$ROOT/DEBIAN" "$ROOT/usr/lib/pbo/lib" "$ROOT/usr/sbin" \
            "$ROOT/usr/lib/systemd/system" "$ROOT/usr/share/doc/pbo/examples"
@@ -180,6 +239,7 @@ PR
 tsums="$(cd "$SRC/templates" && sha256sum pbo-*.hbs | sed 's/  / /')"
 TSUMS="$tsums" perl -0pi -e 's/\@TEMPLATE_SUMS\@/$ENV{TSUMS}/' "$ROOT/DEBIAN/postrm"
 chmod 0755 "$ROOT/DEBIAN/postinst" "$ROOT/DEBIAN/prerm" "$ROOT/DEBIAN/postrm"
+deb_preinst "$ROOT" pbo
 deb_finish "$ROOT"
 
 mkdir -p "$OUT"
@@ -213,7 +273,7 @@ Package: pbo-pve-storage
 Version: $DEBVER
 Architecture: all
 Maintainer: TubalQ <71977914+TubalQ@users.noreply.github.com>
-Depends: pbo (= $DEBVER), libpve-storage-perl (>= 9.1.18), pve-manager (>= 9.2.29)
+Depends: pbo (= $DEBVER), libpve-storage-perl (>= $PVE_MIN_STORAGE), pve-manager (>= $PVE_MIN_MANAGER)
 Section: admin
 Priority: optional
 Homepage: https://github.com/TubalQ/pbo
@@ -280,6 +340,7 @@ set -e
 command -v systemctl >/dev/null 2>&1 && systemctl daemon-reload || true
 PR
 chmod 0755 "$PROOT/DEBIAN/postinst" "$PROOT/DEBIAN/prerm" "$PROOT/DEBIAN/postrm"
+deb_preinst "$PROOT" pbo-pve-storage
 deb_finish "$PROOT"
 pdeb="$OUT/pbo-pve-storage_${DEBVER}_all.deb"
 dpkg-deb --root-owner-group -Zxz --build "$PROOT" "$pdeb" >/dev/null

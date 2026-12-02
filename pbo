@@ -206,6 +206,12 @@ Commands:
                               config yet (a failure before that is undone at once)
   config unset <KEY>... [--shared] [--yes]
                               remove keys from the file: the default (or the shared file) applies
+  config migrate [--check] [--yes]
+                              rewrite the deprecated forms of the local config (pbo 0.5's
+                              NTFY_ON_SUCCESS) to what replaces them, changing nothing pbo does; the
+                              file as it was stays as <file>.pre-migrate. What would change something
+                              (RETENTION_GROUP_BY=paths) is listed with its command, never done;
+                              --check lists only (exit 1: something to do)
   config template [--role host|janitor]
                               the example config generated from the schema (etc/config.example)
   config check [--file F [--shared]] [--role host|janitor] [--compare-bash]
@@ -647,7 +653,7 @@ main() {
         exit "$EX_OK"
     fi
 
-    # PBO_SUBCOMMAND: `config check|set|unset` stay root on a janitor
+    # PBO_SUBCOMMAND: `config check|set|unset|migrate` stay root on a janitor
     # (_role_check). PBO_CFG_LENIENT: `config check` must report a config pbo
     # refuses, so it does not stop on a line the reader refuses. Set here
     # only, never from the environment: a lenient load elsewhere would run a

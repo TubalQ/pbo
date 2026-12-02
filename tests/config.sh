@@ -212,6 +212,8 @@ out="$(S '
         case "$k" in CFGW_CACHE|KH0|WQM|WSFTP_RC|WSHARED|W_ENV|TEST_GUARD_SHARED|TEST_GUARD_CACHE_DEFAULT) continue ;; esac
         # tests/menu.sh, tests/init.sh, tests/install.sh, tests/notify.sh, tests/portability.sh, tests/schedule.sh (0.6.1): their shell variables and the fake restic hooks
         case "$k" in C|FAKE_RESTIC_DIR|FAKE_RESTIC_INIT_RC|FIRST|GBIN|KREPO|N|PI|RREPO|SBW|STUB_HTTP|STUB_VERSION|TD|WDENY|WDOWN) continue ;; esac
+        # tests/portability.sh (0.7.5): the preinst guard'"'"'s run directory
+        case "$k" in PRE) continue ;; esac
         # tests/names_retention.sh and tests/menu.sh (0.6.2): shell variables
         case "$k" in GFS|NLIST) continue ;; esac
         # tests/key_export.sh and tests/integrate.sh (0.7.0): shell variables (the

@@ -23,7 +23,7 @@ readonly JANITOR_COMMANDS="init doctor list usage verify prune unlock rotate-key
 # config is not fatal: check reports it as an error at its line
 # (_cfg_check_values).
 # The janitor drops to JANITOR_USER first, which reads the config again (0640
-# root:<JANITOR_USER>), except for `config check|set|unset` run as root: they
+# root:<JANITOR_USER>), except for `config check|set|unset|migrate` run as root: they
 # are about /etc/pbo/config itself, which the janitor user may read but not
 # write (PBO_SUBCOMMAND, set by main()).
 _role_check() {
@@ -37,7 +37,7 @@ _role_check() {
             # as JANITOR_USER before anything is written to its log dir.
             # PBO_JANITOR_ALLOW_ROOT=1 exists for the test suite only.
             local stay=0
-            [[ "$cmd" == config ]] && case "${PBO_SUBCOMMAND:-}" in check|set|unset) stay=1 ;; esac
+            [[ "$cmd" == config ]] && case "${PBO_SUBCOMMAND:-}" in check|set|unset|migrate) stay=1 ;; esac
             # the timer drop-ins are root's files in the systemd directory, and
             # only root enables, disables, starts or stops a unit
             [[ "$cmd" == timers ]] && case "${PBO_SUBCOMMAND:-}" in apply|enable|disable) stay=1 ;; esac
