@@ -20,6 +20,10 @@ ok()  { printf '  PASS %s\n' "$1"; pass=$((pass+1)); }
 bad() { printf '  FAIL %s\n' "$1"; fail=$((fail+1)); }
 show() { sed 's/^/    | /' "$1"; }
 W="$(mktemp -d)"
+# apt reads a file:// source as its sandbox user (_apt): the repository's
+# directories must be readable to it (mktemp makes 0700); the keys stay in
+# their own 0700 GnuPG homes below
+chmod 0755 "$W"
 export DEBIAN_FRONTEND=noninteractive
 echo "== apt repository: preparing the image"
 apt-get update -qq >"$W/u.log" 2>&1 && apt-get install -y -qq --no-install-recommends apt-utils gnupg sqv xz-utils >"$W/i.log" 2>&1 \
