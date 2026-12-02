@@ -147,7 +147,10 @@ elif [[ "$mode" == remove ]]; then
     cp "$W"/x/usr/share/pbo/templates/pbo-*.hbs /etc/pve/notification-templates/default/
     printf 'changed by the admin\n' >> /etc/pve/notification-templates/default/pbo-body.html.hbs
     printf 'pbo: /etc/pbo is kept\n' > /etc/pbo/marker
-    install_pkgs "pbo is purged" "$W/purge.log" pbo_
+    # purge with dpkg: pbo is in config-files state and in no apt source, so apt
+    # has no package of that name to purge
+    rc=0; dpkg --purge pbo </dev/null >"$W/purge.log" 2>&1 || rc=$?
+    if (( rc == 0 )); then ok "pbo is purged (dpkg --purge)"; else bad "pbo is purged (dpkg exit $rc)"; show "$W/purge.log"; fi
     check "purge says what it leaves" grep -q '/etc/pbo left in place' "$W/purge.log"
     check "purge removed pbo's schedule drop-in (and its empty directory)" test ! -e /etc/systemd/system/pbo.timer.d
     check "purge kept the admin's own drop-in" test -f /etc/systemd/system/pbo.service.d/10-local.conf
