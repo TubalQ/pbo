@@ -134,7 +134,13 @@ gzip -9n -c "$SRC/man/pbo.8" > "$ROOT/usr/share/man/man8/pbo.8.gz"
 gzip -9n -c "$SRC/man/pbo.conf.5" > "$ROOT/usr/share/man/man5/pbo.conf.5.gz"
 printf "complete -o default -C '/usr/sbin/pbo _complete' pbo\n" > "$ROOT/usr/share/bash-completion/completions/pbo"
 chmod 0644 "$ROOT/usr/share/man/man8/pbo.8.gz" "$ROOT/usr/share/man/man5/pbo.conf.5.gz" "$ROOT/usr/share/bash-completion/completions/pbo"
-install -d "$ROOT/etc/logrotate.d"; install -m 0644 "$SRC/etc/logrotate.d/pbo" "$ROOT/etc/logrotate.d/pbo"
+# the logrotate file as a template, not a conffile in /etc/logrotate.d: on a
+# janitor pbo rewrites it (lib/logrotate.sh), which a maintainer script must
+# not do to a conffile, and dpkg would then stop each upgrade that ships a
+# new version at its conffile prompt. `pbo _post-install` (postinst) writes
+# /etc/logrotate.d/pbo from it when there is none; an existing one (an older
+# package's conffile, which dpkg leaves in place as obsolete) is kept.
+install -d "$ROOT/usr/share/pbo"; install -m 0644 "$SRC/etc/logrotate.d/pbo" "$ROOT/usr/share/pbo/logrotate"
 install -d "$ROOT/usr/share/pbo/templates"; install -m 0644 "$SRC"/templates/pbo-*.hbs "$ROOT/usr/share/pbo/templates/"
 install -m 0644 "$SRC"/README.md "$SRC"/RUNBOOK.md "$SRC"/SECURITY.md "$ROOT/usr/share/doc/pbo/"
 gzip -9n -c "$SRC/CHANGELOG.md" > "$ROOT/usr/share/doc/pbo/CHANGELOG.md.gz"; chmod 0644 "$ROOT/usr/share/doc/pbo/CHANGELOG.md.gz"
@@ -148,7 +154,7 @@ Package: pbo
 Version: $DEBVER
 Architecture: all
 Maintainer: TubalQ <71977914+TubalQ@users.noreply.github.com>
-Depends: bash (>= 5), restic (>= 0.14.0), jq, zstd, util-linux (>= 2.38), acl, curl, openssl, openssh-client
+Depends: bash (>= 5), restic (>= 0.14.0), jq, util-linux (>= 2.38), acl, curl, openssl, openssh-client
 Suggests: proxmox-ve
 Breaks: pbo-web (<< 0.6~)
 Section: admin
@@ -159,7 +165,6 @@ Description: offsite backup of Proxmox guests with restic
  offsite over SFTP or to an append-only rest-server. Restore always goes to a
  new vmid. Also runs as a janitor next to an append-only repo.
 CTL
-echo /etc/logrotate.d/pbo > "$ROOT/DEBIAN/conffiles"
 cat > "$ROOT/DEBIAN/postinst" <<'PI'
 #!/bin/sh
 set -e
@@ -186,7 +191,7 @@ if [ "$1" = configure ]; then
         # the status block names 'pbo init', the whole setup of a PVE host; a
         # janitor is set up by hand
         echo "pbo: a janitor (next to an append-only repo): /etc/pbo/config from /usr/share/doc/pbo/examples/config.janitor.example,"
-        echo "     then 'pbo doctor --fix' (its directories become JANITOR_USER's) and 'pbo timers enable default' (it runs as JANITOR_USER)."
+        echo "     then 'pbo doctor --fix' (its directories and the logrotate file become JANITOR_USER's) and 'pbo timers enable default' (it runs as JANITOR_USER)."
     fi
 fi
 PI
@@ -200,12 +205,16 @@ set -e
 case "$1" in
     remove|deconfigure)
         pbo timers disable all </dev/null >/dev/null 2>&1 \
-            || systemctl disable pbo.timer pbo-prune.timer pbo-verify.timer pbo-test-restore.timer pbo-janitor.timer >/dev/null 2>&1 \
+            || systemctl disable @PBO_TIMER_UNITS@ >/dev/null 2>&1 \
             || true
         ;;
 esac
 exit 0
 PR
+# the fallback names every timer of the catalogue (lib/timers.sh)
+# shellcheck source=lib/timers.sh
+source "$SRC/lib/timers.sh"
+sed -i "s|@PBO_TIMER_UNITS@|$(_timer_units | paste -sd' ')|" "$ROOT/DEBIAN/prerm"
 cat > "$ROOT/DEBIAN/postrm" <<'PR'
 #!/bin/sh
 set -e
@@ -229,6 +238,9 @@ if [ "$1" = purge ]; then
     elif [ -d "$T" ]; then
         echo "pbo: a cluster: the notification templates in $T stay (other nodes may use them)."
     fi
+    # the logrotate file pbo wrote (pbo _post-install, doctor --fix on a
+    # janitor); an older package's conffile there goes with dpkg's purge anyway
+    rm -f /etc/logrotate.d/pbo
     command -v systemctl >/dev/null 2>&1 && systemctl daemon-reload || true
     # purge keeps /etc/pbo: it holds the DR key, and losing it loses the backups;
     # the cache (the local repo), the state and the logs stay as well
@@ -253,7 +265,8 @@ echo "$deb"
 # Installing it changes nothing in PVE's configuration: postinst never edits
 # storage.cfg or vzdump.conf (`pbo integrate enable` does), and prerm
 # refuses removal while a pbo storage or the pbo hook is configured, since PVE
-# would drop the storage.cfg section or fail every vzdump run.
+# would drop the storage.cfg section or fail every vzdump run. A removal that
+# goes ahead stops pbo-mount.service and disables pbo-catalog.timer first.
 install -d "$PROOT/DEBIAN" "$PROOT/usr/share/perl5/PVE/Storage/Custom" "$PROOT/usr/lib/systemd/system" \
            "$PROOT/usr/share/doc/pbo-pve-storage"
 install -m 0644 "$SRC/pve-plugin/PboPlugin.pm" "$PROOT/usr/share/perl5/PVE/Storage/Custom/PboPlugin.pm"
@@ -330,6 +343,14 @@ case "$1" in
             echo "pbo-pve-storage: run 'pbo integrate disable' first. Nothing was removed." >&2
             exit 1
         fi
+        # the units this package takes away: a running pbo-mount.service (the
+        # read-only restic mount of the cache repo) would keep its restic lock,
+        # so prune and verify fail with "repo locked" until someone finds it;
+        # pbo-catalog.timer, still enabled, would leave its wants link behind.
+        # Never fails: a prerm that fails blocks the removal.
+        systemctl stop pbo-mount.service >/dev/null 2>&1 || true
+        systemctl disable --now pbo-catalog.timer >/dev/null 2>&1 \
+            || systemctl disable pbo-catalog.timer >/dev/null 2>&1 || true
         ;;
 esac
 exit 0

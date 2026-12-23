@@ -8,6 +8,21 @@ case "${1:-}" in
   config)  is_vm "${2:-}" && { f="$MOCK_QM_CONF_DIR/${2}.conf"; [ -f "$f" ] && cat "$f" || echo "name: vm${2}"; exit 0; } || exit 1 ;;
   list)    echo "      VMID STATUS"; for v in ${MOCK_QM_VMIDS:-}; do echo "       $v running"; done; exit 0 ;;
   agent)   [ "${MOCK_AGENT_OK:-1}" = 1 ] && exit 0 || exit 1 ;;
+  # guest exec <id> [--timeout N] -- <cmd...>: the guest agent's JSON, with the
+  # command's exit code and output (the restore test's checks, TR_CHECK); the
+  # same commands as the pct mock's exec. No agent: exit 1, as qm does.
+  guest)   [ "${2:-}" = exec ] || exit 0
+           [ "${MOCK_AGENT_OK:-1}" = 1 ] || { echo "No QEMU guest agent configured" >&2; exit 1; }
+           shift 3; while [ $# -gt 0 ] && [ "$1" != -- ]; do shift; done; [ "${1:-}" = -- ] && shift
+           out=''; rc=1
+           case "${1:-true}" in
+             true) rc=0 ;;
+             cat) [ -n "${MOCK_GUEST_TCP:-}" ] && out="$(cat "$MOCK_GUEST_TCP")"; rc=0 ;;
+             systemctl) rc=3; for u in ${MOCK_GUEST_UNITS:-}; do [ "$u" = "$4" ] && rc=0; done ;;
+             *) for p in ${MOCK_GUEST_EXEC_OK:-}; do [ "$p" = "$1" ] && rc=0; done ;;
+           esac
+           jq -cn --argjson rc "$rc" --arg o "$out" '{exited:1, exitcode:$rc} + (if $o == "" then {} else {"out-data":$o} end)'
+           exit 0 ;;
   status)  echo "status: running"; exit 0 ;;
   start|stop|destroy) exit 0 ;;
   *) exit 0 ;;

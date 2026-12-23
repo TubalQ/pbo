@@ -14,7 +14,10 @@ ExecStart=-/usr/local/lib/pbo/pbo catalog release
 #    /var/lib/pbo/catalog/index.json atomically. An unreadable tier fails the run
 #    and keeps the old index (never an empty one). Also refreshed at the end of
 #    run-schedule and prune; this timer catches what the janitor prunes offsite.
-ExecStart=/usr/local/lib/pbo/pbo catalog refresh
+#    --alert-stale: then, from that index, an alert when a guest of this node
+#    has no backup newer than DOCTOR_MAX_AGE (once a day for the same guests):
+#    the host's dead man's switch, apart from the backup run it watches.
+ExecStart=/usr/local/lib/pbo/pbo catalog refresh --alert-stale
 # A hung offsite listing must not hold the unit for long; the next timer run retries.
 TimeoutStartSec=10min
 Nice=10

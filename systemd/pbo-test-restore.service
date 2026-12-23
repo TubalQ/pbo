@@ -1,7 +1,9 @@
 [Unit]
 Description=pbo: scheduled restore test (restore, boot, destroy a throwaway copy)
 Documentation=man:pbo(8) https://github.com/TubalQ/pbo
-After=network-online.target
+# pve-cluster: pct and qm need pmxcfs, and the config can live there too
+# (/etc/pve/pbo/config, skipped by pbo while it is not mounted)
+After=network-online.target pve-cluster.service
 Wants=network-online.target
 
 [Service]

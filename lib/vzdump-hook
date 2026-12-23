@@ -20,16 +20,25 @@
 #                  archive path, extension included, from backup-start on
 # A non-zero exit fails the guest (guest phases) or the job (job phases).
 #
-# This wrapper starts no pbo code unless STOREID names a storage of type pbo:
-# pbo's own runs use --dumpdir and get no STOREID (get_storage_param, VZDump.pm:73-78,
-# applied at :637-639), and other storages are not ours. Only then does it run
-# `pbo _vzdump-hook <args>` (lib/ingest.sh).
+# This wrapper starts pbo code for a storage of type pbo (STOREID names one),
+# and, when the local config sets VZDUMP_CHAIN_HOOK, for every other backup
+# too: pbo's own runs (--dumpdir, so no STOREID: get_storage_param,
+# VZDump.pm:73-78, applied at :637-639) and other storages. Then it runs
+# `pbo _vzdump-hook <args>` (lib/ingest.sh), which runs the chained hook and,
+# for a pbo storage only, pbo's own part (PBO_HOOK_FOREIGN=1 says it is not
+# one). Without VZDUMP_CHAIN_HOOK any other backup exits 0 here, as before:
+# the config test is a grep for a non-empty value of the key in the local
+# config (the key is local-only); pbo itself then reads the config for real.
 #
-# Test hooks: PBO_PVE_STORAGE_CFG replaces /etc/pve/storage.cfg, PBO_HOOK_BIN
-# replaces the pbo binary (and is then the ONLY binary tried).
+# Test hooks: PBO_PVE_STORAGE_CFG replaces /etc/pve/storage.cfg, PBO_CONFIG
+# the local config, PBO_HOOK_BIN replaces the pbo binary (and is then the
+# ONLY binary tried).
 
-[ -n "${STOREID:-}" ] || exit 0
-grep -qxF "pbo: $STOREID" "${PBO_PVE_STORAGE_CFG:-/etc/pve/storage.cfg}" 2>/dev/null || exit 0
+if [ -z "${STOREID:-}" ] || ! grep -qxF "pbo: $STOREID" "${PBO_PVE_STORAGE_CFG:-/etc/pve/storage.cfg}" 2>/dev/null; then
+    grep -Eq "^[[:space:]]*(export[[:space:]]+)?VZDUMP_CHAIN_HOOK=[\"']?[^\"'[:space:]#]" "${PBO_CONFIG:-/etc/pbo/config}" 2>/dev/null || exit 0
+    PBO_HOOK_FOREIGN=1
+    export PBO_HOOK_FOREIGN
+fi
 
 # vzdump gives the hook an empty environment: pbo needs restic, pct, qm, jq, ...
 [ -n "${PATH:-}" ] || PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -45,5 +54,9 @@ for bin in /usr/sbin/pbo /usr/local/sbin/pbo; do
         exec "$bin" _vzdump-hook "$@"
     fi
 done
+if [ -n "${PBO_HOOK_FOREIGN:-}" ]; then
+    echo "pbo vzdump hook: VZDUMP_CHAIN_HOOK is set, but pbo, which runs it, is not installed (/usr/sbin/pbo, /usr/local/sbin/pbo)" >&2
+    exit 1
+fi
 echo "pbo vzdump hook: '$STOREID' is a pbo storage, but pbo is not installed (/usr/sbin/pbo, /usr/local/sbin/pbo)" >&2
 exit 1

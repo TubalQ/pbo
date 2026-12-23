@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export PBO_TESTING=1   # the test hooks count (lib/config_schema.sh CS_TEST_HOOKS)
 export PBO_NO_NOTIFY=1
 # tests/config_write.sh: the config writer (lib/config.sh _cfg_write) and `pbo
 # config set|unset`, ADR 0009 "Writer" (0.6 M4). Every write is checked from the
@@ -227,6 +228,7 @@ t_ref 64 "managed by 'pbo integrate enable both|integrated' or 'pbo integrate di
 t_ref 64 'managed by install.sh' "PBO_ROLE is managed by install.sh" config unset PBO_ROLE
 t_ref 64 "not a known config key" "an unknown key is refused without --force" config set KEEP_OFSITE_DAILY 3
 t_ref 64 "environment switch" "an environment switch is refused, also with --force" config set --force PBO_REPO cache
+t_ref 64 "PBO_JANITOR_ALLOW_ROOT is a test hook, not a config key (pbo ignores it without PBO_TESTING=1)" "a test hook is refused as a test hook, not sent to the environment" config set --force PBO_JANITOR_ALLOW_ROOT 1
 t_ref 64 "not even with --force" "PATH is refused even with --force" config set --force PATH /tmp
 t_ref 78 "KEEP_LOCAL='x' is not a whole number" "a value of the wrong type: exit 78 with the reason" config set KEEP_LOCAL x
 t_ref 78 "must be an absolute path" "a relative path is refused" config set TR_HISTORY relative/file
@@ -390,7 +392,7 @@ printf '%s\n' "LOCK_DIR=$RUN/lock" "KEEP_LOCAL=2  # kept comment" > "$RUN/local.
 lw="$(stat -c '%U:%G %a' "$RUN/local.cfg")"; cp "$SH" "$RUN/shared.before"
 cw() {   # cw SHAREDFILE SCRIPT: SCRIPT with lib/ loaded, the file list replaced, load_config done
     env -u PBO_CONFIG SHARED="$1" LOCAL="$RUN/local.cfg" bash -c 'set -u; SELF_DIR="$PWD"
-    source lib/common.sh; source lib/config_parse.sh; source lib/menu.sh; source lib/integrate.sh
+    source lib/common.sh; source lib/config_parse.sh; source lib/menu.sh; source lib/config.sh; source lib/integrate.sh
     _cfg_config_files() { _CFG_FPATH=("$SHARED" "$LOCAL"); _CFG_FORIGIN=(shared local); }
     _integration_mode() { printf standalone; }
     load_config
@@ -422,6 +424,21 @@ out="$(unset PBO_TEST_CONFIG_LOG; cw "$SH" '_cfg_set KEEP_LOCAL 8; echo "rc=$?"'
 grep -qx 'rc=0' <<<"$out" && grep -q '^KEEP_LOCAL=8 ' "$RUN/local.cfg" && grep -q $'^BACKUP_ORDER=101\r$' "$RUN/local.cfg" \
     && ok "_cfg_set on a file with a CRLF line: written, the CRLF line left as it is" || bad "_cfg_set crlf: $out"
 sed -i '/^BACKUP_ORDER=101\r$/d' "$RUN/local.cfg"
+# one front end, one set of rules: the guide's and the menu's writer refuses
+# what `pbo config set` refuses (a managed key, a relative path, a key of
+# another role), says why, writes nothing, and its audit record is the one
+# config set writes (the caller named)
+cp "$RUN/local.cfg" "$RUN/local.before"
+# shellcheck disable=SC2016
+out="$(cw "$SH" 'PBO_COMMAND=init; _cfg_set PBO_INTEGRATION both; echo "managed=$?"; _cfg_set RESTIC_PASSWORD_FILE etc/pass; echo "rel=$?"
+    _cfg_set JANITOR_USER restic; echo "role=$?"; _cfg_set KEEP_LOCAL 9; echo "ok=$?"')"
+grep -qx 'managed=1' <<<"$out" && grep -q 'PBO_INTEGRATION is managed by .*pbo integrate enable.*, not written' <<<"$out" \
+   && grep -qx 'rel=1' <<<"$out" && grep -q 'RESTIC_PASSWORD_FILE must be an absolute path, not written' <<<"$out" \
+   && grep -qx 'role=1' <<<"$out" && grep -q 'JANITOR_USER is not used on a host.*, not written' <<<"$out" \
+   && grep -qx 'ok=0' <<<"$out" && [[ "$(grep -v '^KEEP_LOCAL=' "$RUN/local.cfg")" == "$(grep -v '^KEEP_LOCAL=' "$RUN/local.before")" ]] \
+   && grep -q '^KEEP_LOCAL=9 ' "$RUN/local.cfg" && grep -q "config set file=$RUN/local.cfg KEEP_LOCAL=9 (init)" "$RUN/log/audit.log" \
+    && ok "_cfg_set (the guide, the menu) applies the rules of config set: a managed key, a relative path, a key of another role are refused (1, nothing written); the audit record is config set's" \
+    || bad "_cfg_set rules: $out $(diff "$RUN/local.before" "$RUN/local.cfg") $(tail -2 "$RUN/log/audit.log" 2>&1)"
 
 # --- on_change hooks -------------------------------------------------------------------------------------
 mk "PVE_CATALOG_MOUNT=true"; : > "$RUN/calls"; rm -f "$RUN"/sysd/*

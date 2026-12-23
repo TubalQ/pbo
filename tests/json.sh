@@ -20,7 +20,7 @@ ROOT="$PWD"; BIN=./pbo
 pass=0; fail=0
 ok()  { printf '  \033[32mPASS\033[0m %s\n' "$1"; pass=$((pass+1)); }
 bad() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; fail=$((fail+1)); }
-command -v restic >/dev/null 2>&1 || { echo "restic not installed, skipping json contract tests"; exit 0; }
+command -v restic >/dev/null 2>&1 || { echo "restic not installed, skipping json contract tests"; exit 77; }
 
 printf 'pbo: JSON contract tests\n'
 RUN="$ROOT/run-json"; rm -rf "$RUN"; mkdir -p "$RUN"/{cache,state,log,lock,conf,bin}
@@ -115,11 +115,11 @@ has "doctor: per-guest finding carries the vmid" 'any(.findings[]; .vmid == "800
 has "doctor: ok matches problems" '(.ok == (.problems == 0))'
 
 J timers;               envelope timers
-has "timers: four host timers, typed" '(.timers|length) == 4 and all(.timers[]; (.installed|type) == "boolean" and (.enabled|type) == "boolean"
+has "timers: five host timers, typed" '(.timers|length) == 5 and all(.timers[]; (.installed|type) == "boolean" and (.enabled|type) == "boolean"
     and ((.next == null) or (.next|type) == "string") and ((.last_exit == null) or (.last_exit|type) == "number"))'
 
 out="$(PBO_INTEGRATION=both $BIN --json timers 2>/dev/null)"; rc=$?
-has "timers: five with the Proxmox integration on (pbo-catalog.timer)" '(.timers|length) == 5 and .timers[4].unit == "pbo-catalog.timer" and (.timers[4].installed|type) == "boolean"'
+has "timers: six with the Proxmox integration on (pbo-catalog.timer)" '(.timers|length) == 6 and .timers[5].unit == "pbo-catalog.timer" and (.timers[5].installed|type) == "boolean"'
 
 out="$(PBO_PVE_PLUGIN_CHECK=false PBO_PVE_PLUGIN_PATH="$RUN/none.pm" PVE_STORAGE_CFG="$RUN/storage.cfg" VZDUMP_CONF="$RUN/vzdump.conf" \
     $BIN --json integrate status 2>"$RUN/err")"; rc=$?

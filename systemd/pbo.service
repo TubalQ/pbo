@@ -7,8 +7,21 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 ExecStart=/usr/local/lib/pbo/pbo run-schedule
-# Backup + upload (restic over sftp) can take a long time, let it finish.
+# Backup + upload (restic over sftp) can take a long time: a first full upload
+# to a slow offsite can need days, so there is no limit by default (as
+# before). A run hung on a dead connection or a vzdump that does not return
+# then holds the locks and keeps this timer from starting the next night's
+# run. Once the first upload is done, a bound is recommended:
+# `systemctl edit pbo.service`, [Service] TimeoutStartSec=23h (a drop-in, which
+# a reinstall keeps). systemd then sends SIGTERM to every process of a run that
+# goes past it; pbo ends with 143 and alerts.
 TimeoutStartSec=infinity
+# Time for vzdump's own cleanup after SIGTERM (a cut-off stop-mode dump starts
+# the guest again) before systemd kills what is left.
+TimeoutStopSec=10min
+# No sandboxing (PrivateTmp=, ProtectSystem=, ...): vzdump, pct and qm need the
+# whole system, and a guest started from here (a stop-mode backup restarts it)
+# would inherit a private mount namespace.
 # Be gentle to running containers (I/O).
 Nice=10
 IOSchedulingClass=idle

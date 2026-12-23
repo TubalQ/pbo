@@ -32,28 +32,80 @@ _guest_type_from_archive() {
     esac
 }
 
+# _archive_gtype_r <vmid> <archive name> <type from the config, may be empty>
+# <log prefix> → AGT_R: the guest type of a dump pbo just made, from the
+# archive's name (vzdump-qemu-<vmid>-*.vma, vzdump-lxc-<vmid>-*.tar), which is
+# what vzdump actually wrote. The type read from qm/pct config before the dump
+# is only a check: a config read that failed for a moment (pmxcfs) must not
+# tag a VM's .vma as type=lxc, which list, the catalogue and restore would
+# then look for as a .tar. A disagreement is logged.
+AGT_R=''
+_archive_gtype_r() {
+    local re="^vzdump-(lxc|qemu)-${1}-"
+    if [[ "$2" =~ $re ]]; then AGT_R="${BASH_REMATCH[1]}"
+    else AGT_R="$(_guest_type_from_archive "$2")"; fi
+    if [[ -n "$3" && "$3" != "$AGT_R" ]]; then
+        log_warn "$4: the archive $2 is a $AGT_R backup, but the guest's config read before the dump said $3: the snapshot is tagged type=$AGT_R"
+    fi
+    return 0
+}
+
 # _g_config <type> <vmid>, config dump (qm/pct).
 _g_config()  { [[ "$1" == qemu ]] && qm config "$2" || pct config "$2"; }
 
 # _g_exists <vmid>, does a guest with this id exist locally (either type)?
 _g_exists()  { qm config "$1" >/dev/null 2>&1 || pct config "$1" >/dev/null 2>&1; }
 
-# _g_start / _g_stop <type> <vmid>
+# _g_start <type> <vmid>
 _g_start()   { [[ "$1" == qemu ]] && qm start "$2" || pct start "$2"; }
-_g_stop()    { [[ "$1" == qemu ]] && qm stop  "$2" || pct stop  "$2"; }
 
-# _g_alive <type> <vmid>, is the guest responsive?
-#   qemu: guest-agent ping; if no agent is configured, accept `running` (crash-consistent).
-#   lxc:  a command runs inside it.
-_g_alive() {
-    local t="$1" id="$2"
-    if [[ "$t" == qemu ]]; then
-        qm agent "$id" ping >/dev/null 2>&1 && return 0
-        qm config "$id" 2>/dev/null | grep -Eq '^agent:.*1' && return 1   # agent expected → ping is the truth
-        [[ "$(qm status "$id" 2>/dev/null)" == *running* ]]               # no agent → boot is the best we can prove
-    else
-        pct exec "$id" -- true >/dev/null 2>&1
-    fi
+# _g_running <type> <vmid>: the guest runs now (qm/pct status).
+_g_running() {
+    local s
+    if [[ "$1" == qemu ]]; then s="$(qm status "$2" 2>/dev/null)" || return 1
+    else s="$(pct status "$2" 2>/dev/null)" || return 1; fi
+    [[ "$s" == *"status: running"* ]]
+}
+
+# --- stop mode: is the guest up again? --------------------------------------
+# vzdump --mode stop shuts the guest down for the dump and starts it again in
+# its own cleanup, also when the dump fails or is cancelled (pbo job cancel
+# stops the job's whole unit: every process gets SIGTERM, vzdump included,
+# and the unit's TimeoutStopSec gives that cleanup time). pbo does not start
+# the guest itself: vzdump may still be at it, and a guest an operator stopped
+# meanwhile must stay down. It checks instead: a guest that ran before the
+# dump and does not run after it is a production guest left down, an error
+# (and an alert) that names the command to start it.
+#   _stopmode_begin <type> <vmid> <mode>  before vzdump: records a running
+#                                         guest in stop mode (PBO_STOPMODE)
+#   _stopmode_end [<label>]               after vzdump, success or not:
+#                                         checks it (1: not running) and clears
+#   _stopmode_check_pending               pbo's exit handler: one a signal
+#                                         left recorded (vzdump cut off)
+# PBO_STOPMODE_WAIT: seconds between the checks (5; the tests use 0): vzdump
+# returns once the guest is started, a slow start gets about half a minute.
+PBO_STOPMODE=''
+_stopmode_begin() {
+    PBO_STOPMODE=''
+    [[ "$3" == stop ]] || return 0
+    if _g_running "$1" "$2"; then PBO_STOPMODE="$1 $2"; fi
+    return 0
+}
+_stopmode_end() {
+    [[ -n "$PBO_STOPMODE" ]] || return 0
+    local t="${PBO_STOPMODE% *}" id="${PBO_STOPMODE#* }" i w="${PBO_STOPMODE_WAIT:-5}"
+    PBO_STOPMODE=''
+    [[ "$w" =~ ^[0-9]+$ ]] || w=5
+    for i in 1 2 3 4 5 6; do
+        if _g_running "$t" "$id"; then return 0; fi
+        if (( i < 6 )); then sleep "$w"; fi
+    done
+    log_error "${1:-backup} $id: the guest was running before its stop-mode backup and is not running now: start it ($( [[ "$t" == qemu ]] && echo qm || echo pct) start $id) and read vzdump's log"
+    return 1
+}
+_stopmode_check_pending() {
+    [[ -n "$PBO_STOPMODE" ]] || return 0
+    _stopmode_end "${PBO_COMMAND:-backup}" || true
 }
 
 # --- the guest's name in a snapshot (0.6.2) ---------------------------------

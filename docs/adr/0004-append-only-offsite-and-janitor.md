@@ -85,3 +85,19 @@ backup through pbo works, `restic forget` from the host is refused with 403 and
 rc 0, a host prune leaves offsite untouched, a janitor prune applies GFS, the
 doctor probe returns 403 on an append-only server and 200 on a writable one,
 and a restore from the append-only repo boots. Steps are in the RUNBOOK.
+
+CI repeats the core of this on every pull request against a real rest-server
+`--append-only --private-repos` (`tests/integration/rest-server.sh`, restic
+0.16.1 and 0.18.0): a backup, the doctor probe, a host `forget --prune` and a
+`DELETE` refused, and the janitor's prune started as root, dropped to the
+server's user, with every repo file still that user's afterwards.
+
+Later additions: on a janitor `pbo doctor --fix` also makes logrotate rotate the
+janitor's logs as `JANITOR_USER` (the packaged file creates them as root, which
+that user could not write), and `pbo-janitor.service` runs sandboxed. Since
+pbo rewrites that file, the package does not ship it as a conffile (a
+maintainer script must not change one, and dpkg would stop upgrades at its
+prompt): it ships a template, and the postinst writes the file from it only
+when there is none. The
+sandbox leaves the file system writable as the user's permissions allow,
+because the repo path is the admin's choice.

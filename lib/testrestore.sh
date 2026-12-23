@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# lib/testrestore.sh: test-restore helpers + dispatcher. The full chain (restore
+# lib/testrestore.sh: test-restore helpers. The full chain (restore
 # a throwaway copy → boot → wait for it to respond → destroy) lives in the restic
 # engine (lib/restic.sh, rdo_test_restore); the reusable _tr_* helpers are here.
 #
@@ -19,8 +19,8 @@ _tr_destroy() {
         pct stop "$id" >/dev/null 2>&1 || true; pct destroy "$id" --purge >/dev/null 2>&1 || true; fi
 }
 
-# Wait until the guest responds (or timeout). qemu → guest-agent ping (via _g_alive,
-# which accepts `running` when no agent is configured); lxc → a command runs inside.
+# Wait until the guest responds (or timeout). qemu → a guest-agent ping, or
+# `running` when no agent is configured; lxc → a command runs inside.
 # TR_RESPOND_HOW: how the answer was proven: "exec" (a command ran in the CT),
 # "agent" (the qemu guest agent answered) or "running" (a VM without an agent:
 # only that it is running, not that the OS came up). Recorded in the evidence.
@@ -38,6 +38,133 @@ _tr_wait() {
         sleep "${TR_WAIT_SLEEP:-2}"
     done
     return 1
+}
+
+# --- per-guest health checks (TR_CHECK) --------------------------------------------
+# That a copy boots proves the backup holds a system that starts; a service
+# that cannot start (a database whose data was broken at the dump) still
+# boots. TR_CHECK names checks per guest, run inside the booted throwaway
+# once it answered: "<vmid>=<check>" entries separated by spaces, several per
+# guest allowed, the vmid being the source guest's:
+#   port:<n>     a TCP port listens (LISTEN in /proc/net/tcp or tcp6; the
+#                network is cut off, so the test reads the guest's own table)
+#   unit:<name>  `systemctl is-active <name>` in the guest
+#   exec:<path>  that program in the guest exits 0 (no arguments: write a
+#                script in the guest for anything more)
+# Containers run them with `pct exec`, VMs through the guest agent (`qm guest
+# exec`; a VM without an agent fails its checks). Each check is tried up to
+# TR_WAIT_TRIES times, TR_WAIT_SLEEP seconds apart (a service may still be
+# starting). Any failed check fails the test at the stage "check"; the
+# results go into the evidence record (checks), the report and the alert.
+# Nothing in TR_CHECK for a guest: no stage "check", as before.
+TR_CHECK_RE='^([0-9]{1,9})=(port:[0-9]{1,5}|unit:[A-Za-z0-9@._:-]+|exec:/[^[:space:]]+)$'
+
+# _tr_check_entries_r → TCE_R: the entries of TR_CHECK (split on blanks, no glob)
+_tr_check_entries_r() { TCE_R=(); read -ra TCE_R <<<"${TR_CHECK:-}"; }
+
+# _tr_check_bad → the TR_CHECK entries that are no check (one per line)
+_tr_check_bad() {
+    local e p
+    _tr_check_entries_r
+    for e in "${TCE_R[@]+"${TCE_R[@]}"}"; do
+        if [[ ! "$e" =~ $TR_CHECK_RE ]]; then printf '%s\n' "$e"; continue; fi
+        if [[ "${BASH_REMATCH[2]}" == port:* ]]; then
+            p="${BASH_REMATCH[2]#port:}"; (( 10#$p >= 1 && 10#$p <= 65535 )) || printf '%s\n' "$e"
+        fi
+    done
+    return 0
+}
+
+# _tr_checks_of <vmid> → the checks TR_CHECK names for <vmid>, one per line,
+# an entry that is no check included as it is (it fails, never silently skipped)
+_tr_checks_of() {
+    local e
+    _tr_check_entries_r
+    for e in "${TCE_R[@]+"${TCE_R[@]}"}"; do [[ "${e%%=*}" == "$1" ]] && printf '%s\n' "${e#*=}"; done
+    return 0
+}
+
+# _tr_guest_run <type> <id> <cmd...> → the command's stdout; status: its exit
+# code (qemu: the guest agent's report of it; 125 when the agent did not run it).
+# Each run is bounded by TR_CHECK_TIMEOUT: a check that hangs in the copy (a
+# lock, a stuck database) must not hold the test, the throwaway guest and the
+# locks until the unit's own timeout. lxc: 124 (or 137 after the KILL) when
+# timeout(1) ended it; qemu: the agent waits that long itself.
+_tr_guest_run() {
+    local t="$1" id="$2" out rc to="${TR_CHECK_TIMEOUT:-60}"
+    shift 2
+    [[ "$to" =~ ^[0-9]+$ ]] && (( 10#$to >= 1 )) || to=60
+    to=$((10#$to))
+    if [[ "$t" == qemu ]]; then
+        out="$(qm guest exec "$id" --timeout "$to" -- "$@" 2>/dev/null)" || return 125
+        rc="$(jq -r 'if (.exited // 0) == 1 or .exitcode != null then (.exitcode // 125) else 125 end' <<<"$out" 2>/dev/null)" || rc=125
+        [[ "$rc" =~ ^[0-9]+$ ]] || rc=125
+        jq -r '."out-data" // empty' <<<"$out" 2>/dev/null
+        return "$rc"
+    fi
+    timeout --kill-after=5 "$to" pct exec "$id" -- "$@" 2>/dev/null
+}
+
+# _tr_check_once <type> <id> <check> → 0 when it passes; TR_CHECK_WHY says why not
+_tr_check_once() {
+    local t="$1" id="$2" c="$3" out hex
+    TR_CHECK_WHY=''
+    # an entry that is no check fails here, before any part of it is used:
+    # a port goes through bash arithmetic, which would run a command
+    # substitution hidden in it
+    if [[ ! "$id=$c" =~ $TR_CHECK_RE ]] || { [[ "$c" == port:* ]] && (( 10#${c#port:} < 1 || 10#${c#port:} > 65535 )); }; then
+        TR_CHECK_WHY="'$c' is not a check (TR_CHECK: <vmid>=port:<1-65535>, unit:<name> or exec:<path>)"
+        return 1
+    fi
+    case "$c" in
+        port:*)
+            hex="$(printf '%04X' "$((10#${c#port:}))")"
+            # cat fails on a guest without IPv6 (no tcp6): what it read still counts
+            out="$(_tr_guest_run "$t" "$id" cat /proc/net/tcp /proc/net/tcp6)" || true
+            awk -v p=":$hex" '$4 == "0A" && substr($2, length($2) - 4) == p { f = 1 } END { exit !f }' <<<"$out" && return 0
+            TR_CHECK_WHY="nothing listens on TCP port ${c#port:}" ;;
+        unit:*)
+            local urc=0
+            _tr_guest_run "$t" "$id" systemctl is-active --quiet "${c#unit:}" >/dev/null || urc=$?
+            (( urc == 0 )) && return 0
+            TR_CHECK_WHY="unit ${c#unit:} is not active"
+            [[ "$t" == qemu ]] || (( urc != 124 && urc != 137 )) || TR_CHECK_WHY="systemctl is-active ${c#unit:} timed out after ${TR_CHECK_TIMEOUT:-60}s (TR_CHECK_TIMEOUT)" ;;
+        exec:*)
+            local rc=0
+            _tr_guest_run "$t" "$id" "${c#exec:}" >/dev/null || rc=$?
+            (( rc == 0 )) && return 0
+            if [[ "$t" != qemu ]] && (( rc == 124 || rc == 137 )); then
+                TR_CHECK_WHY="${c#exec:} timed out after ${TR_CHECK_TIMEOUT:-60}s (TR_CHECK_TIMEOUT)"
+            else
+                TR_CHECK_WHY="${c#exec:} exited $rc"
+            fi ;;
+        *)  TR_CHECK_WHY="not a check (TR_CHECK: port:<n>, unit:<name> or exec:<path>)" ;;
+    esac
+    [[ "$t" != qemu ]] || TR_CHECK_WHY+=" (through the guest agent)"
+    return 1
+}
+
+# _tr_run_checks <type> <throwaway> <source vmid> → 0 when every check passed
+# (or there is none); TR_CHECKS: one JSON object per check, {check, ok, tries, detail}
+_tr_run_checks() {
+    local t="$1" id="$2" src="$3" c i n="${TR_WAIT_TRIES:-30}" bad=0 okc
+    TR_CHECKS=()
+    [[ "$n" =~ ^[0-9]+$ ]] && (( 10#$n >= 1 )) || n=30
+    while IFS= read -r c; do
+        [[ -n "$c" ]] || continue
+        okc=false
+        for (( i=1; i <= 10#$n; i++ )); do
+            if _tr_check_once "$t" "$id" "$c"; then okc=true; break; fi
+            [[ "$TR_CHECK_WHY" == "not a check"* ]] && break
+            (( i < 10#$n )) && sleep "${TR_WAIT_SLEEP:-2}"
+        done
+        (( i <= 10#$n )) || i=$((10#$n))
+        [[ "$okc" == true ]] || { bad=1; log_warn "test-restore: check $c of vmid $src FAILED in throwaway $id: $TR_CHECK_WHY"; }
+        [[ "$okc" == true ]] && log_info "test-restore: check $c of vmid $src passed"
+        TR_CHECKS+=("$(jq -cn --arg c "$c" --argjson ok "$okc" --argjson n "$i" --arg w "$TR_CHECK_WHY" \
+            '{check:$c, ok:$ok, tries:$n, detail:(if $ok then null else $w end)}')")
+    done < <(_tr_checks_of "$src")
+    return "$bad"
 }
 
 # Strip networking from the throwaway BEFORE booting it. The restored copy carries
@@ -174,9 +301,6 @@ _tr_pick_target() {
     return 1
 }
 
-# do_test_restore <vmid>, dispatch to the restic engine.
-do_test_restore() { rdo_test_restore "$1"; }
-
 # --- scheduled restore tests + evidence --------------------------
 # Every test-restore (manual or scheduled) appends one JSON record to the history
 # (TR_HISTORY, default STATE_DIR/restore-tests.jsonl; STATE_DIR is not rotated,
@@ -211,10 +335,12 @@ _tr_record() {
     _tr_write_report
 }
 
-# _tr_candidates → vmids to rotate through: guests in this node's backup set
-# (pbo-skip excluded unless a PVE job owns the guest) that have at least one snapshot in the read repo.
+# _tr_candidates <tier> → vmids to rotate through: guests in this node's
+# backup set (pbo-skip excluded unless a PVE job owns the guest) that have at
+# least one snapshot in <tier>, the tier each test then reads
+# (rdo_test_restore): a guest missing there would fail every run.
 _tr_candidates() {
-    local repo snaps; repo="$(_restic_read_repo)"
+    local repo snaps; repo="$(_tier_repo "$1")"
     snaps="$(_restic "$repo" --no-lock snapshots --json 2>/dev/null)" || return 1
     local inrepo; inrepo="$(printf '%s' "$snaps" | jq -r '.[] | (.tags // [])[] | select(test("^vmid=[0-9]+$")) | sub("vmid=";"")' 2>/dev/null | sort -u)" || return 1
     local id
@@ -253,7 +379,12 @@ rdo_test_restore_scheduled() {
     _guest_meta_load
     _pve_jobs_load      # PVE-owned guests count too (lib/ownership.sh); no-op in standalone
     local n="${TR_PER_RUN:-1}"; [[ "$n" =~ ^[0-9]{1,3}$ ]] && (( 10#$n >= 1 )) || n=1; n=$((10#$n))
-    local cands; cands="$(_tr_candidates)" || die "$EX_UNAVAILABLE" "test-restore --scheduled: repo not readable"
+    # the one tier every test of this run reads (PBO_REPO, --tier, else the
+    # default), so the candidates come from the same tier
+    local RX_STRICT=1; _read_tiers_r
+    local tier="${RT_R[0]}"
+    local cands; cands="$(_tr_candidates "$tier")" \
+        || die "$EX_UNAVAILABLE" "test-restore --scheduled: the $tier tier ($(_mask_url "$(_tier_repo "$tier")")) is not readable"
     if [[ -z "$cands" ]]; then
         log_warn "test-restore --scheduled: no guest in the backup set has a snapshot yet, nothing to test"
         [[ "${JSON_OUTPUT:-0}" == 1 ]] && json_emit '{"status":"nothing_to_test","ok":true,"tested":[],"failed":[]}'
@@ -264,7 +395,13 @@ rdo_test_restore_scheduled() {
         id="$(_tr_next_guest "$cands" "${picked[*]:-}")" || break
         picked+=("$id")
         log_info "test-restore --scheduled: testing vmid $id ($((i+1))/$n)"
-        ( TR_TRIGGER=scheduled; JSON_OUTPUT=0; do_test_restore "$id" ) || failed+=("$id")
+        # A subshell resets the EXIT and TERM traps, and its SCRATCH_RM never
+        # reaches the parent's exit handler: its own handlers remove the
+        # extraction directory when a die or SIGTERM (the unit's time limit, a
+        # shutdown) ends the test. _scratch_clear does nothing after a test
+        # that already removed it.
+        ( trap '_scratch_clear' EXIT; trap 'PBO_SIGNAL=TERM; exit 143' TERM
+          TR_TRIGGER=scheduled; JSON_OUTPUT=0; rdo_test_restore "$id" ) || failed+=("$id")
     done
     TR_FAILED="${#failed[@]}"
     # one JSON object for the run (the per-guest results are in the evidence)
@@ -316,6 +453,7 @@ _tr_report_text() {
             + (if .ok then "OK    " else "FAILED at \(.failed_stage)  " end) + "\(.duration_s | dur)  "
             + "snapshot \((.snapshot.time // "")[0:16] | sub("T";" ")) (\(.snapshot.age_s | dur) old, \(.repo.tier))  "
             + ([.stages[] | "\(.name) \(.seconds | dur)\(if .ok then "" else " FAIL" end)"] | join(", "))
+            + (if (.checks // []) | length == 0 then "" else "  checks: " + ([.checks[] | "\(.check) \(if .ok then "OK" else "FAILED (\(.detail // "?"))" end)"] | join(", ")) end)
             + (if .trigger == "scheduled" then "" else "  [\(.trigger)]" end)) end),
         "",
         "coverage: \(.coverage.guests) guests in the backup set",
@@ -330,9 +468,9 @@ _tr_write_report() {
     local j; j="$(_tr_report_json 2>/dev/null)" || return 0
     [[ -n "$j" ]] || return 0
     local b="${STATE_DIR}/restore-report"
-    printf '%s\n' "$j" > "$b.json.$$" 2>/dev/null && mv -f "$b.json.$$" "$b.json"
-    printf '%s' "$j" | _tr_report_text > "$b.txt.$$" 2>/dev/null && mv -f "$b.txt.$$" "$b.txt"
-    rm -f "$b.json.$$" "$b.txt.$$" 2>/dev/null
+    local t
+    _atomic_write "$b.json" 0644 < <(printf '%s\n' "$j") || true
+    t="$(printf '%s' "$j" | _tr_report_text 2>/dev/null)" && _atomic_write "$b.txt" 0644 < <(printf '%s\n' "$t") || true
     return 0
 }
 
@@ -377,6 +515,13 @@ _doctor_testrestore() {
         done
         if (( $(date +%s) - ep > max )); then TRD_LINES+=("$warn  last restore test ${days}d ago (> $(( max/86400 ))d)"); TRD_WARNS=$((TRD_WARNS+1))
         else TRD_LINES+=("$ok  last restore test ${days}d ago (vmid $(jq -r '.vmid' <<<"$newest") $(jq -r 'if .ok then "OK" else "FAILED" end' <<<"$newest")); $(jq -r '"\(.coverage.tested_ok|length)/\(.coverage.guests) guests tested OK in \(.window_days)d"' <<<"$j")"); fi
+    fi
+    local tcb; tcb="$(_tr_check_bad | paste -sd' ' -)"
+    if [[ -n "$tcb" ]]; then
+        TRD_LINES+=("$warn  TR_CHECK: $tcb is no check (<vmid>=port:<n>, <vmid>=unit:<name> or <vmid>=exec:<path>): the restore test of that guest fails at its checks"); TRD_WARNS=$((TRD_WARNS+1))
+    elif [[ -n "${TR_CHECK:-}" ]]; then
+        _tr_check_entries_r
+        TRD_LINES+=("$ok  restore-test checks (TR_CHECK): ${#TCE_R[@]} for vmid(s) $(for e in "${TCE_R[@]}"; do printf '%s\n' "${e%%=*}"; done | sort -nu | paste -sd' ' -)")
     fi
     local lo; lo="$(_tr_leftovers)" || lo=""
     if [[ -n "$lo" ]]; then TRD_LINES+=("$warn  leftover test-restore throwaway guest(s): $lo (destroy them if no test is running)"); TRD_WARNS=$((TRD_WARNS+1)); fi

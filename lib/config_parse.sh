@@ -285,7 +285,9 @@ _cfg_record() {
     fi
     if (( ! known )); then
         [[ " ${CFG_UNKNOWN[*]} " == *" $k "* ]] || CFG_UNKNOWN+=("$k")
-        if declare -F _cs_env_switch >/dev/null && _cs_env_switch "$k"; then
+        if declare -F _cs_test_hook >/dev/null && _cs_test_hook "$k"; then
+            CFG_WARNINGS+=("$f:$n: $k is a test hook, not a config key: pbo ignores it here (and in the environment without PBO_TESTING=1)")
+        elif declare -F _cs_env_switch >/dev/null && _cs_env_switch "$k"; then
             CFG_WARNINGS+=("$f:$n: $k is an environment switch, not a config key: pbo 0.6 ignores it in the config (set it in pbo's environment)")
         else
             CFG_WARNINGS+=("$f:$n: unknown key $k (typo?): pbo ignores it")

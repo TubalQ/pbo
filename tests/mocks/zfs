@@ -1,4 +1,27 @@
 #!/usr/bin/env bash
-# mock: zfs list -Hpo used <dataset>
-ds="${*: -1}"
-awk -v d="$ds" '$1==d{print $2; f=1} END{exit !f}' "$MOCK_ZFS_USED" 2>/dev/null
+# mock: the zfs calls pbo makes, answered from $MOCK_ZFS_USED, one dataset per
+# line: "<dataset> <used> [<property>=<value> ...]" (available=,
+# logicalreferenced=, ...). A dataset that is not listed does not exist, as
+# for the real zfs: a pool name, a storeid or a path is refused the same way.
+#   zfs list -Hpo <prop> <dataset>
+#   zfs get -Hpo value <prop> <dataset>
+#   zfs list -H -o mountpoint,canmount,mounted -t filesystem   ($MOCK_ZFS_MOUNTS, verbatim)
+if [[ "$*" == *"-o mountpoint,canmount,mounted"* ]]; then
+    [[ -n "${MOCK_ZFS_MOUNTS:-}" ]] && cat "$MOCK_ZFS_MOUNTS" 2>/dev/null
+    exit 0
+fi
+prop="" ds="${*: -1}"
+case "${1:-}" in
+    list) for a in "$@"; do case "$a" in -Hpo|-Hp|-H|-p|list) ;; -o) ;; *) [[ -z "$prop" && "$a" != "$ds" ]] && prop="$a" ;; esac; done ;;
+    get)  prop="${*: -2:1}" ;;
+    *)    echo "mock zfs: unsupported: $*" >&2; exit 2 ;;
+esac
+[[ "$prop" == value ]] && prop=""
+[[ -n "$prop" ]] || { echo "mock zfs: no property in: $*" >&2; exit 2; }
+awk -v d="$ds" -v p="$prop" '
+    $1 == d { f = 1
+              if (p == "used") { v = $2 }
+              for (i = 3; i <= NF; i++) { split($i, kv, "="); if (kv[1] == p) v = kv[2] }
+              if (v == "") { print "bad property list: invalid property '\''" p "'\''" > "/dev/stderr"; exit 1 }
+              print v; exit 0 }
+    END { if (!f) { print "cannot open '\''" d "'\'': dataset does not exist" > "/dev/stderr"; exit 1 } }' "${MOCK_ZFS_USED:-/dev/null}"

@@ -121,10 +121,10 @@ fi
 # TEST_TR_TOUCH_CONFIG=1: after the first guest of a test-restore, the local
 # config gets a newer mtime (a `config set` while a scheduled run goes on)
 if [[ -n "${TEST_TR_TOUCH_CONFIG:-}" ]]; then
-    eval "_test_real_do_test_restore() $(declare -f do_test_restore | tail -n +2)"
-    do_test_restore() {
+    eval "_test_real_rdo_test_restore() $(declare -f rdo_test_restore | tail -n +2)"
+    rdo_test_restore() {
         local rc=0
-        _test_real_do_test_restore "$@" || rc=$?
+        _test_real_rdo_test_restore "$@" || rc=$?
         [[ -e "$TEST_RUN/tr-touched" ]] || { : > "$TEST_RUN/tr-touched"; touch -- "$PBO_CONFIG"; }
         return "$rc"
     }

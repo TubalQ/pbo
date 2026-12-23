@@ -242,3 +242,13 @@ the mode is chosen. Two parts of this ADR change with it:
   own enable. If a step fails the mode is still unchanged, and the message names
   what is in place and how to go on or take it back. `disable` keeps its order and
   removes the stamp right after it sets the mode.
+
+## Amendment: a foreign `script:` can be chained
+
+A foreign `script:` in vzdump.conf is no longer only refused (`pbo integrate`, the
+only switch, step 1): `pbo integrate prepare|enable <mode> --chain-hook` (or a yes on a
+terminal, or the question in `pbo init`) moves it into `VZDUMP_CHAIN_HOOK`, and
+pbo's hook runs it in every phase ([ADR 0006](0006-pve-native-storage.md),
+amendment 24). Without that the refusal stands, and `--catalog-only` still
+leaves vzdump.conf alone. `disable` puts the `script:` line back when prepare
+moved it and the hook still passes pbo's checks.

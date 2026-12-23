@@ -24,7 +24,7 @@ pass=0; fail=0
 ok()  { printf '  \033[32mPASS\033[0m %s\n' "$1"; pass=$((pass+1)); }
 bad() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; fail=$((fail+1)); }
 
-command -v restic >/dev/null 2>&1 || { echo "restic not installed, skipping restic engine tests"; exit 0; }
+command -v restic >/dev/null 2>&1 || { echo "restic not installed, skipping restic engine tests"; exit 77; }
 
 printf 'pbo: restic engine tests\n'
 RUN="$ROOT/run-restic"; rm -rf "$RUN"

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export PBO_TESTING=1   # the test hooks count (lib/config_schema.sh CS_TEST_HOOKS)
 export PBO_NO_NOTIFY=1   # tests must never reach a real ntfy server
 # Run all test suites. Use before commit.
 #
@@ -8,7 +9,17 @@ export PBO_NO_NOTIFY=1   # tests must never reach a real ntfy server
 # afterwards. PBO_TEST_JOBS=1 runs them one after the other. Suites that assert
 # a time budget run alone at the end, so the parallel load cannot make them
 # flaky. Output keeps the "=== <suite> ===" headers CI turns into annotations.
+# A suite that cannot run here (a tool missing, say) exits 77 after a line that
+# says why: it is reported as skipped, never as passed, and with
+# PBO_TEST_STRICT=1 (CI and packaging/release.sh) it fails the run.
 cd "$(dirname "$0")/.." || exit 1
+# pbo never runs zstd, so the package no longer pulls it in; the vzdump mock
+# does (tar --zstd for a job set to compress with zstd). Say so up front
+# instead of a failure in the middle of tests/features.sh.
+if ! command -v zstd >/dev/null 2>&1; then
+    echo "tests/all.sh: zstd is not installed: the vzdump mock needs it (tests/mocks/vzdump); pbo itself never runs it" >&2
+    exit 1
+fi
 # the schema defaults of RESTIC_ENV_FILE, NTFY_CREDS_FILE, PBO_SYSTEMD_DIR (the
 # timer drop-ins), PBO_PVE_CFS_DIR and PVE_STORAGE_CFG (pmxcfs: the derived
 # PVE_STORAGE_ID reads its member list and storage.cfg on every start),
@@ -51,7 +62,7 @@ if [[ -n "${HOME:-}" && -d "$HOME" && -w "$HOME" ]]; then
     rc_before="$(find "$rc_dir" -mindepth 1 -maxdepth 1 -printf '%f\n' 2>/dev/null | LC_ALL=C sort)"
 fi
 
-par_suites=(run restic init init_flow init_blocks timers_enable schedule ownership catalog ingest integrate install perl menu host appendonly verify policy retention notify metrics restoretest json jobs regressions perms config_write cachemove portability hardcode schedule_config docs names names_retention key_export complete)
+par_suites=(run harness units deadcode restic backup_paths init init_flow init_blocks timers_enable schedule ownership catalog ingest integrate install perl menu host appendonly verify policy retention notify metrics restoretest json jobs regressions perms config_write cachemove portability hardcode schedule_config docs names names_retention key_export complete alarms restore_tiers features fileio)
 serial_suites=(config config_parse)   # time-budget assertions: run without other load
 jobs="${PBO_TEST_JOBS:-$(nproc 2>/dev/null || echo 2)}"
 [[ "$jobs" =~ ^[1-9][0-9]*$ ]] || jobs=2
@@ -77,13 +88,13 @@ t_start=$SECONDS
 printf '%s\n' "${par_suites[@]}" | xargs -P "$jobs" -I{} bash -c '_one "$1"' _ {}
 for s in "${serial_suites[@]}"; do _one "$s"; done
 
+# each suite's log, then what was skipped: a suite that exits 77 did not run
+# here and is named, never counted as a pass; with PBO_TEST_STRICT=1 (CI,
+# packaging/release.sh) it fails the run (tests/fixtures/suite_report.sh)
+# shellcheck source=tests/fixtures/suite_report.sh
+source tests/fixtures/suite_report.sh
 fail=0
-for s in "${par_suites[@]}" "${serial_suites[@]}"; do
-    printf '\n=== %s ===\n' "$s"
-    cat "$logs/$s.log" 2>/dev/null
-    rc="$(cat "$logs/$s.rc" 2>/dev/null || echo missing)"
-    [[ "$rc" == 0 ]] || { fail=1; printf '  (suite %s exited %s)\n' "$s" "$rc"; }
-done
+suite_report "$logs" "${PBO_TEST_STRICT:-0}" "${par_suites[@]}" "${serial_suites[@]}" || fail=1
 printf '\n=== config corpus ===\n'
 bash tests/config_parse.sh --corpus "$PBO_TEST_CONFIG_LOG" || fail=1
 

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export PBO_TESTING=1   # the test hooks count (lib/config_schema.sh CS_TEST_HOOKS)
 export PBO_NO_NOTIFY=1   # tests must never reach a real ntfy server
 export PBO_JANITOR_ALLOW_ROOT=1   # the suite may run as root; the janitor case needs it
 # tests/names_retention.sh: retention is unchanged by the guest name tags (0.6.2,
@@ -17,8 +18,8 @@ ROOT="$PWD"
 pass=0; fail=0
 ok()   { printf '  \033[32mPASS\033[0m %s\n' "$1"; pass=$((pass+1)); }
 bad()  { printf '  \033[31mFAIL\033[0m %s\n' "$1"; fail=$((fail+1)); }
-command -v jq >/dev/null 2>&1 || { echo "jq not installed, skipping name retention tests"; exit 0; }
-command -v restic >/dev/null 2>&1 || { echo "restic not installed, skipping name retention tests"; exit 0; }
+command -v jq >/dev/null 2>&1 || { echo "jq not installed, skipping name retention tests"; exit 77; }
+command -v restic >/dev/null 2>&1 || { echo "restic not installed, skipping name retention tests"; exit 77; }
 
 printf 'pbo: retention with and without guest name tags\n'
 RUN="$ROOT/run-names-retention"

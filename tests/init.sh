@@ -22,7 +22,7 @@ pass=0; fail=0
 ok()   { printf '  \033[32mPASS\033[0m %s\n' "$1"; pass=$((pass+1)); }
 bad()  { printf '  \033[31mFAIL\033[0m %s\n' "$1"; fail=$((fail+1)); }
 skip() { printf '  SKIP %s\n' "$1"; }
-command -v jq >/dev/null 2>&1 || { echo "jq not installed, skipping init tests"; exit 0; }
+command -v jq >/dev/null 2>&1 || { echo "jq not installed, skipping init tests"; exit 77; }
 
 printf 'pbo: init tests\n'
 RUN="$ROOT/run-init"; rm -rf "$RUN"

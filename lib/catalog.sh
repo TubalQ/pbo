@@ -1,7 +1,10 @@
 # shellcheck shell=bash
 # lib/catalog.sh: the catalogue that the PVE storage plugin reads (ADR 0006, Phase 1).
 #
-#   pbo catalog refresh [--out <file>]   read both repo tiers, write the index
+#   pbo catalog refresh [--out <file>] [--alert-stale]
+#                                        read both repo tiers, write the index
+#                                        (--alert-stale: then alert on guests
+#                                        without a fresh backup)
 #   pbo catalog show                     print the index
 #   pbo catalog materialize [--background] <archive>
 #                                        put one archive in PVE_STAGING_DIR for a restore
@@ -80,19 +83,10 @@ _catalog_valid() {
 # anything that is not a valid index. Returns non-zero and leaves <file> alone
 # on any failure (the caller says so).
 _catalog_write() {
-    local f="$1" dir tmp
-    dir="$(dirname -- "$f")"
-    if [[ ! -d "$dir" ]]; then
-        ( umask 022; mkdir -p -- "$dir" ) 2>/dev/null || return 1
-        chmod 0755 "$dir" 2>/dev/null || true
-    fi
-    tmp="$(mktemp "$dir/.index.XXXXXX" 2>/dev/null)" || return 1
-    if ! jq -c --argjson v "$CATALOG_VERSION" 'if .version == $v and (.entries|type) == "array" then . else error("not an index") end' > "$tmp" 2>/dev/null \
-       || ! chmod 0644 "$tmp" || ! mv -f -- "$tmp" "$f"; then
-        rm -f -- "$tmp"
-        return 1
-    fi
-    return 0
+    local f="$1" idx
+    idx="$(jq -c --argjson v "$CATALOG_VERSION" 'if .version == $v and (.entries|type) == "array" then . else error("not an index") end' 2>/dev/null)" \
+        && [[ -n "$idx" ]] || return 1
+    _atomic_write --mkdir 0755 "$f" 0644 < <(printf '%s\n' "$idx")
 }
 
 # _catalog_read_tier <repo>: the tier's archives (with path/epoch/keep_tag) on
@@ -104,12 +98,15 @@ _catalog_read_tier() {
     printf '%s' "$out"
 }
 
-# catalog_refresh [--out <file>]
+# catalog_refresh [--out <file>] [--alert-stale]
+# --alert-stale (pbo-catalog.service): afterwards the guests without a fresh
+# backup alert, from the index just written (lib/restic.sh _freshness_alert)
 catalog_refresh() {
-    local out="$PBO_CATALOG"
+    local out="$PBO_CATALOG" stale=0
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --out) [[ -n "${2:-}" ]] || die "$EX_USAGE" "catalog refresh --out needs a file"; out="$2"; shift 2 ;;
+            --alert-stale) stale=1; shift ;;
             *) die "$EX_USAGE" "unknown catalog refresh flag: $1" ;;
         esac
     done
@@ -167,6 +164,11 @@ catalog_refresh() {
     else
         log_info "catalog: $n archive(s) (cache $nc, offsite $no) → $out"
     fi
+    if (( stale )); then
+        _freshness_alert catalog "$(jq -c '[.entries[] | {k: (.vmid | tostring), t: .ctime}] | group_by(.k)
+            | map({key: .[0].k, value: (map(.t) | max)}) | from_entries' <<<"$idx" 2>/dev/null || echo '{}')" || true
+    fi
+    return 0
 }
 
 # _catalog_add_entry <vmid> <ts> <type> <basename> <size> <cache_snap> <offsite_snap> [keep] [name]
@@ -619,6 +621,6 @@ rdo_catalog() {
         release)     catalog_release "$@" ;;
         _mount)      catalog_mount_run "$@" ;;
         _umount)     catalog_umount_run "$@" ;;
-        *) die "$EX_USAGE" "catalog refresh [--out <file>] | show | materialize [--background] <archive> | release [--all]" ;;
+        *) die "$EX_USAGE" "catalog refresh [--out <file>] [--alert-stale] | show | materialize [--background] <archive> | release [--all]" ;;
     esac
 }

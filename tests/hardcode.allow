@@ -9,6 +9,7 @@
 :/proc(/|$)                                               procfs: the mount table, open file descriptors, process command lines
 ^lib/jobs.sh:/run/systemd/system$                         systemd's own marker that it runs as init (sd_booted)
 :/etc/os-release$                                         the os-release(5) file every systemd distribution has
+^lib/common.sh:/etc/fstab$                                fstab(5): the mount points the system mounts, read to tell an empty mount point from the disk (PBO_TEST_FSTAB moves it for tests)
 :/etc/pve(/|$)                                            pmxcfs is mounted at /etc/pve on every Proxmox VE node (tests move it with PBO_PVE_CFS_DIR and the other test hooks)
 :/etc/vzdump.conf$                                        Proxmox's node-wide vzdump defaults (VZDUMP_CONF moves it for tests), named in help texts
 :/usr/share/perl5(/|$)                                    where Debian's perl finds PVE::Storage::Custom plugins
@@ -17,7 +18,8 @@
 ^lib/json.sh:/tmp$                                        the POSIX default of TMPDIR (${TMPDIR:-/tmp}, not a config key)
 ^lib/config.sh:/tmp$                                      the POSIX default of TMPDIR for a dry run's temp file (${TMPDIR:-/tmp})
 :/etc/systemd/system$                                     systemd's directory for local units (install.sh puts the units there)
-^install.sh:/etc/logrotate.d/pbo$                         logrotate's drop-in directory
+^(install.sh|pbo|lib/perms.sh|lib/init.sh):/etc/logrotate.d/pbo$   logrotate's drop-in directory; pbo _post-install writes the file there from the package's template, the janitor's doctor --fix rewrites it (PBO_TEST_LOGROTATE_CONF moves it for tests)
+^lib/init.sh:/usr/share/pbo/logrotate$                    the template the .deb ships (packaging/build-deb.sh); PBO_TEST_LOGROTATE_TEMPLATE moves it for tests
 :/(usr/)?(local/)?s?bin$                                  the standard PATH, for a program started with an empty environment (vzdump's hook, the clean subshell of config check --compare-bash)
 ^lib/key.sh:/etc/ssh/ssh_config$                          OpenSSH's system-wide client config, named in a note of key export (read only through ssh -G)
 ^lib/key.sh:pbo-defaults.invalid$                         a name in the reserved .invalid domain: key export asks ssh -G (with no config file) for its built-in defaults under it; nothing is resolved or reached
@@ -43,7 +45,7 @@
 ^systemd/[^:]+:github.com$                                the project's documentation URL (Documentation=)
 ^lib/config_parse.sh:/root/..$                            an example in a refusal message (write the full path, not ~/)
 ^lib/menu.sh:(/root/pbo-dr-key-%s.txt|/var/tmp/pbo-restore-)$       suggestions of the menu (the operator can change each): where Export DR key writes the export (pbo-dr-key-<node>.txt), where a host snapshot is extracted
-^lib/menu.sh:your-storagebox.de$                                   the Storage Box domain: a host below it gets the setup wizard's Storage Box defaults and checks (port 23, the snapshot question); any other SFTP host is asked for everything
+^lib/init_steps.sh:your-storagebox.de$                                  the Storage Box domain: a host below it gets the setup wizard's Storage Box defaults and checks (port 23, the snapshot question); any other SFTP host is asked for everything
 
 # --- the timer schedules (SCHEDULE_* keys, drop-ins written by lib/timers.sh) ---------
 ^systemd/pbo[a-z-]*\.timer:[0-9:]+$                       OnCalendar= of the units: the schema defaults (tests/schedule_config.sh checks they agree); a custom schedule is a drop-in

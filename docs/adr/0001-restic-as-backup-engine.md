@@ -264,3 +264,21 @@ target whose provider snapshots are not set up).
 - VM support (`qm`) in the same engine, Path A works for `vzdump-qemu` too (different restore).
 - Key rotation for the repo password (split knowledge?).
 - Path B as a later file-level optimization, a separate ADR if/when it becomes relevant.
+
+## Addendum: which tier a restore reads
+
+The flow above reads every restore from the offsite repo. In cached mode the
+same snapshot is also in the cache repo, so a restore that failed because the
+offsite target was down, or because the cache retention had dropped a snapshot
+while a restore was asked to read the cache, failed with the archive within
+reach. `restore`, `fetch` and `restore-host` read the offsite tier first while
+it is enabled (or the tier `--tier cache|offsite` names), and the other tier
+when that one cannot be read or does not hold the snapshot; they warn with
+restic's error for the tier that failed and name the tier they used. A repo
+that does not open is reported as such (69), never as a missing snapshot (65).
+`test-restore` keeps reading one tier only, offsite unless `--tier` names
+another: it is the proof that the tier restores, and a fallback would record a
+pass while it does not; `test-restore --scheduled` takes its candidates from
+that same tier. The environment switch `PBO_REPO` still reads its tier
+alone. The menu restore lists the cache tier when the offsite tier cannot be
+read or is empty, and restores with `--tier cache`.

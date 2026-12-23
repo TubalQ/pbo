@@ -185,6 +185,30 @@ gets no stamp and sees no change.
   integrated first backup has been checked against the Proxmox VE source and API
   schema, not run on a node.
 
+## Addendum: only init creates a repo
+
+Backup, batch, ingest and the host backup used to run `restic init` when the
+repo did not open. A cache disk that was not mounted then got a new, empty repo
+on the mount point. Creating a repo is a setup step, like the timers: `pbo init`
+(and the cache move) create repos; everything else opens the one that is there
+and stops when it is missing (69). init records each repo's id
+(`STATE_DIR/repo-id/<tier>`); a host upgraded from before records it on its
+first backup, so it goes on working. A repo with another id at the same place is
+refused (78) until init is run for it.
+
+## Addendum: the host-backup timer
+
+`pbo-host-backup.timer` runs `pbo backup-host --queue` daily
+(`SCHEDULE_HOST_BACKUP`, 04:30, `SCHEDULE_HOST_BACKUP_DELAY` 15m; `--queue` waits
+for a running backup on the global lock). Like the restore test it is in no set:
+`timers enable default` leaves it alone, `timers disable all` includes it, and it
+is enabled only by name (`pbo timers enable host-backup`) or by init, which asks
+after the restore test (no by default on every run, the first setup included:
+the timer is strictly opt-in, so no host gets it until someone says yes). install.sh installs the
+unit and never enables it. Once it is enabled, doctor warns when the repo has no
+host snapshot of this node or the newest is older than `HOST_BACKUP_MAX_AGE`
+(3 days); while it is off, doctor only says that host backups are by hand.
+
 ## Alternatives considered
 
 - **Keep the 0.6 wizard as a second path through 0.7.x.** Two guides to maintain,

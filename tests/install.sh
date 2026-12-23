@@ -44,7 +44,7 @@ out="$(bash -c 'source ./install.sh; echo "sourced main=$(type -t main) SRC=$SRC
     && ok "outside test mode the overrides are ignored" || bad "no test mode: $(PBO_INSTALL_TEST=0 S 'echo "$CFGDIR $PLUGIN_FILE"')"
 
 # --- version comparison --------------------------------------------------------------------
-vc() { S "inst_version_ge '$1' '$2'" && echo ge || echo lt; }
+vc() { S "_pve_ver_ge '$1' '$2'" && echo ge || echo lt; }
 for c in "9.2.29 9.2.29 ge" "9.2.32 9.2.29 ge" "9.2.3 9.2.29 lt" "9.10.0 9.2.29 ge" "9.1.18-1 9.1.18 ge" \
          "9.1.17 9.1.18 lt" "6.1.24~bpo1 6.1.24 lt" "10.0.1 9.2.29 ge"; do
     read -r a b want <<<"$c"
@@ -105,6 +105,40 @@ printf 'PBO_INTEGRATION=both\nCACHE_DIR=$(true)\nexport PBO_INTEGRATION=integrat
 printf 'PBO_INTEGRATION=both\nPBO_INTEGRATION=$(echo integrated)\n' > "$RUN/etc/config"
 [[ "$(R '' </dev/null | cut -d'|' -f1)" == "both config" ]] && ok "mode: a refused assignment is not read" || bad "refused line: $(R '' </dev/null)"
 rm -f "$RUN/etc/config"
+# the cluster-shared file counts, as pbo reads it: a mode set there only is
+# this node's mode (the plugin is kept up to date with pbo); the local file wins
+printf 'PBO_INTEGRATION=both\n' > "$RUN/shared.cfg"
+out="$(PBO_INSTALL_SHARED_CFG="$RUN/shared.cfg" R '' </dev/null)"
+[[ "$out" == "both config|keeping PBO_INTEGRATION=both from $RUN/shared.cfg"* ]] \
+    && ok "mode: PBO_INTEGRATION from the cluster-shared config only (no local file), the note names that file" || bad "shared mode: $out"
+printf 'KEEP_LOCAL=2\n' > "$RUN/etc/config"
+[[ "$(PBO_INSTALL_SHARED_CFG="$RUN/shared.cfg" R '' </dev/null | cut -d'|' -f1)" == "both config" ]] \
+    && ok "mode: ... and with a local file that does not set it" || bad "shared mode with local: $(PBO_INSTALL_SHARED_CFG="$RUN/shared.cfg" R '' </dev/null)"
+printf 'PBO_INTEGRATION=standalone\n' > "$RUN/etc/config"
+[[ "$(PBO_INSTALL_SHARED_CFG="$RUN/shared.cfg" R '' </dev/null | cut -d'|' -f1)" == "standalone config" ]] \
+    && ok "mode: the local file wins over the cluster-shared one" || bad "local over shared: $(PBO_INSTALL_SHARED_CFG="$RUN/shared.cfg" R '' </dev/null)"
+rm -f "$RUN/etc/config" "$RUN/shared.cfg"
+
+# --- the PVE side is read with pbo's own code (lib/pve_state.sh) ---------------------------------------
+# the plugin load test is pbo's: with a time limit (a node without quorum can
+# make PVE::Storage hang); perl and timeout are stubs that record the call
+pl_bin="$RUN/bin-pl"; mkdir -p "$pl_bin"
+printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >> "%s/timeout.calls"\nshift; exec "$@"\n' "$pl_bin" > "$pl_bin/timeout"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$pl_bin/perl"; chmod 0755 "$pl_bin/timeout" "$pl_bin/perl"; : > "$pl_bin/timeout.calls"
+PATH="$pl_bin:$PATH" S 'PBO_INSTALL_PLUGIN_CHECK=; inst_plugin_loads'; rc=$?
+[[ $rc == 0 && "$(cat "$pl_bin/timeout.calls")" == "120 perl -MPVE::Storage -e PVE::Storage::Plugin->lookup(\"pbo\") or die" ]] \
+    && ok "plugin load test: pbo's (timeout 120 perl -MPVE::Storage ...)" || bad "plugin load test: rc=$rc $(cat "$pl_bin/timeout.calls")"
+# the pbo storages in storage.cfg: install.sh and pbo list the same ones
+printf 'pbo: pbo-a\n\tcontent backup\n\npbo: _odd\n\tcontent backup\n\ndir: local\n\tpath /x\n' > "$RUN/ids.cfg"
+inst_ids="$(PBO_INSTALL_STORAGE_CFG="$RUN/ids.cfg" S inst_cfg_pbo_storages)"
+pbo_ids="$(PVE_STORAGE_CFG="$RUN/ids.cfg" bash -c 'source lib/integrate.sh; _integ_cfg_pbo_ids' | paste -sd' ' -)"
+[[ "$inst_ids" == "pbo-a _odd" && "$inst_ids" == "$pbo_ids" ]] \
+    && ok "storage.cfg: install.sh and pbo name the same pbo storages ($inst_ids)" || bad "pbo ids: install '$inst_ids', pbo '$pbo_ids'"
+# no copy of the readers is left in install.sh
+grep -nE '^[[:space:]]*("\$\{t\[@\]\}" )?perl -M|dpkg --compare-versions|\^script:|\^pbo:|_cfg_parse_file "' install.sh > "$RUN/copies" || true
+[[ ! -s "$RUN/copies" ]] && grep -q 'source "$SRC/lib/pve_state.sh"' install.sh && grep -q 'pve_state.sh"' lib/integrate.sh \
+    && ok "install.sh keeps no copy of pbo's readers (version compare, plugin load, storage.cfg, vzdump.conf, config merge): lib/pve_state.sh and _cfg_parse_all" \
+    || bad "copies left in install.sh: $(cat "$RUN/copies")"
 
 # --- upgrade guard: the existing config read the way the new version reads it ---------------------------
 G() { S 'inst_config_guard; echo "rc=$?"' 2>&1; }
@@ -230,7 +264,7 @@ out="$(P 'MODE=standalone MODE_SOURCE=flag; inst_integration')"; rc=$?
 # vzdump.conf, pmxcfs and the config are files under run/. The message must
 # reflect them and change none of them: the mock log may hold is-enabled only.
 fm="$RUN/final"; mkdir -p "$fm/etc" "$fm/lib" "$fm/units" "$fm/sbin" "$fm/pve"
-all_timers="pbo.timer pbo-prune.timer pbo-verify.timer pbo-test-restore.timer"
+all_timers="pbo.timer pbo-prune.timer pbo-verify.timer pbo-test-restore.timer pbo-host-backup.timer"
 # F <mode> <config mode> <snippet>: the closing message (or the snippet) with the run/ paths
 # (FLIB: another LIBDIR below $fm, FSHARED: a cluster-shared config below $fm)
 F() { PBO_INSTALL_CFGDIR="$fm/etc" PBO_INSTALL_STORAGE_CFG="$fm/storage.cfg" PBO_INSTALL_VZDUMP_CONF="$fm/vzdump.conf" \
@@ -250,6 +284,7 @@ out="$(MOCK_SYSTEMCTL_ENABLED="" F both '')"
   pbo timers enable prune                  (prune, weekly: SCHEDULE_PRUNE)
   pbo timers enable verify                 (integrity, weekly, 1/12 of the data per run: SCHEDULE_VERIFY)
   pbo timers enable test-restore           (restore test, weekly, one guest per run: SCHEDULE_TEST_RESTORE)
+  pbo timers enable host-backup            (this host's configuration, daily: SCHEDULE_HOST_BACKUP)
 '$fm/sbin/pbo timers' shows when each runs"* \
    && "$out" == *"Proxmox integration: both. The storage plugin, the vzdump hook and the units are
 in place; the storage itself is not created yet. pbo init sets it up (its
@@ -262,6 +297,26 @@ Proxmox integration step), or by hand once the repo exists:
 out="$(MOCK_SYSTEMCTL_ENABLED="" F standalone '')"
 [[ "$out" == *"pbo init offers to enable the timers"* && "$out" != *"Proxmox integration: "* ]] \
     && ok "closing message, standalone: no integration part" || bad "final standalone: $out"
+# the uninstall steps: the timers off first, then the integration, then every
+# file install.sh puts in place; the config with the DR key is kept
+un="${out#*Uninstall:}"
+pos() { local t="${un%%"$1"*}"; [[ "$t" == "$un" ]] && echo 99999 || echo "${#t}"; }
+miss=''
+for w in "$fm/sbin/pbo timers disable all" "$fm/sbin/pbo integrate disable" "$fm/lib " "$fm/etc/no-share" \
+         "$fm/units/pbo*.timer" "pbo*.timer.d" "$RUN/plugin/Custom/PboPlugin.pm" "pbo.8.gz" "pbo.conf.5.gz" "$fm/etc/no-logrotate/pbo" \
+         "$fm/sbin/lxc-offsite" "systemctl daemon-reload" "notification-templates/default/pbo-*.hbs" "Kept: $fm/etc"; do
+    [[ "$un" == *"$w"* ]] || miss+="[$w] "
+done
+(( $(pos 'timers disable all') < $(pos 'integrate disable') && $(pos 'integrate disable') < $(pos 'rm -r') )) || miss+="(order) "
+[[ "$out" == *Uninstall:* && -z "$miss" ]] \
+    && ok "closing message: the uninstall steps disable the timers first, then the integration, and name every file install.sh installs (logrotate, share, drop-ins, templates, the old alias)" \
+    || bad "uninstall hint: missing $miss in: $un"
+out="$(F standalone '' 'ROLE=janitor; inst_uninstall_hint')"
+# (older install.sh versions made the lxc-offsite link on a janitor too)
+[[ "$out" == *"1. $fm/sbin/pbo timers disable all"* && "$out" == *"$fm/etc/no-logrotate/pbo"* && "$out" == *"rm $fm/sbin/lxc-offsite"* \
+   && "$out" != *"integrate disable"* && "$out" != *PboPlugin* ]] \
+    && ok "janitor: its uninstall steps (timers off first, the logrotate file, the old lxc-offsite link, no Proxmox part)" || bad "janitor uninstall hint: $out"
+grep -q 'inst_janitor_units; inst_post_install; inst_uninstall_hint' install.sh && ok "install.sh --janitor ends with its uninstall steps" || bad "janitor main: no uninstall hint"
 
 # an upgrade over a working install: every timer enabled, the storage with its
 # spool, our hook line, pbo-catalog.timer, the mode in the config

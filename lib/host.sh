@@ -49,7 +49,8 @@ rdo_backup_host() {
     # Say it every run: this backup does NOT contain the keys needed to log in.
     log_warn "host backup: private key material is excluded (HOST_BACKUP_EXCLUDES: DR key, rest password, an old pbo-web key, /etc/pve/priv, node TLS keys, SSH keys, *.key): keep your own offline copy, they will NOT be in this backup."
 
-    restic_init
+    # the repo must be there: a backup never creates one (lib/restic.sh _restic_require)
+    _restic_require backup-host
     _restic_stale_unlock "$(_restic_write_repo)"
     [[ "${LOCAL_REPO:-true}" == "true" && -n "${RESTIC_OFFSITE_REPO:-}" ]] && _restic_stale_unlock "$RESTIC_OFFSITE_REPO"
 
@@ -81,21 +82,25 @@ rdo_backup_host() {
         _restic_w "$wrepo" backup "${excludes[@]}" \
             --tag "vmid=$id" --tag "ts=$ts" --tag "type=host" "${ntag[@]+"${ntag[@]}"}" --host "$node" \
             "${paths[@]}" || rc=$?
+    # exit 3 (some files could not be read) is a warning here, unlike a guest
+    # dump's (lib/restic.sh _upload_dumpdir): the host's files are independent,
+    # and the snapshot keeps every one that was read
     if (( rc == 3 )); then
         log_warn "host backup $node: some files could not be read (restic warning), snapshot still created"
     elif (( rc != 0 )); then
-        notify_failure "host backup FAILED on $node (see $jobfile)"
-        _restic_lock_die "$jobfile" "host backup"
-        die "$EX_SOFTWARE" "host backup failed (see $jobfile)"
+        # the die is the alert (log_error alerts): one per failed run
+        _restic_lock_die "$jobfile" "host backup on $node"
+        die "$EX_SOFTWARE" "host backup FAILED on $node (see $jobfile)"
     fi
 
-    if [[ "${LOCAL_REPO:-true}" == "true" && "${OFFSITE_ENABLED:-true}" == "true" && -n "${RESTIC_OFFSITE_REPO:-}" ]]; then
-        log_info "host backup $node: restic copy cache → offsite"
-        if ! run_stream "$jobfile" "restic-copy[$node]" -- \
-                _restic_w "$RESTIC_OFFSITE_REPO" copy --from-repo "$RESTIC_CACHE_REPO" --tag "vmid=$id,ts=$ts"; then
-            _restic_lock_die "$jobfile" "restic copy → offsite for host $node"
-            die "$EX_UNAVAILABLE" "restic copy → offsite failed for host $node"
-        fi
+    # cached mode: the copy offsite; one that fails is recorded for the retry
+    # (`ingest --pending`, the next run-schedule), as for a guest
+    UD_LOCK='' UD_MSG=''
+    if ! _upload_copy "$id" "$ts" "$jobfile" "host backup"; then
+        rm -rf "$stage"
+        _copy_pending_mark "$id" "$ts"
+        [[ -n "$UD_LOCK" ]] && die "$EX_TEMPFAIL" "restic copy → offsite for host $node failed: repo locked ($UD_LOCK); ts=$ts is in the cache, the next run-schedule or 'pbo ingest --pending' copies it (see $jobfile)"
+        die "$EX_UNAVAILABLE" "restic copy → offsite failed for host $node${UD_MSG:+: $UD_MSG}; ts=$ts is in the cache, the next run-schedule or 'pbo ingest --pending' copies it (see $jobfile)"
     fi
 
     rm -rf "$stage"
@@ -114,17 +119,16 @@ rdo_backup_host() {
 rdo_restore_host() {
     local who="$1" ts="$2" target="$3" path="${4:-}"
     local id="$who"; [[ "$id" == host-* ]] || id="host-$who"
-    local repo; repo="$(_restic_read_repo)"
     command -v jq >/dev/null 2>&1 || die "$EX_UNAVAILABLE" "jq required for restore-host"
 
-    local snap
-    snap="$(_restic "$repo" snapshots --json --tag "vmid=$id,ts=$ts" 2>/dev/null | jq -r '.[-1].short_id // empty')" \
-        || die "$EX_UNAVAILABLE" "restore-host: repo $(_mask_url "$repo") not readable"
-    [[ -n "$snap" ]] || die "$EX_DATAERR" "restore-host: no snapshot for $id at ts=$ts"
-
+    # the snapshot, from the tiers in turn (lib/restic.sh _restic_restore_tiers):
+    # a repo that does not open (69) is told apart from no such snapshot (65),
+    # with restic's own error. Looked up first: nothing is created for a
+    # snapshot that is not there.
+    _restic_restore_tiers "$id" "$ts" "" || die "$RX_EXIT" "restore-host: $RX_WHY"
     if [[ "${DRY_RUN:-0}" == 1 ]]; then
-        log_info "[dry-run] restic restore $snap → $target ${path:+(include $path)}"
-        [[ "${JSON_OUTPUT:-0}" == 1 ]] && json_result "dry_run" "true" "vmid" "$id" "target" "$target"
+        log_info "[dry-run] restic restore ${RX_ID:0:8} ($RX_TIER tier) → $target ${path:+(include $path)}"
+        [[ "${JSON_OUTPUT:-0}" == 1 ]] && json_result "dry_run" "true" "vmid" "$id" "target" "$target" "tier" "$RX_TIER"
         return "$EX_OK"
     fi
 
@@ -138,15 +142,13 @@ rdo_restore_host() {
         [[ -d "$real" && -z "$(ls -A -- "$real" 2>/dev/null)" ]] || die "$EX_USAGE" "restore-host: $real exists and is not an empty directory"
     fi
     mkdir -p "$real"; target="$real"
-    local args=(restore "$snap" --target "$target")
+    local args=()
     [[ -n "$path" ]] && args+=(--include "$path")
-    if ! _restic "$repo" "${args[@]}" >/dev/null 2>&1; then
-        die "$EX_SOFTWARE" "restore-host failed ($id, $ts)"
-    fi
+    _restic_restore_tiers "$id" "$ts" "$target" "${args[@]+"${args[@]}"}" || die "$RX_EXIT" "restore-host of $id ($ts) failed: $RX_WHY"
 
     log_warn "restore-host: files extracted to $target — review and copy back BY HAND (e.g. /etc/pve); nothing was written to live system paths."
     if [[ "${JSON_OUTPUT:-0}" == 1 ]]; then
-        json_result "restored" "true" "vmid" "$id" "ts" "$ts" "target" "$target" "type" "host" "engine" "restic"
+        json_result "restored" "true" "vmid" "$id" "ts" "$ts" "target" "$target" "type" "host" "engine" "restic" "tier" "$RX_TIER"
     else
         log_info "restore-host: DONE → $target"
     fi

@@ -90,10 +90,22 @@ another config file than
 .TP
 .B PBO_REPO
 .BR cache " or " offsite :
-the repo list, restore and the other readers use
+the repo list, restore and the other readers use, that tier alone (restore,
+fetch and restore\-host do not fall back to the other tier; \-\-tier does)
 .TP
 .B PBO_NO_NOTIFY
 1: send no alert
+.TP
+.B PBO_AUDIT_USER
+who the run is for, in the audit log and as a job's started_by (default:
+SUDO_USER, else the login); a wrapper that runs pbo for someone else sets it
+.TP
+.B PBO_AUDIT_VIA
+what started the run, in the audit log and as a job's via (default:
+.BR cli )
+.TP
+.B PBO_AUDIT_CLIENT
+the address the wrapper's user came from (an IP address), in the audit log
 .SH SEE ALSO
 .BR pbo.conf (5),
 .BR restic (1),

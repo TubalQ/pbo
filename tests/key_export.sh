@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export PBO_TESTING=1   # the test hooks count (lib/config_schema.sh CS_TEST_HOOKS)
 export PBO_NO_NOTIFY=1   # tests must never reach a real ntfy server
 # tests/key_export.sh: `pbo key export` (lib/key.sh) and the menu's export.
 #  - the file: mode 0600, written atomically (a write that fails part way
@@ -41,7 +42,7 @@ pass=0; fail=0
 ok()   { printf '  \033[32mPASS\033[0m %s\n' "$1"; pass=$((pass+1)); }
 bad()  { printf '  \033[31mFAIL\033[0m %s\n' "$1"; fail=$((fail+1)); }
 skip() { printf '  SKIP %s\n' "$1"; }
-command -v jq >/dev/null 2>&1 || { echo "jq not installed, skipping key export tests"; exit 0; }
+command -v jq >/dev/null 2>&1 || { echo "jq not installed, skipping key export tests"; exit 77; }
 
 printf 'pbo: key export tests\n'
 RUN="$ROOT/run-key-export"; rm -rf "$RUN"
@@ -56,7 +57,7 @@ while [[ "$p" != / ]]; do
     st="$(stat -c '%u %a' -- "$p")"; o="${st% *}"; m="${st#* }"
     if [[ "$o" != 0 && "$o" != "$EUID" ]] || (( (8#$m & 8#022) && ! (8#$m & 8#1000) )); then anc_ok=0; fi
 done
-(( anc_ok )) || { echo "  SKIP key export tests: a directory above $RUN belongs to another user or others can write it (the export refuses such a path)"; rm -rf "$RUN"; exit 0; }
+(( anc_ok )) || { echo "  SKIP key export tests: a directory above $RUN belongs to another user or others can write it (the export refuses such a path)"; rm -rf "$RUN"; exit 77; }
 # ssh and getent: ssh -G answers with the test's config only (never the
 # machine's ~/.ssh/config), and the passwd home, where ssh and pbo look for
 # ~/.ssh, is the run directory's home (tests/mocks/ssh, tests/mocks/getent)
@@ -137,7 +138,7 @@ K() { out="$("$BIN" "$@" 2>"$RUN/err")"; rc=$?; }
 # block FILE KIND: the lines of a block of the export, as RUNBOOK extracts them
 block() { sed -n "/^# BEGIN pbo-$2 /,/^# END pbo-$2 /{/^# /d;p}" "$1"; }
 # kf FILE: the DR key the setup wizard's DR key step takes from FILE
-kf() { bash -c 'source lib/menu.sh; _setup_key_from_file "$1"' _ "$1" 2>&1; }
+kf() { bash -c 'source lib/menu.sh; source lib/init_steps.sh; _setup_key_from_file "$1"' _ "$1" 2>&1; }
 # nosecret NAME FILE...: none of the secrets in any of the files
 nosecret() {
     local n="$1" hit; shift

@@ -31,12 +31,6 @@ source "${SELF_DIR}/lib/lock.sh"
 source "${SELF_DIR}/lib/preflight.sh"
 # shellcheck source=lib/backup.sh
 source "${SELF_DIR}/lib/backup.sh"
-# shellcheck source=lib/list.sh
-source "${SELF_DIR}/lib/list.sh"
-# shellcheck source=lib/restore.sh
-source "${SELF_DIR}/lib/restore.sh"
-# shellcheck source=lib/prune.sh
-source "${SELF_DIR}/lib/prune.sh"
 # shellcheck source=lib/testrestore.sh
 source "${SELF_DIR}/lib/testrestore.sh"
 # shellcheck source=lib/views.sh
@@ -45,6 +39,9 @@ source "${SELF_DIR}/lib/views.sh"
 source "${SELF_DIR}/lib/timers.sh"
 # shellcheck source=lib/config_schema.sh
 source "${SELF_DIR}/lib/config_schema.sh"
+# the test hooks count only with PBO_TESTING=1: dropped here, before a library
+# below reads one at source time (lib/menu.sh: PBO_SELF_BIN)
+_test_hooks_gate
 # shellcheck source=lib/config.sh
 source "${SELF_DIR}/lib/config.sh"
 # shellcheck source=lib/jobs.sh
@@ -71,8 +68,12 @@ source "${SELF_DIR}/lib/appendonly.sh"
 source "${SELF_DIR}/lib/metrics.sh"
 # shellcheck source=lib/menu.sh
 source "${SELF_DIR}/lib/menu.sh"
+# shellcheck source=lib/init_steps.sh
+source "${SELF_DIR}/lib/init_steps.sh"
 # shellcheck source=lib/perms.sh
 source "${SELF_DIR}/lib/perms.sh"
+# shellcheck source=lib/logrotate.sh
+source "${SELF_DIR}/lib/logrotate.sh"
 # shellcheck source=lib/cachemove.sh
 source "${SELF_DIR}/lib/cachemove.sh"
 # shellcheck source=lib/report.sh
@@ -151,7 +152,8 @@ Commands:
                               notification templates, per-guest age); --fix applies the permission
                               table (modes, owners, the CACHE_DIR ACL), the timer drop-ins and the
                               Proxmox notification templates (audited, with --dry-run listed
-                              only), --fix-parents also lets
+                              only); on a janitor also /etc/logrotate.d/pbo (rotation as
+                              JANITOR_USER), --fix-parents also lets
                               unprivileged CTs pass the directories above CACHE_DIR (u:<uid>:--x),
                               --perms-only checks (or fixes) permissions alone. --report: the
                               environment for a bug report (versions, filesystem, backend types,
@@ -172,8 +174,9 @@ Commands:
                               enable and start timers: default is pbo.timer, pbo-prune.timer and
                               pbo-verify.timer (on a janitor pbo-janitor.timer, which first gets
                               User=/Group= JANITOR_USER in a drop-in); a name is backup, prune,
-                              verify, test-restore, catalog, janitor or the unit. The restore
-                              test boots guests: it is enabled only by name. The schedule
+                              verify, test-restore, host-backup, catalog, janitor or the unit.
+                              The restore test boots guests and host-backup (backup-host, daily)
+                              is new to an upgraded host: both are enabled only by name. The schedule
                               drop-ins are written first (as timers apply); a timer already
                               enabled and running is left alone; --dry-run shows the plan
   timers disable all|default|<name>...
@@ -225,27 +228,48 @@ Commands:
   version                     pbo, restic and contract versions
   list [--reasons] [vmid]     list offsite archives (size, date; --reasons adds retention bucket)
   usage                       repo size, dedup ratio, snapshot count
-  fetch <vmid> <ts>           extract+verify one snapshot into the cache (no global lock)
-  restore <vmid> <ts> --to N [--storage S] [--yes] [--start] [--keep-network]
+  fetch <vmid> <ts> [--tier cache|offsite]
+                              extract+verify one snapshot into CACHE_DIR/fetch-<vmid> (no global
+                              lock); the archive stays there until removed (rm -rf that dir)
+  restore <vmid> <ts> --to N [--storage S] [--yes] [--start] [--keep-network] [--tier cache|offsite]
                               restore to a new vmid (no global lock). The copy is isolated:
                               NICs link_down, no autostart, no bind/device mounts, hooks or
                               raw lxc lines. --start boots it. --keep-network restores it
                               exactly as the original was (disaster recovery): refused while
-                              the original still exists anywhere in the cluster
+                              the original still exists anywhere in the cluster. Restore and
+                              fetch read offsite (when enabled) or --tier first, and the other
+                              tier when that one cannot be read or lacks the snapshot
+  restore <vmid> <ts> --to N [--storage S] [--yes] [--start] [--isolate] [--restricted]
+                              for scripts: --isolate names the default (a usage error with
+                              --keep-network); --restricted refuses a privileged container and
+                              --keep-network (exit 64), for a wrapper acting for a user who may
+                              not create one: the caller's own limit, pbo checks no permission
   verify [--scheduled]        verify repo integrity (restic check); --scheduled reads the
-                              next 1/VERIFY_ROTATE slice of the data (all of it over N runs)
+                              next 1/VERIFY_ROTATE slice of the data (all of it over N runs),
+                              then alerts when a guest has no backup newer than DOCTOR_MAX_AGE
   prune [--if-owner] [--queue]  apply retention (cache keep-last, offsite GFS); --if-owner: only on
-                              the PRUNE_OWNER node, --queue: wait for a running backup
+                              the PRUNE_OWNER node (one that is no node of the cluster: 78),
+                              --queue: wait for a running backup
   unlock                      remove a stale restic repo lock (after a killed run)
   rotate-key <file>           rotate the repo password (DR key) to the value in <file>
-  test-restore <vmid>         full restore to a throwaway vmid, boot, destroy (recorded as evidence)
-  test-restore --scheduled    test the guest(s) that went longest without a test (TR_PER_RUN)
+  test-restore <vmid> [--tier cache|offsite] [--restricted]
+                              full restore to a throwaway vmid, boot, destroy (recorded as
+                              evidence); reads one tier only: offsite when enabled, or --tier.
+                              --restricted: a privileged container fails the test (stage
+                              restricted), as restore --restricted refuses it
+  test-restore --scheduled [--tier cache|offsite]
+                              test the guest(s) that went longest without a test (TR_PER_RUN),
+                              among those with a snapshot in the tier the tests read
   restore-report [--days N]   restore-test evidence: every test, its stages, coverage per guest
-  backup-host                 back up THIS host's config + rebuild metadata (SSH/DR keys excluded)
-  restore-host <node> <ts> --to <dir> [--path <p>]
+  backup-host [--queue]       back up THIS host's config + rebuild metadata (SSH/DR keys excluded);
+                              --queue: wait for a running backup (pbo-host-backup.timer)
+  restore-host <node> <ts> --to <dir> [--path <p>] [--tier cache|offsite]
                               extract a host snapshot's files to <dir> (copy back by hand)
-  catalog refresh [--out <file>]  write the index the Proxmox storage plugin reads (both tiers,
-                              read without locks; an unreadable tier keeps the old index)
+  catalog refresh [--out <file>] [--alert-stale]
+                              write the index the Proxmox storage plugin reads (both tiers,
+                              read without locks; an unreadable tier keeps the old index);
+                              --alert-stale: then alert when a guest has no backup newer than
+                              DOCTOR_MAX_AGE (pbo-catalog.service)
   catalog show                the index
   catalog materialize [--background] <archive>
                               stage one vzdump archive in PVE_STAGING_DIR (for a PVE restore);
@@ -261,12 +285,15 @@ Commands:
   integrate status            the Proxmox integration: mode, PVE versions, plugin, storage, hook,
                               spool, catalogue, readiness stamp, PVE jobs to pbo, the
                               storage.cfg/vzdump.conf recipe
-  integrate prepare [both|integrated] [--yes]
+  integrate prepare [both|integrated] [--chain-hook] [--yes]
                               make this node ready for the pbo storage, which it does not add: the
                               catalogue, the spool, the vzdump hook line, pbo-catalog.timer and the
                               readiness stamp STATE_DIR/pve-ready.<id> (node, mode, paths, version)
                               the storage plugin checks; a second run writes nothing. Without a
-                              mode: the one in use, and a catalogue-only storage stays one
+                              mode: the one in use, and a catalogue-only storage stays one.
+                              vzdump.conf with its own script: is refused, unless --chain-hook (or
+                              a yes on a terminal) moves it to VZDUMP_CHAIN_HOOK, which pbo's hook
+                              runs in every phase
   integrate prepare both --catalog-only [--yes]
                               the same for a storage for browsing and restores only (no spool path,
                               no hook line)
@@ -276,7 +303,7 @@ Commands:
                               changes nothing in storage.cfg and prints the GUI path to add it
                               instead (doctor warns until it is there). Prints the backup job to
                               create (Datacenter -> Backup, the storage, compression none, guests)
-  integrate enable <both|integrated> [--yes]
+  integrate enable <both|integrated> [--chain-hook] [--yes]
                               prepare, then register: the hook line and the stamp before the
                               storage, the mode last. Its id is PVE_STORAGE_ID: pbo on a single
                               node, pbo-<node> (--nodes <node>, pinned in the local config) in a
@@ -344,6 +371,10 @@ cmd_backup() {
     acquire_vmid_lock "$vmid"
     acquire_global_lock "$mode" "backup" "$vmid"
     acquire_cache_lock backup
+    # the repo first (lib/restic.sh _restic_require): a backup never creates
+    # one, and a cache repo that is missing (a disk that is not mounted) stops
+    # it before anything is written below CACHE_DIR
+    [[ "${DRY_RUN:-0}" == 1 ]] || _restic_require backup
     # the dump goes below CACHE_DIR: made here when it is missing (a dry run
     # makes nothing; its preflight says it would be made)
     _cache_dir_ensure backup
@@ -358,7 +389,7 @@ cmd_backup() {
 
     # dump + local verify + meta + upload.
     local brc=0
-    do_backup "$vmid" || brc=$?
+    rdo_backup "$vmid" || brc=$?
     # the Proxmox storage view (integration on): a backup of its own shows
     # there now, not at the next pbo-catalog.timer run; run-schedule's
     # per-guest backups leave it to run-schedule, which refreshes once
@@ -384,9 +415,17 @@ cmd_run_schedule() {
         "" ) : ;;
         *) die "$EX_USAGE" "unknown run-schedule flag: $1 (use --stream|--batch)" ;;
     esac
+    # one alert per run, sent when it ends (lib/notify.sh _notify_flush)
+    PBO_ALERT_ONCE=1
     # Held for the whole run so prune can't land between two guests.
     acquire_schedule_lock "queue" "run-schedule"
-    do_run_schedule
+    local rc=0
+    do_run_schedule || rc=$?
+    # the per-run logs of STATE_DIR/jobs older than JOB_LOG_DAYS (lib/jobs.sh)
+    _job_logs_prune
+    # proof of life for a monitor outside this host (HEARTBEAT_URL)
+    (( rc != 0 )) || _heartbeat_ping run-schedule
+    return "$rc"
 }
 
 # status, read operation, no lock.
@@ -396,9 +435,17 @@ cmd_status() { do_status; }
 cmd_fetch() {
     require_vmid "${1:-}"
     [[ -n "${2:-}" ]] || die "$EX_USAGE" "fetch requires <vmid> <timestamp>"
+    local -a rest=("${@:3}")
+    while (( ${#rest[@]} )); do
+        case "${rest[0]}" in
+            --tier) [[ ${#rest[@]} -ge 2 ]] || die "$EX_USAGE" "fetch: --tier needs cache or offsite"
+                    _read_tier_set "${rest[1]}" fetch; rest=("${rest[@]:2}") ;;
+            *) die "$EX_USAGE" "unknown fetch flag: ${rest[0]}" ;;
+        esac
+    done
     acquire_vmid_lock "$1"
     acquire_cache_lock fetch
-    do_fetch "$1" "$2"
+    rdo_fetch "$1" "$2"
 }
 
 # restore <vmid> <ts> --to <new-vmid> [--storage <pool>] [--yes]
@@ -416,8 +463,12 @@ cmd_restore() {
             --yes)     yes=1; shift ;;
             --start)   RESTORE_START=1; shift ;;
             --keep-network) RESTORE_KEEP_NET=1; shift ;;
-            --isolate) RESTORE_ISOLATE=1; shift ;;      # the default; kept for scripts
-            --restricted) RESTORE_RESTRICTED=1; shift ;; # set by the web helper for users without Sys.Modify
+            --isolate) RESTORE_ISOLATE=1; shift ;;      # the default; kept for scripts (ADR 0008)
+            # a wrapper acting for a user who may not create a privileged
+            # container passes it: the caller's own limit, not a permission check
+            --restricted) RESTORE_RESTRICTED=1; shift ;;
+            --tier)    [[ $# -ge 2 ]] || die "$EX_USAGE" "restore: --tier needs cache or offsite"
+                       _read_tier_set "$2" restore; shift 2 ;;
             *) die "$EX_USAGE" "unknown restore flag: $1" ;;
         esac
     done
@@ -428,7 +479,7 @@ cmd_restore() {
     (( RESTORE_KEEP_NET == 1 )) || RESTORE_ISOLATE=1
     acquire_vmid_lock "$newid"
     acquire_cache_lock restore
-    do_restore "$src" "$ts" "$newid" "$storage" "$yes"
+    rdo_restore "$src" "$ts" "$newid" "$storage" "$yes"
 }
 
 # init: the whole setup (lib/init.sh init_main): the guide on a terminal, the
@@ -461,7 +512,7 @@ cmd_list() {
             *) vmid="$1"; shift ;;
         esac
     done
-    LIST_WITH_REASONS="$reasons" do_list "$vmid"
+    LIST_WITH_REASONS="$reasons" rdo_list "$vmid"
 }
 # metrics [--no-write]: anything else is a usage error, since every other
 # word used to mean "write METRICS_FILE" (a misspelt --no-write wrote it)
@@ -476,13 +527,19 @@ cmd_verify() {
     # restic check locks the repo exclusively: queue behind run-schedule/prune
     # instead of making them (or itself) fail on the lock
     [[ "${DRY_RUN:-0}" == 1 ]] || { acquire_schedule_lock queue verify; _catalog_mount_stop verify; }
-    rdo_verify "${1:-}"
+    local rc=0
+    rdo_verify "${1:-}" || rc=$?
+    # pbo-verify.timer is also the host's dead man's switch: guests without a
+    # fresh backup alert (lib/restic.sh _freshness_alert)
+    [[ "${1:-}" != --scheduled ]] || _freshness_check verify
+    return "$rc"
 }
 cmd_unlock()       { rdo_unlock; }
 cmd_rotate_key()   { [[ -n "${1:-}" ]] || die "$EX_USAGE" "rotate-key requires a file with the new password"; rdo_rotate_key "$1"; }
 # prune [--if-owner] [--queue]
-#   --if-owner: skip silently unless this node is the prune owner (cluster-safe
-#               scheduled prune; see lib/cluster.sh _is_prune_owner).
+#   --if-owner: skip (exit 0) unless this node is the prune owner (cluster-safe
+#               scheduled prune; see lib/cluster.sh _is_prune_owner); a
+#               PRUNE_OWNER that is no node of the cluster fails (78).
 #   --queue:    wait for a running backup/run-schedule instead of exiting (the
 #               timer uses this). Manual prune exits at once if something runs.
 # Prune takes an exclusive restic lock, so it must never overlap a backup.
@@ -496,6 +553,10 @@ cmd_prune() {
         esac
     done
     if (( if_owner )) && ! _is_prune_owner; then
+        # a PRUNE_OWNER no node has (a typo, a renamed node) would make every
+        # node skip, and retention would stop without a word: a config error
+        # (and an alert from the prune timer), not a skip
+        _prune_owner_known || die "$EX_CONFIG" "prune: PRUNE_OWNER=$PRUNE_OWNER is not a node of this cluster (nodes: $(_cluster_node_names | paste -sd' ' -)): no node applies retention. Set it to a node's name ('pbo config set PRUNE_OWNER <node>'), or unset it for any node"
         log_info "prune: node '$(_local_node)' is not the prune owner (PRUNE_OWNER=${PRUNE_OWNER:-}), skipping."
         [[ "${JSON_OUTPUT:-0}" == 1 ]] && json_result "skipped" "true" "reason" "not_prune_owner"
         return "$EX_OK"
@@ -506,27 +567,52 @@ cmd_prune() {
         acquire_global_lock "$mode" "prune"
         _catalog_mount_stop prune   # restic mount holds a lock on the cache repo
     fi
-    do_prune
+    rdo_prune
 }
 cmd_test_restore() {
     if [[ "${1:-}" == --scheduled ]]; then
-        [[ $# -eq 1 ]] || die "$EX_USAGE" "test-restore --scheduled takes no other arguments"
+        shift
+        case "${1:-}" in
+            "") ;;
+            --tier) [[ $# -eq 2 ]] || die "$EX_USAGE" "test-restore --scheduled takes only --tier cache|offsite"
+                    _read_tier_set "$2" test-restore ;;
+            *) die "$EX_USAGE" "test-restore --scheduled takes no other arguments than --tier cache|offsite" ;;
+        esac
         rdo_test_restore_scheduled; return
     fi
     require_vmid "${1:-}"
     local v="$1"; shift
     TR_RESTRICTED=0
-    case "${1:-}" in "") ;; --restricted) TR_RESTRICTED=1 ;; *) die "$EX_USAGE" "unknown test-restore flag: $1" ;; esac
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --restricted) TR_RESTRICTED=1; shift ;;
+            --tier) [[ $# -ge 2 ]] || die "$EX_USAGE" "test-restore: --tier needs cache or offsite"
+                    _read_tier_set "$2" test-restore; shift 2 ;;
+            *) die "$EX_USAGE" "unknown test-restore flag: $1" ;;
+        esac
+    done
     # the throwaway's vmid is locked inside; the source is only read from the repo,
     # so its own backup is not blocked by a test
-    do_test_restore "$v"
+    rdo_test_restore "$v"
 }
 
-# backup-host, back up the HOST itself (config + rebuild metadata). Manual only;
-# takes the global lock like a guest backup (it writes to the same repo).
+# backup-host [--queue], back up the HOST itself (config + rebuild metadata).
+# By hand, or daily by pbo-host-backup.timer once it is enabled (pbo init,
+# `pbo timers enable host-backup`); takes the global lock like a guest backup
+# (it writes to the same repo). --queue (the timer): wait for a running backup
+# (GLOBAL_LOCK_TIMEOUT) instead of exiting.
 cmd_backup_host() {
-    acquire_global_lock "now" "backup-host" "$(_local_node)"
+    local mode=now
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --queue) mode=queue; shift ;;
+            *) die "$EX_USAGE" "backup-host [--queue]: unknown argument '$1'" ;;
+        esac
+    done
+    acquire_global_lock "$mode" "backup-host" "$(_local_node)"
     acquire_cache_lock backup-host
+    # the repo first (a backup never creates one), then the stage below CACHE_DIR
+    [[ "${DRY_RUN:-0}" == 1 ]] || _restic_require backup-host
     _cache_dir_ensure backup-host   # the metadata is staged below CACHE_DIR
     rdo_backup_host
 }
@@ -541,6 +627,8 @@ cmd_restore_host() {
         case "$1" in
             --to)   target="$2"; shift 2 ;;
             --path) path="$2";   shift 2 ;;
+            --tier) [[ $# -ge 2 ]] || die "$EX_USAGE" "restore-host: --tier needs cache or offsite"
+                    _read_tier_set "$2" restore-host; shift 2 ;;
             *) die "$EX_USAGE" "unknown restore-host flag: $1" ;;
         esac
     done
@@ -552,15 +640,31 @@ cmd_restore_host() {
 # A trap, so it also covers commands that end in die().
 _pbo_on_exit() {
     local rc="$1"
+    # an archive a restore, fetch or test-restore extracted (lib/restic.sh
+    # _scratch_set): removed while the cache lock is still held, so a cache
+    # move cannot start on it first
+    [[ -z "${SCRATCH_RM:-}" ]] || rm -rf -- "$SCRATCH_RM" 2>/dev/null || true
     cleanup_locks
     # a config change stopped between its temp file and the rename (_cfg_write)
     [[ -z "${CFGW_TMP:-}" ]] || rm -f -- "$CFGW_TMP"
     # a command that failed without saying why (an errexit deep in a function):
-    # never silent: a log line (and alert), and the JSON error object
+    # never silent: a log line (and alert), and the JSON error object. One
+    # stopped by SIGTERM (its unit's time limit, a shutdown, systemctl stop)
+    # says so; a job an operator cancelled is no failure to alert about.
     if (( rc != 0 )); then
-        [[ "${PBO_ERROR_LOGGED:-0}" == 1 || "$rc" == "$EX_TEMPFAIL" || "$rc" == "$EX_USAGE" || "$PBO_COMMAND" == doctor ]] || log_error "$PBO_COMMAND: stopped unexpectedly (exit $rc); see the log above"
+        if [[ -n "${PBO_SIGNAL:-}" ]] && _job_cancelled "${PBO_JOB_ID:-}"; then
+            log_warn "$PBO_COMMAND: stopped by 'pbo job cancel ${PBO_JOB_ID}'"
+        elif [[ -n "${PBO_SIGNAL:-}" ]]; then
+            log_error "$PBO_COMMAND: stopped by SIG$PBO_SIGNAL (its unit's time limit, a shutdown or systemctl stop); see the log above"
+        else
+            [[ "${PBO_ERROR_LOGGED:-0}" == 1 || "$rc" == "$EX_TEMPFAIL" || "$rc" == "$EX_USAGE" || "$PBO_COMMAND" == doctor ]] || log_error "$PBO_COMMAND: stopped unexpectedly (exit $rc); see the log above"
+        fi
         json_error "$rc" "$PBO_COMMAND failed (exit $rc)"
     fi
+    # a backup cut off in stop mode (a die, a cancelled job): is its guest up?
+    _stopmode_check_pending
+    # run-schedule's one alert (lib/notify.sh)
+    _notify_flush "$rc"
     json_close
     if [[ "${DRY_RUN:-0}" != 1 ]]; then
         local ev="" dur=$(( $(date +%s) - ${AUDIT_T0:-$(date +%s)} ))
@@ -572,7 +676,8 @@ _pbo_on_exit() {
         esac
         if [[ -n "$ev" ]]; then
             _metrics_event "$ev" time "$(date +%s)" ok "$( ((rc==0)) && echo 1 || echo 0 )" duration "$dur" \
-                ${RS_FAILED:+failed "$RS_FAILED"} ${TR_FAILED:+failed "$TR_FAILED"}
+                ${RS_FAILED:+failed "$RS_FAILED"} ${TR_FAILED:+failed "$TR_FAILED"} \
+                ${RS_DEFERRED:+deferred "$RS_DEFERRED"} ${RS_NOT_COVERED:+not_covered "$RS_NOT_COVERED"}
         fi
         # backup --queue is one guest inside run-schedule; that writes once at the end
         # backup --queue inside run-schedule: run-schedule writes once at the end; a job's backup writes itself
@@ -621,6 +726,8 @@ main() {
     # else: its words are not pbo's flags, it reads no config and writes
     # nothing, and it never fails (a non-zero exit would only print noise)
     if [[ "${1:-}" == _complete ]]; then shift; _pbo_complete "$@" 2>/dev/null; exit 0; fi
+    [[ -z "$PBO_TEST_HOOKS_IGNORED" ]] \
+        || printf 'pbo: warning: ignored the test hooks %s: pbo honours them only with PBO_TESTING=1 (the test suites)\n' "$PBO_TEST_HOOKS_IGNORED" >&2
     PBO_ORIG_ARGS=("$@")   # the janitor re-execs itself unprivileged with these
     parse_global_flags "$@"
     set -- "${REMAINING_ARGS[@]+"${REMAINING_ARGS[@]}"}"
@@ -694,6 +801,13 @@ main() {
     fi
     audit_command_start
     trap '_pbo_on_exit $?' EXIT
+    # SIGTERM (systemd stops the unit: its TimeoutStartSec, a shutdown, a job
+    # cancel) ends pbo with 143, so the exit handler above sees a failure and
+    # says why. Without the trap bash still runs the EXIT trap, but with the
+    # status of the last command, and a run cut off looked like a clean exit.
+    # PBO_SIGNAL is pbo's own, never taken from the environment.
+    PBO_SIGNAL=''
+    trap 'PBO_SIGNAL=TERM; exit 143' TERM
     _role_check "$PBO_COMMAND"
 
     case "$PBO_COMMAND" in

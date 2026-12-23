@@ -27,7 +27,7 @@
 #
 # Everything is in functions; main runs only when the script is executed, so
 # tests/install.sh can source it. PBO_INSTALL_TEST=1 (tests only) lets these be
-# overridden: PBO_INSTALL_CFGDIR, PBO_INSTALL_PLUGIN_DIR, PBO_INSTALL_STORAGE_CFG, PBO_INSTALL_SYSTEMCTL,
+# overridden: PBO_INSTALL_LOGROTATE (the logrotate file), PBO_INSTALL_CFGDIR, PBO_INSTALL_PLUGIN_DIR, PBO_INSTALL_STORAGE_CFG, PBO_INSTALL_SYSTEMCTL,
 # PBO_INSTALL_DPKG_QUERY, PBO_INSTALL_PLUGIN_CHECK, PBO_INSTALL_TTY (0|1),
 # PBO_INSTALL_LIBDIR, PBO_INSTALL_UNITDIR, PBO_INSTALL_SHAREDIR, PBO_INSTALL_BIN (the pbo symlink;
 # the compat alias goes next to it), PBO_INSTALL_SHARED_CFG (the cluster-shared
@@ -68,6 +68,8 @@ STORAGE_CFG=/etc/pve/storage.cfg
 SHARED_CFG=/etc/pve/pbo/config
 CFS_DIR=/etc/pve
 VZDUMP_CONF=/etc/vzdump.conf
+LOGROTATE_FILE=/etc/logrotate.d/pbo
+TEMPLATE_DIR=/etc/pve/notification-templates/default
 if [[ "${PBO_INSTALL_TEST:-0}" == 1 ]]; then
     CFGDIR="${PBO_INSTALL_CFGDIR:-$CFGDIR}"
     SHARED_CFG="${PBO_INSTALL_SHARED_CFG:-}"
@@ -84,12 +86,18 @@ if [[ "${PBO_INSTALL_TEST:-0}" == 1 ]]; then
     MANDIR="${PBO_INSTALL_MANDIR:-$CFGDIR/no-man}"
     COMPDIR="${PBO_INSTALL_COMPDIR:-$CFGDIR/no-completion}"
     BIN="${PBO_INSTALL_BIN:-$BIN}"
+    LOGROTATE_FILE="${PBO_INSTALL_LOGROTATE:-$CFGDIR/no-logrotate/pbo}"
 fi
 PLUGIN_FILE="$PLUGIN_DIR/PboPlugin.pm"
 # the minimums of the Proxmox integration (lib/integrate.sh, the pbo-pve-storage package)
 # the integration's PVE minimums: lib/pve_versions.sh, the one place for them
 # shellcheck source=lib/pve_versions.sh
 source "$SRC/lib/pve_versions.sh"
+# what pbo reads of the PVE side (package versions, the plugin load test,
+# storage.cfg, vzdump.conf, its own hook): the code `pbo integrate status`
+# runs, so this script and pbo never disagree about what is in place
+# shellcheck source=lib/pve_state.sh
+source "$SRC/lib/pve_state.sh"
 MIN_PVE_MANAGER="$PVE_MIN_MANAGER"
 MIN_LIBPVE_STORAGE="$PVE_MIN_STORAGE"
 # PVE daemons that load storage plugins (pve-manager's trigger on /usr/share/perl5/PVE)
@@ -126,21 +134,12 @@ inst_parse_args() {
     return 0
 }
 
-# inst_version_ge <a> <b>: a >= b in Debian version order.
-inst_version_ge() {
-    if command -v dpkg >/dev/null 2>&1; then dpkg --compare-versions "$1" ge "$2"
-    else [[ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -1)" == "$2" ]]; fi
-}
-
-# inst_pkg_version <package> → the installed version, empty when not installed.
-inst_pkg_version() { "$DPKG_QUERY" -W -f='${Version}' "$1" 2>/dev/null || true; }
-
 # inst_version_refusal → the refusal text when the PVE versions are too old
 # (or not installed), empty when the integration can be installed.
 inst_version_refusal() {
     local pm ls
-    pm="$(inst_pkg_version pve-manager)"; ls="$(inst_pkg_version libpve-storage-perl)"
-    if [[ -n "$pm" && -n "$ls" ]] && inst_version_ge "$pm" "$MIN_PVE_MANAGER" && inst_version_ge "$ls" "$MIN_LIBPVE_STORAGE"; then
+    pm="$(_pve_pkg_version pve-manager "$DPKG_QUERY")"; ls="$(_pve_pkg_version libpve-storage-perl "$DPKG_QUERY")"
+    if [[ -n "$pm" && -n "$ls" ]] && _pve_ver_ge "$pm" "$MIN_PVE_MANAGER" && _pve_ver_ge "$ls" "$MIN_LIBPVE_STORAGE"; then
         return 0
     fi
     printf 'Proxmox integration needs pve-manager >= %s and libpve-storage-perl >= %s (installed: %s, %s). Nothing was changed. Upgrade Proxmox VE first, or install with --integration standalone.' \
@@ -149,26 +148,54 @@ inst_version_refusal() {
 
 # inst_cfg_reader: the strict config reader of this source tree
 # (lib/config_parse.sh, with the schema it checks keys against). install.sh
-# reads the existing config with it and never sources it.
+# reads the existing config with it and never sources it. The files are the
+# ones pbo reads, in its order (the cluster-shared one, then the local one,
+# which wins): _cfg_config_files names this script's paths, which test mode
+# moves (SHARED_CFG empty: no shared file).
 inst_cfg_reader() {
     declare -F _cfg_parse_file >/dev/null && return 0
     # shellcheck source=lib/config_schema.sh
     source "$SRC/lib/config_schema.sh"
     # shellcheck source=lib/config_parse.sh
     source "$SRC/lib/config_parse.sh"
+    _cfg_config_files() { _CFG_FPATH=("$SHARED_CFG" "$CFGDIR/config"); _CFG_FORIGIN=(shared local); }
 }
 
-# inst_config_mode [<config>] → PBO_INTEGRATION from the existing config (read,
-# never sourced), empty when the file or the key is missing or the value invalid.
-# The last assignment the reader accepts counts, as when pbo loads the file.
-inst_config_mode() {
-    local f="${1:-$CFGDIR/config}" v
-    [[ -r "$f" ]] || return 0
+# inst_cfg_load: read the existing config the way pbo merges it
+# (_cfg_parse_all: CFG_VAL, CFG_SRC, CFG_ERRORS, CFG_IGNORED, PBO_CONFIG_FILES),
+# never sourced. No key comes from install.sh's environment: the units start
+# pbo with a clean one. Run again where the config may have changed since.
+INST_CFG_LOADED=0
+inst_cfg_load() {
     inst_cfg_reader
-    _cfg_reset; declare -gA CFG_ENV=()
-    _cfg_parse_file "$f" local || true
-    v="${CFG_VAL[PBO_INTEGRATION]:-}"
+    declare -gA CFG_ENV=()
+    _cfg_parse_all || true
+    INST_CFG_LOADED=1
+}
+
+# inst_cfg_value <key> → the value pbo would use for <key> from the existing
+# config, empty when no file sets it. The reader drops an exec or local-only
+# key from the shared file (PBO_VZDUMP_HOOK, PVE_STORAGE_ID), as pbo does, so
+# those come from the local file only. Read once (inst_cfg_load).
+inst_cfg_value() {
+    (( INST_CFG_LOADED )) || inst_cfg_load
+    printf '%s' "${CFG_VAL[$1]:-}"
+}
+
+# inst_config_mode → PBO_INTEGRATION from the existing config, empty when no
+# file sets it or the value is invalid. The cluster-shared file counts, as in
+# pbo: a mode set there for every node is this node's mode too (the local file
+# wins). The last assignment the reader accepts counts.
+inst_config_mode() {
+    local v
+    v="$(inst_cfg_value PBO_INTEGRATION)"
     case "$v" in standalone|both|integrated) printf '%s' "$v" ;; esac
+}
+
+# inst_config_mode_file → the file the mode was read from (for the note)
+inst_config_mode_file() {
+    local src="${CFG_SRC[PBO_INTEGRATION]:-local:$CFGDIR/config:0}"
+    src="${src#*:}"; printf '%s' "${src%:*}"
 }
 
 # inst_config_guard: before any file is replaced, read the existing config
@@ -183,15 +210,7 @@ inst_config_mode() {
 # a file it refuses just as on a refused config line.
 inst_config_guard() {
     local e f bashok=()
-    inst_cfg_reader
-    _cfg_reset
-    declare -gA CFG_ENV=()   # the units start pbo with a clean environment
-    if [[ -n "$SHARED_CFG" && -f "$SHARED_CFG" ]]; then
-        PBO_CONFIG_FILES+=("$SHARED_CFG"); _cfg_parse_file "$SHARED_CFG" shared || true
-    fi
-    if [[ -f "$CFGDIR/config" ]]; then
-        PBO_CONFIG_FILES+=("$CFGDIR/config"); _cfg_parse_file "$CFGDIR/config" local || true
-    fi
+    inst_cfg_load
     if (( ${#CFG_IGNORED[@]} )); then
         echo "==> Config: lines pbo ignores (doctor reports them as FAIL)"
         for e in "${CFG_IGNORED[@]}"; do echo "    $e"; done
@@ -250,25 +269,27 @@ inst_is_tty() {
 # the mode is chosen in pbo init's integration step, the one place for it
 # (--integration installs the files a mode needs).
 inst_resolve_mode() {
-    CFG_MODE="$(inst_config_mode "$CFGDIR/config")"
+    inst_cfg_load
+    CFG_MODE="$(inst_config_mode)"
     MODE_NOTE=""
     if [[ -n "$INTEGRATION" ]]; then
         MODE="$INTEGRATION"; MODE_SOURCE=flag
     elif [[ -n "$CFG_MODE" ]]; then
         MODE="$CFG_MODE"; MODE_SOURCE=config
-        MODE_NOTE="keeping PBO_INTEGRATION=$CFG_MODE from $CFGDIR/config (change it with --integration)"
+        MODE_NOTE="keeping PBO_INTEGRATION=$CFG_MODE from $(inst_config_mode_file) (change it with --integration)"
     else
         MODE=standalone; MODE_SOURCE=default
     fi
     return 0
 }
 
-# inst_plugin_loads: PVE::Storage loads the pbo plugin.
+# inst_plugin_loads: PVE::Storage loads the pbo plugin, the test pbo runs
+# (_pve_plugin_loads: with a time limit, so a node without quorum cannot hang
+# the install). PBO_INSTALL_PLUGIN_CHECK replaces it in test mode.
 inst_plugin_loads() {
-    if [[ "${PBO_INSTALL_TEST:-0}" == 1 && -n "${PBO_INSTALL_PLUGIN_CHECK:-}" ]]; then
-        bash -c "$PBO_INSTALL_PLUGIN_CHECK" >/dev/null 2>&1; return
-    fi
-    perl -MPVE::Storage -e 'PVE::Storage::Plugin->lookup("pbo") or die' >/dev/null 2>&1
+    local check=''
+    [[ "${PBO_INSTALL_TEST:-0}" == 1 ]] && check="${PBO_INSTALL_PLUGIN_CHECK:-}"
+    _pve_plugin_loads "$check"
 }
 
 inst_reload_pve() {
@@ -304,28 +325,12 @@ inst_plugin_install() {
 }
 
 # inst_cfg_pbo_storages → the pbo storages still in storage.cfg, space separated.
-inst_cfg_pbo_storages() {
-    [[ -r "$STORAGE_CFG" ]] || return 0
-    sed -nE 's/^pbo:[[:space:]]+([^[:space:]]+)[[:space:]]*$/\1/p' "$STORAGE_CFG" | paste -sd' ' -
-}
+inst_cfg_pbo_storages() { _pve_cfg_pbo_ids "$STORAGE_CFG" | paste -sd' ' -; }
 
 # --- what is in place (the closing message; read only) ------------------------
 # inst_unit_enabled <unit>: systemd has <unit> enabled, as `pbo integrate
 # status` and `pbo timers` ask it.
 inst_unit_enabled() { "$SYSTEMCTL" is-enabled "$1" >/dev/null 2>&1; }
-
-# inst_cfg_value <key> → the value pbo would use for <key> from the existing
-# config (read, never sourced), empty when no file sets it: the cluster-shared
-# file, then the local one, as pbo merges them. The reader drops an exec or
-# local-only key from the shared file (PBO_VZDUMP_HOOK, PVE_STORAGE_ID), as pbo
-# does, so those come from the local file only.
-inst_cfg_value() {
-    inst_cfg_reader
-    _cfg_reset; declare -gA CFG_ENV=()
-    if [[ -n "$SHARED_CFG" && -r "$SHARED_CFG" ]]; then _cfg_parse_file "$SHARED_CFG" shared || true; fi
-    if [[ -r "$CFGDIR/config" ]]; then _cfg_parse_file "$CFGDIR/config" local || true; fi
-    printf '%s' "${CFG_VAL[$1]:-}"
-}
 
 # inst_vzdump_conf → the vzdump.conf `pbo integrate` writes its hook line to:
 # VZDUMP_CONF from the existing config, else the default above (in test mode
@@ -355,12 +360,10 @@ inst_storage_id() {
 # in storage.cfg, with a path (the spool PVE jobs write to) or without one
 # (`integrate enable both --catalog-only`: browsing and restores only).
 inst_storage_state() {
-    [[ -r "$STORAGE_CFG" ]] || { printf absent; return 0; }
-    awk -v id="$1" '
-        /^[A-Za-z][A-Za-z0-9_-]*:[ \t]+[^ \t]+[ \t]*$/ { on = ($1 == "pbo:" && $2 == id); if (on) found = 1; next }
-        on && /^[ \t]+[^ \t]/ { if ($1 == "path") path = 1; next }
-        { on = 0 }
-        END { print (found ? (path ? "spool" : "catalog-only") : "absent") }' "$STORAGE_CFG" 2>/dev/null || printf absent
+    local st; st="$(_pve_cfg_stanza "$STORAGE_CFG" "$1")"
+    if [[ "$st" != pbo:* ]]; then printf absent
+    elif grep -qE '^[[:space:]]+path([[:space:]]|$)' <<<"$st"; then printf spool
+    else printf catalog-only; fi
 }
 
 # inst_hook_state → ours | missing | foreign <path>: the script vzdump runs,
@@ -370,8 +373,8 @@ inst_storage_state() {
 # install layouts. pbo finds "next to pbo" through readlink -f, so with a
 # symlink in LIBDIR the line names the resolved directory: both forms count.
 inst_hook_state() {
-    local last='' hk p ours=()
-    [[ -r "$VZDUMP_CONF" ]] && last="$(sed -nE 's/^script:[[:space:]]*(.*[^[:space:]])[[:space:]]*$/\1/p' "$VZDUMP_CONF" | tail -1)"
+    local last hk p ours=()
+    last="$(_pve_conf_scripts "$VZDUMP_CONF" | tail -1)"
     [[ -n "$last" ]] || { printf missing; return 0; }
     hk="$(inst_cfg_value PBO_VZDUMP_HOOK)"
     if [[ -n "$hk" ]]; then
@@ -380,11 +383,7 @@ inst_hook_state() {
         ours=("$LIBDIR/vzdump-hook")
         p="$(readlink -f -- "$LIBDIR" 2>/dev/null)" && [[ -n "$p" ]] && ours+=("$p/vzdump-hook")
     fi
-    ours+=(/usr/local/lib/pbo/vzdump-hook /usr/lib/pbo/vzdump-hook)
-    for p in "${ours[@]}"; do
-        [[ "$last" == "$p" ]] && { printf ours; return 0; }
-    done
-    printf 'foreign %s' "$last"
+    if _pve_is_our_hook "$last" "${ours[@]}"; then printf ours; else printf 'foreign %s' "$last"; fi
 }
 
 # inst_plugin_remove: PboPlugin.pm out of PLUGIN_DIR, and a daemon reload. Never
@@ -416,14 +415,14 @@ inst_integration_files() {
 
 inst_deps() {
     echo "==> Dependencies"
-    # restic jq zstd flock curl openssl: the tool + pbo init (openssl mints
+    # restic jq flock curl openssl: the tool + pbo init (openssl mints
     # the DR key). ssh/sftp/ssh-keygen/ssh-keyscan come from openssh-client, which
     # the wizard uses to make and pin an SSH key and to test the connection.
     # setfacl/getfacl (acl): the CACHE_DIR entry an unprivileged CT's vzdump
     # passes through; setpriv (util-linux): doctor's check of the directories
     # above it; findmnt (util-linux): pbo-mount.service's cleanup. A minimal
     # Debian has no acl package.
-    declare -A pkg=( [restic]=restic [jq]=jq [zstd]=zstd [flock]=util-linux [curl]=curl
+    declare -A pkg=( [restic]=restic [jq]=jq [flock]=util-linux [curl]=curl
                      [openssl]=openssl [ssh-keygen]=openssh-client
                      [setfacl]=acl [getfacl]=acl [setpriv]=util-linux [findmnt]=util-linux )
     local need=() b; for b in "${!pkg[@]}"; do command -v "$b" >/dev/null 2>&1 || need+=("${pkg[$b]}"); done
@@ -433,7 +432,7 @@ inst_deps() {
         echo "    installing: ${need[*]}"
         apt-get update -qq && apt-get install -y "${need[@]}"
     else
-        echo "    all present (restic jq zstd flock curl openssl openssh-client acl util-linux)"
+        echo "    all present (restic jq flock curl openssl openssh-client acl util-linux)"
     fi
     [[ "$ROLE" == janitor ]] || for b in vzdump pct qm zfs; do command -v "$b" >/dev/null 2>&1 || echo "    WARNING: '$b' missing, required on a real Proxmox host."; done
 }
@@ -448,10 +447,7 @@ inst_deps() {
 # --force installs anyway. No restic is downloaded.
 inst_restic_check() {
     local f="$CFGDIR/config" bin=restic min='' ruser='' v need why
-    inst_cfg_reader
-    _cfg_reset; declare -gA CFG_ENV=()
-    if [[ -n "$SHARED_CFG" && -r "$SHARED_CFG" ]]; then _cfg_parse_file "$SHARED_CFG" shared || true; fi
-    if [[ -r "$f" ]]; then _cfg_parse_file "$f" local || true; fi
+    inst_cfg_load
     bin="${CFG_VAL[RESTIC_BIN]:-restic}"; min="${CFG_VAL[RESTIC_MIN]:-}"; ruser="${CFG_VAL[RESTIC_REST_USERNAME]:-}"
     need="$(_restic_need_version "$min" "$ruser")"; why="${need#*|}"; need="${need%%|*}"
     v="$("$bin" version 2>/dev/null | awk '$1 == "restic" { print $2; exit }')" || v=''
@@ -474,9 +470,12 @@ inst_program_files() {
     install -m 0644 "$SRC"/lib/*.sh "$LIBDIR/lib/"
     ln -sf "$LIBDIR/pbo" "$BIN"
     echo "    $BIN → $LIBDIR/pbo"
-    # Backward-compat: keep the old name working (pbo was formerly 'lxc-offsite').
-    ln -sf "$LIBDIR/pbo" "${BIN%/*}/lxc-offsite"
-    echo "    ${BIN%/*}/lxc-offsite → $LIBDIR/pbo  (compat alias)"
+    # The old name 'lxc-offsite' is no longer installed (the .deb never had it).
+    # A link an older install.sh made is left as it is: a script of the
+    # operator's may still call it, and it keeps working, since it points at
+    # $LIBDIR/pbo. The uninstall hint names it.
+    # The libraries of the removed engine layer: pbo no longer sources them.
+    rm -f -- "$LIBDIR/lib/list.sh" "$LIBDIR/lib/restore.sh" "$LIBDIR/lib/prune.sh"
     # the manual pages (man/, generated) and the bash completion (bash-completion
     # reads /usr/local/share/bash-completion/completions too)
     install -d -m 0755 "$MANDIR/man8" "$MANDIR/man5" "$COMPDIR"
@@ -487,16 +486,29 @@ inst_program_files() {
     echo "    man pbo, man pbo.conf; bash completion: $COMPDIR/pbo"
 }
 
+# inst_logrotate: the logrotate file as shipped; on a janitor rewritten by
+# pbo's own code (lib/logrotate.sh, which `pbo doctor --fix` runs on a
+# packaged janitor): /var/log/pbo belongs to $JUSER, so every block rotates as
+# that user (not as root in a directory someone else controls) and creates
+# the new logs for it (a root-owned log is one the janitor cannot write).
+inst_logrotate() {
+    echo "==> logrotate"
+    install -d -m 0755 "${LOGROTATE_FILE%/*}"
+    install -m 0644 "$SRC/etc/logrotate.d/pbo" "$LOGROTATE_FILE"
+    [[ "$ROLE" == janitor ]] || return 0
+    declare -F _logrotate_janitor_fix >/dev/null || {
+        # shellcheck source=lib/logrotate.sh
+        source "$SRC/lib/logrotate.sh"
+    }
+    _logrotate_janitor_fix "$LOGROTATE_FILE" "$JUSER" >/dev/null \
+        || die "cannot write $LOGROTATE_FILE for the janitor user '$JUSER'"
+    echo "    $LOGROTATE_FILE: rotated as $JUSER, new logs created for $JUSER"
+}
+
 inst_program() {
     inst_program_files
 
-    echo "==> logrotate"
-    install -m 0644 "$SRC/etc/logrotate.d/pbo" /etc/logrotate.d/pbo
-    # On a janitor /var/log/pbo belongs to $JUSER: rotate as that user, not as root
-    # in a directory someone else controls.
-    if [[ "$ROLE" == janitor ]]; then
-        sed -i -e "s/create 0600 root root/create 0600 $JUSER $JUSER/" -e "/{\$/a\\    su $JUSER $JUSER" /etc/logrotate.d/pbo
-    fi
+    inst_logrotate
 
     echo "==> Directories"
     # the schema's default directories (a fresh install's config uses them); a
@@ -634,18 +646,20 @@ inst_host_units() {
     install -m 0644 "$SRC/systemd/pbo-verify.timer"   "$UNITDIR/pbo-verify.timer"
     install -m 0644 "$SRC/systemd/pbo-test-restore.service" "$UNITDIR/pbo-test-restore.service"
     install -m 0644 "$SRC/systemd/pbo-test-restore.timer"   "$UNITDIR/pbo-test-restore.timer"
+    install -m 0644 "$SRC/systemd/pbo-host-backup.service" "$UNITDIR/pbo-host-backup.service"
+    install -m 0644 "$SRC/systemd/pbo-host-backup.timer"   "$UNITDIR/pbo-host-backup.timer"
 
     # Proxmox notification templates. /etc/pve is pmxcfs: plain cp, no
     # chmod/chown. Cluster-wide, so installing on one node covers all of them.
     # Not in test mode: the paths are the host's own.
     if [[ "${PBO_INSTALL_TEST:-0}" != 1 && -d /etc/pve ]]; then
-        install -d /usr/local/share/pbo/templates
-        install -m 0644 "$SRC"/templates/pbo-*.hbs /usr/local/share/pbo/templates/
-        if mkdir -p /etc/pve/notification-templates/default 2>/dev/null \
-           && cp "$SRC"/templates/pbo-*.hbs /etc/pve/notification-templates/default/ 2>/dev/null; then
-            echo "    notification templates → /etc/pve/notification-templates/default/"
+        install -d "$SHAREDIR/templates"
+        install -m 0644 "$SRC"/templates/pbo-*.hbs "$SHAREDIR/templates"/
+        if mkdir -p "$TEMPLATE_DIR" 2>/dev/null \
+           && cp "$SRC"/templates/pbo-*.hbs "$TEMPLATE_DIR/" 2>/dev/null; then
+            echo "    notification templates → $TEMPLATE_DIR/"
         else
-            echo "    WARNING: could not write /etc/pve/notification-templates (no quorum?); Proxmox notifications from pbo need them."
+            echo "    WARNING: could not write $TEMPLATE_DIR (no quorum?); Proxmox notifications from pbo need them."
         fi
     fi
 }
@@ -665,16 +679,19 @@ inst_integration() {
     inst_integration_files
 }
 
-# The host's timers and what each does, in the order the closing message lists them;
-# the name `pbo timers enable` takes for each.
-HOST_TIMERS=(pbo.timer pbo-prune.timer pbo-verify.timer pbo-test-restore.timer)
-declare -A HOST_TIMER_NAME=([pbo.timer]=backup [pbo-prune.timer]=prune [pbo-verify.timer]=verify [pbo-test-restore.timer]=test-restore)
-declare -A HOST_TIMER_DESC=(
-    [pbo.timer]="backups, nightly: SCHEDULE_BACKUP"
-    [pbo-prune.timer]="prune, weekly: SCHEDULE_PRUNE"
-    [pbo-verify.timer]="integrity, weekly, 1/12 of the data per run: SCHEDULE_VERIFY"
-    [pbo-test-restore.timer]="restore test, weekly, one guest per run: SCHEDULE_TEST_RESTORE"
-)
+# The host's timers and what each does, in the order the closing message lists
+# them, and the name `pbo timers enable` takes for each: the timer catalogue
+# of lib/timers.sh (without the integration's pbo-catalog.timer, which `pbo
+# integrate` enables).
+# shellcheck source=lib/timers.sh
+source "$SRC/lib/timers.sh"
+HOST_TIMERS=()
+declare -A HOST_TIMER_NAME=() HOST_TIMER_DESC=()
+while IFS='|' read -r _t _n _c _ _ _how _d; do
+    [[ "$_how" != integration ]] || continue
+    HOST_TIMERS+=("$_t"); HOST_TIMER_NAME[$_t]="$_n"; HOST_TIMER_DESC[$_t]="$_d: $_c"
+done < <(_timer_catalog host)
+unset _t _n _c _how _d
 
 # inst_final_timers: the timers part of the closing message. None enabled (a
 # fresh install): pbo init offers them, and how to enable them by hand
@@ -763,7 +780,9 @@ EOF
 
 inst_final_message() {
     # the vzdump.conf `pbo integrate` uses (VZDUMP_CONF in the config): the
-    # hook state, the next steps and the uninstall hint all name that file
+    # hook state, the next steps and the uninstall hint all name that file.
+    # The config is read again: `pbo integrate disable` may have changed it.
+    inst_cfg_load
     VZDUMP_CONF="$(inst_vzdump_conf)"
     cat <<EOF
 
@@ -784,13 +803,49 @@ pbo-web (the 0.4 web UI) was removed. Close TCP 8008 in the Proxmox firewall
 '$BIN menu' / '$BIN doctor' instead.
 EOF
     fi
+    inst_uninstall_hint
+}
+
+# inst_uninstall_hint: how to remove what install.sh installed, in the order
+# the packages' maintainer scripts do it: the timers off first (a timer whose
+# unit file is gone leaves a dangling link, and one that still fires starts a
+# program that is gone), the Proxmox side next (a vzdump.conf naming a missing
+# hook fails every backup on the node), then every file this script puts in
+# place. Kept: the config with the DR key, and the cache, state and logs.
+inst_uninstall_hint() {
+    local unit_files="$UNITDIR/pbo.service $UNITDIR/pbo*.timer $UNITDIR/pbo-*.service"
+    if [[ "$ROLE" == janitor ]]; then
+        cat <<EOF
+
+Uninstall:
+  1. $BIN timers disable all
+  2. rm -r $LIBDIR $SHAREDIR $BIN $unit_files
+     rm -r $UNITDIR/pbo*.service.d $UNITDIR/pbo*.timer.d   (pbo's schedule and user drop-ins)
+     rm $MANDIR/man8/pbo.8.gz $MANDIR/man5/pbo.conf.5.gz $COMPDIR/pbo $LOGROTATE_FILE
+     rm ${BIN%/*}/lxc-offsite   (if an older install left it)
+     systemctl daemon-reload
+  Kept: $CFGDIR (the config and the repo password) and pbo's cache, state and log
+  directories ($BIN config list names them); remove them yourself when you are sure.
+EOF
+        return 0
+    fi
     cat <<EOF
 
-Uninstall: first '$BIN integrate disable' (if the Proxmox integration is on: it
-removes the pbo storage and the hook line from $VZDUMP_CONF; a vzdump.conf
-naming a missing hook fails every backup on this node), then remove $LIBDIR,
-$BIN, units in $UNITDIR, $PLUGIN_FILE, $MANDIR/man8/pbo.8.gz,
-$MANDIR/man5/pbo.conf.5.gz and $COMPDIR/pbo. Config/creds in $CFGDIR are kept.
+Uninstall:
+  1. $BIN timers disable all      (no timer starts a program that is gone)
+  2. $BIN integrate disable       (if the Proxmox integration is on: it removes the
+     pbo storage and the hook line from $VZDUMP_CONF; a vzdump.conf naming a
+     missing hook fails every backup on this node)
+  3. rm -r $LIBDIR $SHAREDIR $BIN $unit_files
+     rm -r $UNITDIR/pbo*.service.d $UNITDIR/pbo*.timer.d   (pbo's schedule drop-ins)
+     rm $PLUGIN_FILE (then: systemctl reload-or-restart ${PVE_DAEMONS[*]})
+     rm $MANDIR/man8/pbo.8.gz $MANDIR/man5/pbo.conf.5.gz $COMPDIR/pbo $LOGROTATE_FILE
+     rm ${BIN%/*}/lxc-offsite   (if an older install left it)
+     systemctl daemon-reload
+  4. On a single node: rm $TEMPLATE_DIR/pbo-*.hbs (in a cluster
+     pmxcfs shares them with every node: leave them while another node runs pbo)
+  Kept: $CFGDIR (the config and the DR key: losing it loses the backups) and pbo's
+  cache, state and log directories; remove them yourself when you are sure.
 EOF
 }
 
@@ -822,7 +877,7 @@ main() {
     inst_deps
     inst_restic_check
     inst_program
-    if [[ "$ROLE" == janitor ]]; then inst_janitor_units; inst_post_install; exit 0; fi
+    if [[ "$ROLE" == janitor ]]; then inst_janitor_units; inst_post_install; inst_uninstall_hint; exit 0; fi
     inst_web_remove
     inst_host_units
     inst_integration

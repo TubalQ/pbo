@@ -88,7 +88,7 @@ _report_cluster() {
 }
 
 # The optional tools the report lists, and what each is for.
-readonly REPORT_TOOLS='setfacl getfacl setpriv findmnt fusermount3 fusermount systemd-run zfs zpool pvesh pct qm vzdump rclone perl curl zstd jq'
+readonly REPORT_TOOLS='setfacl getfacl setpriv findmnt fusermount3 fusermount systemd-run zfs zpool pvesh pct qm vzdump rclone perl curl jq'
 
 # rdo_doctor_report: the report, as text (key: value) or with --json as
 # {status, ok, report:{...}}.

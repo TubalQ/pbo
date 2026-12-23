@@ -12,10 +12,14 @@
 # /srv/pbo-sftp and gets sftp only (internal-sftp), as on a Storage Box: its
 # directory is pbo/, and repo paths are relative. DIR gets the client key,
 # a known_hosts line with the server's host key and DIR/env (the settings the
-# test reads), owned by the user that ran sudo.
+# test reads), owned by the user that ran sudo. setup refuses outside GitHub
+# Actions or a container unless PBO_IT_THROWAWAY=1 says the machine is a
+# throwaway one: nothing removes what it made (stop only ends the sshd).
 set -euo pipefail
 cmd="${1:-}" dir="${2:-}" user="${3:-pbosftp}" port="${PBO_IT_SFTP_PORT:-2222}"
 [[ ( "$cmd" == setup || "$cmd" == stop ) && -n "$dir" ]] || { echo "usage: $0 setup|stop DIR [USER]" >&2; exit 64; }
+[[ "$cmd" != setup || -n "${GITHUB_ACTIONS:-}" || -f /.dockerenv || -f /run/.containerenv || -n "${container:-}" || "${PBO_IT_THROWAWAY:-0}" == 1 ]] \
+    || { echo "$0: refusing to change this machine outside CI or a container (set PBO_IT_THROWAWAY=1 on a throwaway machine)" >&2; exit 64; }
 (( EUID == 0 )) || { echo "$0: run as root (sudo), on a throwaway machine" >&2; exit 64; }
 etc=/etc/ssh/pbo-sftp chroot=/srv/pbo-sftp
 if [[ "$cmd" == stop ]]; then

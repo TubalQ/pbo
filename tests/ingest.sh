@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export PBO_TESTING=1   # the test hooks count (lib/config_schema.sh CS_TEST_HOOKS)
 export PBO_NO_NOTIFY=1   # tests must never reach a real ntfy server
 # tests/ingest.sh: archives that PVE backup jobs write to the pbo storage
 # (lib/ingest.sh, lib/vzdump-hook; ADR 0006 Phase 2). Two REAL local restic
@@ -20,7 +21,7 @@ ROOT="$PWD"; BIN=./pbo
 pass=0; fail=0
 ok()  { printf '  \033[32mPASS\033[0m %s\n' "$1"; pass=$((pass+1)); }
 bad() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; fail=$((fail+1)); }
-command -v restic >/dev/null 2>&1 || { echo "restic not installed, skipping ingest tests"; exit 0; }
+command -v restic >/dev/null 2>&1 || { echo "restic not installed, skipping ingest tests"; exit 77; }
 
 printf 'pbo: ingest and vzdump hook tests\n'
 RUN="$ROOT/run/ingest"; rm -rf "$RUN"
@@ -134,6 +135,15 @@ $BIN ingest --vmid 8101 --archive "$DUMP/../../../elsewhere/${a2##*/}" >/dev/nul
 [[ $rc == 65 ]] && ok "C: ../ out of the spool is refused" || bad "C: dotdot rc=$rc"
 $BIN ingest --vmid 8102 --archive "$a2" >/dev/null 2>&1; rc=$?
 [[ $rc == 65 && -f "$a2" ]] && ok "C: an archive of another vmid is refused" || bad "C: vmid mismatch rc=$rc"
+# the spool on the cache's filesystem through another mount (a bind mount:
+# st_dev and stat's %m match, yet rename(2) gives EXDEV and mv copies the
+# whole archive): a warning, and the ingest goes on as it did before the mount
+# check, so the spool of such an install never fills (the mount is a test hook)
+cbm="$DUMP/vzdump-lxc-8101-2026_01_01-00_00_02.tar"; cp "$a2" "$cbm"
+PBO_TEST_MOUNT_OF="$DUMP=$RUN/bind" $BIN ingest --vmid 8101 --archive "$cbm" >/dev/null 2>"$RUN/c.err"; rc=$?
+[[ $rc == 0 && ! -e "$cbm" && "$(snaps "$RUN/repo-cache" 8101 2026_01_01-00_00_02 | jq length)" == 1 ]] \
+    && grep -q 'WARN.*the same filesystem through another mount.*copied, not renamed' "$RUN/c.err" \
+    && ok "C: a spool on another mount of the cache's filesystem (no rename there): a warning, the archive is still ingested" || bad "C: bind mount rc=$rc $(tail -2 "$RUN/c.err")"
 cp "$a2" "$DUMP/vzdump-lxc-8101-2026_01_01-00_00_01.tar.zst"
 $BIN ingest --vmid 8101 --archive "$DUMP/vzdump-lxc-8101-2026_01_01-00_00_01.tar.zst" >/dev/null 2>&1; rc=$?
 [[ $rc == 65 ]] && ok "C: a compressed archive is refused" || bad "C: zst rc=$rc"

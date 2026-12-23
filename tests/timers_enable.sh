@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export PBO_TESTING=1   # the test hooks count (lib/config_schema.sh CS_TEST_HOOKS)
 export PBO_NO_NOTIFY=1   # tests must never reach a real ntfy server
 # tests/timers_enable.sh: `pbo timers enable|disable <set>` (0.7, lib/timers.sh).
 # The sets (default, all, short names, unit names; 64 for anything else), the
@@ -28,7 +29,7 @@ pass=0; fail=0
 ok()   { printf '  \033[32mPASS\033[0m %s\n' "$1"; pass=$((pass+1)); }
 bad()  { printf '  \033[31mFAIL\033[0m %s\n' "$1"; fail=$((fail+1)); }
 skip() { printf '  SKIP %s\n' "$1"; }
-command -v jq >/dev/null 2>&1 || { echo "jq not installed, skipping timers enable tests"; exit 0; }
+command -v jq >/dev/null 2>&1 || { echo "jq not installed, skipping timers enable tests"; exit 77; }
 
 printf 'pbo: timers enable/disable tests\n'
 RUN="$ROOT/run-timers-enable"; rm -rf "$RUN"
@@ -120,7 +121,7 @@ done
 [[ -z "$res" ]] && ok "64 for no set, an unknown name, 'enable all', a janitor timer on a host, a unit that is no pbo timer; no systemctl call changes anything" \
     || bad "refused sets: $res"
 P timers enable bogus
-grep -q "unknown timer 'bogus' (default, or one or more of backup, prune, verify, test-restore, catalog, janitor" "$RUN/err" \
+grep -q "unknown timer 'bogus' (default, or one or more of backup, prune, verify, test-restore, host-backup, catalog, janitor" "$RUN/err" \
     && ok "an unknown name: the message names the sets and the short names" || bad "unknown msg: $(cat "$RUN/err")"
 P timers enable all
 grep -q 'pbo-test-restore.timer boots a copy of a guest, so it is enabled only by its name' "$RUN/err" \

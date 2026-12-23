@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export PBO_TESTING=1   # the test hooks count (lib/config_schema.sh CS_TEST_HOOKS)
 export PBO_NO_NOTIFY=1
 # tests/config.sh: the config schema (lib/config_schema.sh) and `pbo config`
 # (lib/config.sh), ADR 0009 / 0.6 M1 and M3. The schema must describe exactly
@@ -46,7 +47,7 @@ out="$(S '
     for k in "${CS_ORDER[@]}"; do
         [[ "$seen" == *" $k "* ]] && echo "duplicate $k"; seen+="$k "
         case "${CS_TYPE[$k]}" in
-            bool|duration|path|dir|string|list|vmids|vmids-csv|url|name|command|version|calendar|timespan) ;;
+            bool|duration|path|dir|string|list|vmids|vmids-csv|url|name|command|version|calendar|timespan|clock) ;;
             int:*) [[ "${CS_TYPE[$k]}" =~ ^int:[0-9]*:[0-9]*$ ]] || echo "bad int type $k" ;;
             decimal:*) [[ "${CS_TYPE[$k]}" =~ ^decimal:[0-9]*:[0-9]*$ ]] || echo "bad decimal type $k" ;;
             enum:*) [[ "${CS_TYPE[$k]}" =~ ^enum:[A-Za-z0-9_,-]+$ ]] || echo "bad enum $k" ;;
@@ -173,8 +174,8 @@ allow=' AUDIT_FILE AUDIT_RO_OVERRIDE AUDIT_RW_OVERRIDE AUDIT_T0 BASH C_0 C_G C_R
     PBO_CFG_LENIENT PBO_SUBCOMMAND PBO_CONFIG_LOCAL PBO_PERMS_FIXED PBO_PERMS_FIX_REPORT PBO_SCHED_FIXED PBO_SCHED_FIX_REPORT
     PBO_CONFIG_EXPLICIT PBO_CONFIG_LOADED PBO_CONFIG_SCHEMA PBO_CONFIG_SHARED_LOADED PBO_ERROR_LOGGED
     PBO_JOB_ID PBO_JSON_FD PBO_JSON_MARK
-    RESTIC_LOCK_MSG RESTORE_ISOLATE RESTORE_KEEP_NET
-    RESTORE_RESTRICTED RESTORE_START RX_TAR SCHED_LOCK_HELD SELF_DIR STAGE_LOCK_FD STOREID SUDO_USER TARGET
+    RESTIC_LOCK_MSG RESTORE_ISOLATE RESTORE_KEEP_NET RS_WARN_TEXT RS_WINDOW_END
+    RESTORE_RESTRICTED RESTORE_START RX_TAR SCRATCH_RM SCHED_LOCK_HELD SELF_DIR STAGE_LOCK_FD STOREID SUDO_USER TARGET
     TR_ALLOW_LINKDOWN_NET TR_RESPOND_HOW TR_RESTRICTED TR_TRIGGER VERSION VMID_LOCK_HELD
     CFGW_CREATED CFGW_TMP CFG_LOCK_FD CFG_LOCK_HELD PBO_MOUNT_UNIT
     BASHPID CACHE_LOCK_FD CACHE_LOCK_MODE CATALOG_LOCK_FD INTEG_LOCK_FD CFGW_ERR PBO_START_US PBO_START_ID
@@ -184,20 +185,27 @@ allow=' AUDIT_FILE AUDIT_RO_OVERRIDE AUDIT_RW_OVERRIDE AUDIT_T0 BASH C_0 C_G C_R
     HOME INTEG_GUI INTEG_GUI_JSON INTEG_JOB_JSON INTEG_MODE INTEG_RETRY INTEG_STAMP TM_RETRY TM_SYNC
     INIT_CMD_WHAT INIT_DR_KEY_IN INIT_FAIL_WHAT INIT_INTERACTIVE INIT_LOCK_FD INIT_PLAN INIT_PLAN_ASKS INIT_STEP
     INIT_PLAN_PENDING INIT_PLAN_PENDING_SAID RIP_OFFSITE_PENDING
-    RIP_KEY CM_INIT_PLANNED EX_CONFIG '
+    RIP_KEY CM_INIT_PLANNED EX_CONFIG JOBS_DIR PBO_ALERT_FIRST_ERROR PBO_ALERT_ONCE PBO_SIGNAL '
 out="$(S '
     allow="$1"
     for k in $(grep -ohE "\\\$\\{[A-Z][A-Z0-9_]*:[-=]" pbo lib/*.sh lib/vzdump-hook | sed -E "s/^\\\$\\{//; s/:.\$//" | sort -u); do
         _cs_has "$k" && continue
-        _cs_env_switch "$k" && continue
+        { _cs_env_switch "$k" || _cs_test_hook "$k"; } && continue
         [[ "$allow" == *[[:space:]]"$k"[[:space:]]* || "$k" == PBO_IT_* || "$k" == MOCK_* || "$k" == PBO_AUDIT_* ]] && continue
         printf "%s " "$k"
     done' "$allow")"
 [[ -z "$out" ]] && ok "every config key the code reads is in the schema (or a known non-config variable)" || bad "keys missing from the schema: $out"
-# the env switch list does not rot: each one is read by the code, none is a schema key
-out="$(S 'for k in $CS_ENV_SWITCHES; do _cs_has "$k" && printf "%s(schema) " "$k"
-        grep -qE "\\\$\\{$k:-" pbo lib/*.sh lib/vzdump-hook || printf "%s(unread) " "$k"; done')"
-[[ -z "$out" ]] && ok "CS_ENV_SWITCHES: every switch is read by the code and is no schema key" || bad "env switches: $out"
+# the env switch lists do not rot: each one is read by the code, none is a
+# schema key, and a name is an operational switch or a test hook, never both
+out="$(S 'for k in $CS_ENV_SWITCHES $CS_TEST_HOOKS; do _cs_has "$k" && printf "%s(schema) " "$k"
+        grep -qE "\\\$\\{$k:-" pbo lib/*.sh lib/vzdump-hook || printf "%s(unread) " "$k"; done
+        for k in $CS_TEST_HOOKS; do [[ " $CS_ENV_SWITCHES " == *" $k "* ]] && printf "%s(both) " "$k"; done; :')"
+[[ -z "$out" ]] && ok "CS_ENV_SWITCHES, CS_TEST_HOOKS: every name is read by the code, is no schema key and is in one list" || bad "env switches: $out"
+# the hooks that replace what pbo finds on a host or let a host-only check
+# pass are test hooks, not operational switches
+out="$(S 'for k in PBO_JANITOR_ALLOW_ROOT PBO_INTEGRATE_ALLOW_NONROOT PBO_RUNUSER_BIN PBO_TEST_CM_FREE PBO_TEST_CM_VZDUMP_PIDS PBO_TEST_CM_FSTYPE; do
+        [[ " $CS_TEST_HOOKS " == *" $k "* ]] || printf "%s " "$k"; done; :')"
+[[ -z "$out" ]] && ok "the janitor, integrate and cache-move test hooks are in CS_TEST_HOOKS, apart from the operational switches" || bad "not listed as test hooks: $out"
 
 # keys the tests put in config files are in the schema too (a test hook is flagged internal)
 out="$(S '
@@ -228,7 +236,9 @@ out="$(S '
         # tests/complete.sh (0.7.4): bash'"'"'s completion variables
         case "$k" in COMP_LINE|COMP_POINT) continue ;; esac
         case "$k" in PBO_CONFIG|PBO_CONFIG_LOADED|PBO_CONFIG_SHARED_LOADED) continue ;; esac   # set by load_config, not keys
-        _cs_env_switch "$k" && continue
+        # tests/alarms.sh: the alert state of one run (lib/common.sh), not keys
+        case "$k" in PBO_ALERT_ONCE|PBO_ALERT_SKIP|PBO_ALERT_FIRST_ERROR) continue ;; esac
+        { _cs_env_switch "$k" || _cs_test_hook "$k"; } && continue
         _cs_has "$k" || printf "%s " "$k"
     done')"
 [[ -z "$out" ]] && ok "keys in the test configs are schema keys" || bad "test config keys not in the schema: $out"
@@ -244,9 +254,9 @@ out="$(S 'for k in NTFY_TOKEN NTFY_TOPIC NTFY_URL RESTIC_SFTP_COMMAND; do _cs_fl
 # the old name rule for secrets: a schema key named like one must carry the flag.
 # A key of type name holds the name of another key (NTFY_CREDS_TOPIC_KEY: which
 # key of NTFY_CREDS_FILE has the topic), never a value: no secret to hide
-out="$(env -i PATH="$PATH" bash -c 'source lib/common.sh; source lib/config_schema.sh; source lib/config.sh 2>/dev/null; _cs_load
+out="$(env -i PATH="$PATH" bash -c 'source lib/config_schema.sh; _cs_load
     for k in "${CS_ORDER[@]}"; do [[ "${CS_TYPE[$k]}" == name ]] && continue
-        _config_secret_name "$k" && ! _cs_flag "$k" secret >/dev/null && printf "%s " "$k"; done; :')"
+        [[ "$k" =~ (TOKEN|PASSWORD|SECRET|PASS|KEY|ACCESS|CREDENTIAL|CREDS|COMMAND|TOPIC)$ ]] && ! _cs_flag "$k" secret >/dev/null && printf "%s " "$k"; done; :')"
 [[ -z "$out" ]] && ok "every key named like a secret (TOKEN, PASSWORD, COMMAND, TOPIC, ...) is flagged secret" || bad "unflagged secret-like names: $out"
 
 # --- validation ----------------------------------------------------------------------------------
@@ -307,6 +317,15 @@ $BIN config template > "$RUN/t1" 2>"$RUN/err"; rc=$?
 printf 'CACHE_DIR=%s/c2\nSTATE_DIR=%s/s2\nLOG_DIR=%s/log\nLOCK_DIR=%s/lock\nNOTIFY_LEVEL=all\n' "$RUN" "$RUN" "$RUN" "$RUN" > "$RUN/other.cfg"; chmod 600 "$RUN/other.cfg"
 PBO_CONFIG="$RUN/other.cfg" RESTIC_PASSWORD_FILE=/x KEEP_LOCAL=9 $BIN config template > "$RUN/t2" 2>/dev/null || true
 [[ $rc == 0 ]] && cmp -s "$RUN/t1" "$RUN/t2" && ok "config template is deterministic (independent of the config and environment)" || bad "template not deterministic (rc=$rc): $(diff "$RUN/t1" "$RUN/t2" | head -5)"
+# the test hooks (CS_TEST_HOOKS) count only with PBO_TESTING=1: without it pbo
+# drops them and says so on stderr; with it the hook works (PBO_TEST_CONFIG_LOG:
+# the reader's log of each config it loads)
+rm -f "$RUN/hook.log"
+out="$(env -u PBO_TESTING PBO_TEST_CONFIG_LOG="$RUN/hook.log" PBO_TEST_CM_FREE=1 PBO_CONFIG="$RUN/other.cfg" $BIN config get NOTIFY_LEVEL 2>&1 >/dev/null)"; rc=$?
+[[ $rc == 0 && ! -e "$RUN/hook.log" && "$out" == *"ignored the test hooks PBO_TEST_CONFIG_LOG PBO_TEST_CM_FREE: pbo honours them only with PBO_TESTING=1"* ]] \
+    && ok "without PBO_TESTING=1 the test hooks are ignored, with a warning naming them" || bad "test hooks honoured without PBO_TESTING: rc=$rc log=$(ls "$RUN/hook.log" 2>&1) $out"
+out="$(PBO_TESTING=1 PBO_TEST_CONFIG_LOG="$RUN/hook.log" PBO_CONFIG="$RUN/other.cfg" $BIN config get NOTIFY_LEVEL 2>&1 >/dev/null)"; rc=$?
+[[ $rc == 0 && -s "$RUN/hook.log" && "$out" != *"test hooks"* ]] && ok "with PBO_TESTING=1 a test hook works, silently" || bad "PBO_TESTING=1: rc=$rc $out"
 if cmp -s "$RUN/t1" etc/config.example; then ok "etc/config.example is the output of 'pbo config template'"
 else bad "etc/config.example is stale, regenerate it with: ./pbo config template > etc/config.example
 $(diff etc/config.example "$RUN/t1" | head -20)"; fi
@@ -543,6 +562,13 @@ out="$(cc)"; grep -qx "environment switch(es) in $RUN/cc.conf: PBO_NO_NOTIFY PBO
 printf 'PBO_NO_NOTIFY=1\nPBO_REPO=cache\nKEEP_OFSITE_DAILY=3\n' > "$RUN/cc.conf"
 out="$(cc)"; grep -qx "unknown config key(s) in $RUN/cc.conf: KEEP_OFSITE_DAILY (typo? pbo ignores them)" <<<"$out" && grep -qx 'W=1' <<<"$out" \
     && ok "config check: a typo next to environment switches is still flagged, alone" || bad "check env switches + typo: $out"
+# a test hook set in the file is named as a test hook, never as an environment
+# switch to set in pbo's environment (the gate drops it there without PBO_TESTING=1)
+printf 'PBO_TEST_CM_FREE=999999\nPBO_REPO=cache\n' > "$RUN/cc.conf"
+out="$(cc)"; grep -qx "test hook(s) in $RUN/cc.conf: PBO_TEST_CM_FREE (not config keys; pbo ignores them, and in the environment without PBO_TESTING=1)" <<<"$out" \
+    && grep -qx "environment switch(es) in $RUN/cc.conf: PBO_REPO (pbo 0.6 ignores them in the config: set them in pbo's environment)" <<<"$out" \
+    && ! grep -q 'unknown config key' <<<"$out" && grep -qx 'W=1' <<<"$out" \
+    && ok "config check: a test hook in the file is named as a test hook, apart from the environment switches" || bad "check test hook: $out"
 printf 'VZDUMP_STOP_VMIDS="101 102"\n' > "$RUN/cc.conf"
 out="$(cc VZDUMP_STOP_VMIDS='101 102')"; grep -q "VZDUMP_STOP_VMIDS='101 102' is not a comma-separated list of vmids: pbo splits it on commas only" <<<"$out" \
     && ok "config check: a space-separated VZDUMP_STOP_VMIDS is named with what pbo does" || bad "check stop vmids: $out"
@@ -554,7 +580,7 @@ out="$(cc VZDUMP_STOP_VMIDS='101 102')"; grep -q "VZDUMP_STOP_VMIDS='101 102' is
 printf 'KEEP_OFFSITE_DAILY=14\n' > "$RUN/w-shared.cfg"; chmod 600 "$RUN/w-shared.cfg"; rm -f "$RUN/w-local.cfg"
 out="$(env -i PATH="$PATH" SHARED="$RUN/w-shared.cfg" LOCAL="$RUN/w-local.cfg" CACHE_DIR="$RUN/cache" STATE_DIR="$RUN/state" LOG_DIR="$RUN/log" LOCK_DIR="$RUN/lock" \
     bash -c 'set -u; SELF_DIR="$PWD"
-    source lib/common.sh; source lib/config_parse.sh; source lib/menu.sh; source lib/integrate.sh
+    source lib/common.sh; source lib/config_parse.sh; source lib/menu.sh; source lib/config.sh; source lib/integrate.sh
     _cfg_config_files() { _CFG_FPATH=("$SHARED" "$LOCAL"); _CFG_FORIGIN=(shared local); }
     _integration_mode() { printf standalone; }
     load_config

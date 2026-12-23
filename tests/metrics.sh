@@ -17,7 +17,7 @@ ROOT="$PWD"; BIN=./pbo
 pass=0; fail=0
 ok()  { printf '  \033[32mPASS\033[0m %s\n' "$1"; pass=$((pass+1)); }
 bad() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; fail=$((fail+1)); }
-command -v restic >/dev/null 2>&1 || { echo "restic not installed, skipping metrics tests"; exit 0; }
+command -v restic >/dev/null 2>&1 || { echo "restic not installed, skipping metrics tests"; exit 77; }
 printf 'pbo: metrics + audit tests\n'
 RUN="$ROOT/run-metrics"; rm -rf "$RUN"; mkdir -p "$RUN"/{cache,state,log,lock,conf,bin}
 export MOCK_CONF_DIR="$RUN/conf" MOCK_LOG="$RUN/calls"; : > "$MOCK_LOG"
@@ -91,9 +91,36 @@ RESTIC_PASSWORD_FILE="$RUN/pass" RESTIC_CACHE_DIR="$RUN/rcache" restic -r "$RUN/
 out="$($BIN metrics --no-write 2>/dev/null)"
 grep -q '^pbo_injected' <<<"$out" && bad "tag injected a metric line" || ok "hostile type= tag can't inject metric lines"
 grep -q 'type="unknown"' <<<"$out" && ok "unknown type label normalised" || bad "type normalisation"
-# janitor logrotate drops privileges
-sed -e "s/create 0600 root root/create 0600 restic restic/" -e '/{$/a\    su restic restic' etc/logrotate.d/pbo > "$RUN/lr"
-[[ "$(grep -c '^    su restic restic$' "$RUN/lr")" == 2 ]] && ok "janitor logrotate stanzas get su <user>" || bad "logrotate su: $(cat "$RUN/lr")"
+# janitor logrotate drops privileges: what install.sh --janitor writes, through
+# its own function (inst_logrotate, in test mode into the run directory), and
+# what pbo writes on a packaged janitor (the same lib/logrotate.sh)
+lrf="$RUN/lr/pbo"
+out="$(PBO_INSTALL_TEST=1 PBO_INSTALL_CFGDIR="$RUN/inst-etc" PBO_INSTALL_LOGROTATE="$lrf" \
+       bash -c 'set -Eeuo pipefail; source ./install.sh; ROLE=janitor JUSER=backupuser; inst_logrotate' 2>&1)" || bad "inst_logrotate: $out"
+blocks="$(grep -c '{[[:space:]]*$' etc/logrotate.d/pbo)"
+[[ "$blocks" -ge 2 && "$(grep -c '^    su backupuser backupuser$' "$lrf")" == "$blocks" \
+   && "$(grep -cE '^[[:space:]]*create 0600 backupuser backupuser$' "$lrf")" == "$(grep -cE '^[[:space:]]*create ' etc/logrotate.d/pbo)" \
+   && "$(stat -c %a "$lrf")" == 644 ]] && ! grep -q 'root root' "$lrf" \
+    && ok "install.sh --janitor (inst_logrotate): every logrotate block rotates as the janitor user and creates the logs for it" || bad "logrotate su: $(cat "$lrf")"
+cp "$lrf" "$RUN/lr/before"
+# idempotency on the converted file itself (what doctor --fix meets on every
+# postinst): inst_logrotate starts again from the shipped file, so its rerun
+# cannot show a second su line; lib/logrotate.sh on its own output must
+st="$(bash -c 'source lib/logrotate.sh; _logrotate_janitor_fix "$1" backupuser' _ "$lrf" 2>&1)"
+[[ "$st" == unchanged ]] && cmp -s "$lrf" "$RUN/lr/before" && [[ "$(grep -cE '^[[:space:]]*su ' "$lrf")" == "$blocks" ]] \
+    && ok "a converted file passed again: unchanged, still one su line per block" || bad "logrotate second pass: $st $(diff "$RUN/lr/before" "$lrf")"
+# a file converted for another user, then for backupuser (JANITOR_USER
+# changed): the old su line is replaced, not kept beside the new one
+bash -c 'source lib/logrotate.sh; _logrotate_janitor_fix "$1" olduser' _ "$lrf" >/dev/null 2>&1
+st="$(bash -c 'source lib/logrotate.sh; _logrotate_janitor_fix "$1" backupuser' _ "$lrf" 2>&1)"
+[[ "$st" == changed && "$(grep -cE '^[[:space:]]*su ' "$lrf")" == "$blocks" && "$(grep -c '^    su backupuser backupuser$' "$lrf")" == "$blocks" ]] && ! grep -q olduser "$lrf" \
+    && ok "a file converted for another user, then for backupuser: exactly one su line per block, the new user's" || bad "logrotate user change: $st $(cat "$lrf")"
+PBO_INSTALL_TEST=1 PBO_INSTALL_CFGDIR="$RUN/inst-etc" PBO_INSTALL_LOGROTATE="$lrf" \
+    bash -c 'set -Eeuo pipefail; source ./install.sh; ROLE=janitor JUSER=backupuser; inst_logrotate' >/dev/null 2>&1
+cmp -s "$lrf" "$RUN/lr/before" && ok "inst_logrotate again (a reinstall): the same file as the first install" || bad "logrotate reinstall: $(diff "$RUN/lr/before" "$lrf")"
+out="$(PBO_INSTALL_TEST=1 PBO_INSTALL_CFGDIR="$RUN/inst-etc" PBO_INSTALL_LOGROTATE="$lrf" \
+       bash -c 'set -Eeuo pipefail; source ./install.sh; ROLE=host; inst_logrotate' 2>&1)"
+cmp -s "$lrf" etc/logrotate.d/pbo && ok "inst_logrotate on a host: the file as shipped (root)" || bad "host logrotate: $(diff etc/logrotate.d/pbo "$lrf")"
 
 rm -rf "$RUN"
 printf '%s passed, %s failed\n' "$pass" "$fail"

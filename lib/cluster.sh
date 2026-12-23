@@ -137,6 +137,31 @@ _backup_set_unowned() {
     return 0
 }
 
+# _backup_set_uncovered → the guests on THIS node that no backup covers, in
+# numeric order: not in _backup_set_all (an explicit BACKUP_ORDER that does
+# not list them), not tagged pbo-skip (that is the operator's choice) and,
+# with the integration on, not owned by a PVE backup job. A listed guest that
+# no PVE job owns in integrated mode is _backup_set_unowned's (reported on its
+# own), so with BACKUP_ORDER=auto this is always empty. Throwaway copies of a restore test (tagged
+# pbo-throwaway) are not guests to back up. doctor warns about them, `pbo
+# guests` lists them as "not covered", run-schedule logs them.
+_backup_set_uncovered() {
+    local id cluster_ids
+    local -A inset=()
+    while read -r id; do [[ -n "$id" ]] && inset[$id]=1; done < <(_backup_set_all)
+    _integration_standalone || _pve_jobs_load
+    cluster_ids="$(_cluster_local_vmids)"
+    [[ -n "$cluster_ids" ]] || cluster_ids="$(_all_local_vmids)"
+    while read -r id; do
+        [[ "$id" =~ ^[0-9]+$ && -z "${inset[$id]:-}" ]] || continue
+        _guest_skipped "$id" && continue
+        _guest_has_tag "$id" pbo-throwaway && continue
+        if ! _integration_standalone && [[ -n "$(_pve_owner_job "$id")" ]]; then continue; fi
+        printf '%s\n' "$id"
+    done < <(printf '%s\n' "$cluster_ids" | sort -nu)
+    return 0
+}
+
 # _backup_set_all → the ordered vmids to back up on THIS node (one per line).
 #   BACKUP_ORDER=auto | empty  → all local guests (auto-discovered, numeric order)
 #   BACKUP_ORDER=<csv>         → the listed vmids that live here, in the given order
@@ -165,6 +190,18 @@ _backup_set_all() {
 # restrict prune to a single node.
 _is_prune_owner() {
     [[ -z "${PRUNE_OWNER:-}" || "${PRUNE_OWNER}" == "$(_local_node)" ]]
+}
+
+# _prune_owner_known → PRUNE_OWNER is empty, this node, or a node of pmxcfs'
+# member list. A name no node has (a typo, a renamed node) makes every node's
+# `prune --if-owner` skip: retention stops on all of them, so cmd_prune fails
+# on it and doctor warns. Without a readable member list nothing can be told
+# apart: taken as known.
+_prune_owner_known() {
+    [[ -z "${PRUNE_OWNER:-}" || "$PRUNE_OWNER" == "$(_local_node)" ]] && return 0
+    local names; names="$(_cluster_node_names)"
+    [[ -n "$names" ]] || return 0
+    grep -qxF -- "$PRUNE_OWNER" <<<"$names"
 }
 
 # _default_storage <type> → first ACTIVE storage that can hold this guest type's

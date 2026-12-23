@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export PBO_TESTING=1   # the test hooks count (lib/config_schema.sh CS_TEST_HOOKS)
 export PBO_NO_NOTIFY=1
 # tests/portability.sh: what differs between installations (ADR 0009,
 # "Portability"). RESTIC_ENV_FILE (read with the config grammar, exported to
@@ -31,7 +32,7 @@ pass=0; fail=0
 ok()   { printf '  \033[32mPASS\033[0m %s\n' "$1"; pass=$((pass+1)); }
 bad()  { printf '  \033[31mFAIL\033[0m %s\n' "$1"; fail=$((fail+1)); }
 skip() { printf '  SKIP %s\n' "$1"; }
-command -v jq >/dev/null 2>&1 || { echo "jq not installed, skipping portability tests"; exit 0; }
+command -v jq >/dev/null 2>&1 || { echo "jq not installed, skipping portability tests"; exit 77; }
 
 printf 'pbo: portability tests\n'
 RUN="$ROOT/run-portability"; rm -rf "$RUN"
@@ -293,6 +294,21 @@ out="$(PBO_INSTALL_TEST=1 PBO_INSTALL_LIBDIR="$LI/usr/local/lib/pbo" PBO_INSTALL
        PBO_INSTALL_UNITDIR="$LI/etc/systemd/system" PBO_INSTALL_CFGDIR="$RUN/layout-etc" PBO_INSTALL_SYSTEMCTL=true \
        bash -c 'set -Eeuo pipefail; source ./install.sh; JUSER=backup; inst_program_files; inst_integration_files; inst_host_units; inst_janitor_units' 2>&1)" \
     || bad "install.sh into the layout tree failed: $out"
+# the old name lxc-offsite: never installed (the .deb has none either, below);
+# a link an older install.sh made stays on an upgrade, and the libraries of
+# the removed engine layer go
+[[ ! -e "$LI/usr/local/sbin/lxc-offsite" && ! -L "$LI/usr/local/sbin/lxc-offsite" ]] \
+    && ok "install.sh: no lxc-offsite alias on a new install" || bad "install.sh made $(ls -l "$LI/usr/local/sbin/lxc-offsite")"
+lu="$RUN/layout-upgrade"; mkdir -p "$lu/usr/local/sbin" "$lu/usr/local/lib/pbo/lib"
+ln -s "$lu/usr/local/lib/pbo/pbo" "$lu/usr/local/sbin/lxc-offsite"
+: > "$lu/usr/local/lib/pbo/lib/list.sh"; : > "$lu/usr/local/lib/pbo/lib/prune.sh"; : > "$lu/usr/local/lib/pbo/lib/restore.sh"
+out="$(PBO_INSTALL_TEST=1 PBO_INSTALL_LIBDIR="$lu/usr/local/lib/pbo" PBO_INSTALL_BIN="$lu/usr/local/sbin/pbo" \
+       PBO_INSTALL_CFGDIR="$RUN/layout-etc" PBO_INSTALL_SYSTEMCTL=true \
+       bash -c 'set -Eeuo pipefail; source ./install.sh; inst_program_files' 2>&1)" || bad "install.sh over an old layout failed: $out"
+[[ "$(readlink "$lu/usr/local/sbin/lxc-offsite")" == "$lu/usr/local/lib/pbo/pbo" && -x "$lu/usr/local/sbin/lxc-offsite" ]] \
+    && ! ls "$lu"/usr/local/lib/pbo/lib/{list,prune,restore}.sh >/dev/null 2>&1 \
+    && ok "install.sh upgrade: an existing lxc-offsite link is left as it is (and still runs pbo); the old engine-layer libraries are removed" \
+    || bad "upgrade layout: $(ls -l "$lu/usr/local/sbin" "$lu/usr/local/lib/pbo/lib" 2>&1 | head -20)"
 deb_ok=0
 if command -v dpkg-deb >/dev/null 2>&1; then
     if packaging/build-deb.sh "$RUN/dist" > "$RUN/build-deb.log" 2>&1; then
@@ -303,6 +319,17 @@ if command -v dpkg-deb >/dev/null 2>&1; then
         ctl="$(dpkg-deb -f "$RUN"/dist/pbo_*_all.deb Depends)"
         [[ ", $ctl," == *", acl,"* && ", $ctl," == *", util-linux (>= 2.38),"* && "$ctl" == *"restic (>= 0.14.0)"* ]] \
             && ok "deb Depends: acl, util-linux (>= 2.38: an essential package needs a version), restic >= 0.14.0 (RESTIC_MIN's default)" || bad "Depends: $ctl"
+        # the logrotate file is no conffile: a janitor's doctor --fix (run by
+        # the postinst) rewrites it, and dpkg would stop every later upgrade
+        # that ships a new version at its conffile prompt (no terminal: the
+        # configure fails). The package ships a template, pbo _post-install
+        # writes /etc/logrotate.d/pbo from it, and purge removes it.
+        cf="$(dpkg-deb --ctrl-tarfile "$RUN"/dist/pbo_*_all.deb | tar -xO ./conffiles 2>/dev/null)"
+        pr="$(dpkg-deb --ctrl-tarfile "$RUN"/dist/pbo_*_all.deb | tar -xO ./postrm 2>/dev/null)"
+        [[ "$cf" != *logrotate* && ! -e "$LD/etc/logrotate.d/pbo" ]] && cmp -s "$LD/usr/share/pbo/logrotate" etc/logrotate.d/pbo \
+           && [[ "$(stat -c %a "$LD/usr/share/pbo/logrotate")" == 644 ]] && grep -qx '    rm -f /etc/logrotate.d/pbo' <<<"$pr" \
+            && ok "deb: the logrotate file is no conffile (a template in /usr/share/pbo, nothing in /etc/logrotate.d), and purge removes the one pbo wrote" \
+            || bad "deb logrotate: conffiles '$cf', $(ls -l "$LD/etc/logrotate.d" "$LD/usr/share/pbo" 2>&1 | tr '\n' ' ')"
         # the preinst guard (packaging/config-refused.tsv) of both packages,
         # its config paths moved below the run directory: this version's
         # refuses nothing (paths is read until 0.8), and this tree built as
@@ -459,6 +486,43 @@ else
         && ok "pbo-pve-storage's postinst triggered (PVE::Storage replaced): the plugin check only, never failing" || bad "ppostinst triggered: rc=$rc $(cat "$PI/pbo.calls") $out"
 fi
 
+# pbo-pve-storage's prerm: refuses while PVE uses the integration; a removal
+# that goes ahead stops pbo-mount.service (a running mount keeps a restic lock
+# on the cache repo) and disables pbo-catalog.timer (no wants link left), and
+# an upgrade touches neither. From the built package, else from build-deb.sh;
+# the PVE paths moved below the run directory, systemctl the mock.
+prd="$RUN/prerm"; mkdir -p "$prd/bin"
+if command -v dpkg-deb >/dev/null 2>&1 && compgen -G "$RUN/dist/pbo-pve-storage_*_all.deb" >/dev/null; then
+    dpkg-deb --ctrl-tarfile "$(compgen -G "$RUN/dist/pbo-pve-storage_*_all.deb" | head -1)" | tar -xO ./prerm > "$prd/prerm.orig"
+else
+    sed -n "/^cat > \"\$PROOT\/DEBIAN\/prerm\" <<'PR'\$/,/^PR\$/p" packaging/build-deb.sh | sed '1d;$d' > "$prd/prerm.orig"
+fi
+sed -e "s#/etc/pve/storage.cfg#$prd/storage.cfg#g; s#/etc/vzdump.conf#$prd/vzdump.conf#g" "$prd/prerm.orig" > "$prd/prerm"
+install -m 0755 tests/mocks/systemctl "$prd/bin/systemctl"
+left="$(grep -v '^[[:space:]]*#' "$prd/prerm" | sed "s#$prd#<run>#g" | grep -nE '(^|[^>[:alnum:]])/etc/' || true)"
+if [[ -n "$left" || ! -s "$prd/prerm" ]]; then
+    bad "pbo-pve-storage prerm: a host path is left after the rewrite, or no prerm: $left"
+else
+    prm() { : > "$prd/calls"; PATH="$prd/bin:$PATH" MOCK_LOG="$prd/calls" MOCK_SYSTEMCTL_DIR="$prd" sh "$prd/prerm" "$@" </dev/null >"$prd/out" 2>&1; }
+    : > "$prd/pbo-mount.service.active"; : > "$prd/pbo-catalog.timer.enabled"; rm -f "$prd/storage.cfg" "$prd/vzdump.conf"
+    prm upgrade 0.7.5; rc=$?
+    [[ $rc == 0 && ! -s "$prd/calls" && -e "$prd/pbo-mount.service.active" ]] \
+        && ok "pbo-pve-storage prerm upgrade: the mount and the catalogue timer are left as they are" || bad "prerm upgrade: rc=$rc $(cat "$prd/calls" "$prd/out")"
+    printf 'pbo: pbo\n\tpath /x\n' > "$prd/storage.cfg"
+    prm remove; rc=$?
+    [[ $rc != 0 && ! -s "$prd/calls" && -e "$prd/pbo-mount.service.active" ]] && grep -q 'still configured' "$prd/out" \
+        && ok "pbo-pve-storage prerm remove with a pbo storage: refused, nothing stopped" || bad "prerm guard: rc=$rc $(cat "$prd/calls" "$prd/out")"
+    rm -f "$prd/storage.cfg"
+    prm remove; rc=$?
+    [[ $rc == 0 && ! -e "$prd/pbo-mount.service.active" && ! -e "$prd/pbo-catalog.timer.enabled" ]] \
+       && grep -qx 'systemctl stop pbo-mount.service' "$prd/calls" && grep -q '^systemctl disable .*pbo-catalog.timer' "$prd/calls" \
+        && ok "pbo-pve-storage prerm remove: pbo-mount.service stopped, pbo-catalog.timer disabled" || bad "prerm remove: rc=$rc $(cat "$prd/calls" "$prd/out")"
+    : > "$prd/pbo-mount.service.active"
+    prm() { : > "$prd/calls"; PATH="$prd/bin:$PATH" MOCK_LOG="$prd/calls" MOCK_SYSTEMCTL_FAIL="stop disable" sh "$prd/prerm" "$@" </dev/null >"$prd/out" 2>&1; }
+    prm remove; rc=$?
+    [[ $rc == 0 ]] && ok "pbo-pve-storage prerm remove: a systemctl that fails never blocks the removal" || bad "prerm systemctl fail: rc=$rc $(cat "$prd/out")"
+fi
+
 # ============================================================================
 # RESTIC_MIN: doctor and install.sh
 # ============================================================================
@@ -561,18 +625,71 @@ touch -d '-5 minutes' "$SP/dump/vzdump-lxc-101-2026_01_15-05_00_00.tar"
 [[ -z "$(L "PVE_SPOOL_DIR=$SP; INGEST_PENDING_MIN=10; _ingest_pending_list")" \
    && "$(L "PVE_SPOOL_DIR=$SP; INGEST_PENDING_MIN=3; _ingest_pending_list")" == "$SP/dump/vzdump-lxc-101-2026_01_15-05_00_00.tar" ]] \
     && ok "INGEST_PENDING_MIN: ingest --pending leaves younger archives alone" || bad "pending: $(L "PVE_SPOOL_DIR=$SP; INGEST_PENDING_MIN=3; _ingest_pending_list")"
-printf 'tank/subvol-8001-disk-0 1000\n' > "$RUN/zfs-used"
-cat > "$RUN/bin/zpool" <<'EOF'
-#!/usr/bin/env bash
-echo "${MOCK_ZPOOL_FREE:-0}"
-EOF
-chmod 0755 "$RUN/bin/zpool"; install -m 0755 tests/mocks/zfs "$RUN/bin/zfs"
-PF() { MOCK_ZFS_USED="$RUN/zfs-used" MOCK_ZPOOL_FREE="$1" bash -c 'set -u; source lib/common.sh; source lib/config_schema.sh; source lib/preflight.sh
+install -m 0755 tests/mocks/zfs "$RUN/bin/zfs"; install -m 0755 tests/mocks/zpool "$RUN/bin/zpool"
+# the storage's dataset has <free> available (zfs get available, quota and reservation included)
+PF() { printf 'tank 9 available=%s\ntank/subvol-8001-disk-0 1000\n' "$1" > "$RUN/zfs-used"
+       MOCK_ZFS_USED="$RUN/zfs-used" bash -c 'set -u; source lib/common.sh; source lib/config_schema.sh; source lib/preflight.sh
        log_info() { :; }; log_error() { :; }; PREFLIGHT_POOL_FREE_PCT='"$2"'
        PF_BACKUP_VOLUMES=("tank|tank/subvol-8001-disk-0"); PF_NONZFS_VOLUMES=(); PF_CHECKS_JSON=""; PF_FAIL=0
        _pf_check_zfs_space; echo "$PF_FAIL"' 2>&1; }
 [[ "$(PF 1500 '')" == 0 && "$(PF 1499 '')" == 1 && "$(PF 1100 110)" == 0 && "$(PF 1099 110)" == 1 ]] \
     && ok "PREFLIGHT_POOL_FREE_PCT: 150 % by default, settable" || bad "pool pct: $(PF 1500 '') $(PF 1499 '') $(PF 1100 110) $(PF 1099 110)"
+
+# A zfspool storage whose pool is a dataset (PVE's default: local-zfs, pool
+# rpool/data). zpool takes pool names only, so the space check reads the
+# dataset's own available space, and the dump estimate finds the volumes as
+# <pool>/<volume>, not <storeid>/<volume>. The mocks refuse a name the real
+# commands refuse.
+printf 'zfspool: local-zfs\n\tpool rpool/data\n\tcontent images,rootdir\n\ndir: local\n\tpath /var/lib/vz\n' > "$RUN/storage-zfs.cfg"
+printf '%s\n' 'arch: amd64' 'hostname: zds' 'rootfs: local-zfs:subvol-8301-disk-0,size=8G' \
+    'mp0: local-zfs:subvol-8301-disk-1,mp=/data,size=4G' 'mp1: local:8301/vm-8301-disk-2.raw,mp=/raw,size=2G' 'mp2: /srv/x,mp=/x' > "$RUN/conf/8301.conf"
+printf '%s\n' 'rpool 0 available=5000000' 'rpool/data 0 available=4000000' \
+    'rpool/data/subvol-8301-disk-0 1000 logicalreferenced=3000' 'rpool/data/subvol-8301-disk-1 500 logicalreferenced=2000' > "$RUN/zfs-rpool"
+ZD() { PVE_STORAGE_CFG="$RUN/storage-zfs.cfg" MOCK_ZFS_USED="$RUN/zfs-rpool" bash -c 'set -u; source lib/common.sh; source lib/config_schema.sh; source lib/guest.sh; source lib/preflight.sh
+       log_info() { :; }; log_error() { :; }; log_warn() { :; }; PF_CHECKS_JSON=""; PF_FAIL=0; PF_WARNINGS=(); PF_BINDMOUNTS=(); PF_EXCLUDED=()
+       PF_BACKUP_VOLUMES=(); PF_NONZFS_VOLUMES=(); CACHE_DIR='"$RUN/cache"'; '"$1" 2>&1; }
+out="$(ZD '_pf_parse_volumes 8301; printf "%s\n" "${PF_BACKUP_VOLUMES[@]}"; _pf_check_zfs_space; echo "fail=$PF_FAIL"; echo "$PF_CHECKS_JSON"')"
+grep -qx 'rpool/data|rpool/data/subvol-8301-disk-0' <<<"$out" && grep -qx 'fail=0' <<<"$out" && grep -q '"zfs_space","ok":true,"detail":"rpool/data: free=' <<<"$out" \
+    && ok "preflight: a storage with pool rpool/data passes the ZFS space check (the dataset's available space, no zpool call)" || bad "rpool/data: $out"
+! zpool list -Hpo free rpool/data >/dev/null 2>&1 && ! MOCK_ZFS_USED="$RUN/zfs-rpool" zfs get -Hpo value available local-zfs/subvol-8301-disk-0 >/dev/null 2>&1 \
+    && ok "the zpool and zfs mocks refuse a dataset as a pool, and a storeid as a dataset" || bad "the mocks accept names the real commands refuse"
+out="$(ZD '_guest_bytes_r 8301; echo "$GB_EXACT $GB_ROUGH"; _guest_bytes 8301')"
+[[ "$out" == $'5000 2147483648\n2147488648' ]] \
+    && ok "_guest_bytes: ZFS volumes by <pool>/<volume> (logicalreferenced), the dir volume by size=, no bind mount" || bad "guest bytes: $out"
+# the cache space check (preflight cache_space): the ZFS part must fit, a
+# guess from size= only warns, PREFLIGHT_CACHE_FREE_PCT=0 turns it off
+mkdir -p "$RUN/cache"
+out="$(ZD '_pf_check_cache_space 8301; echo "fail=$PF_FAIL"; echo "$PF_CHECKS_JSON"')"
+grep -qx 'fail=0' <<<"$out" && grep -q '"cache_space","ok":true' <<<"$out" && ok "preflight cache_space: a dump that fits passes" || bad "cache space fits: $out"
+# (the run directory's own filesystem may compress: it answers as ext4 here)
+sed -i 's/logicalreferenced=3000/logicalreferenced=9999999999999999/' "$RUN/zfs-rpool"
+out="$(ZD 'stat() { if [[ "$1" == -f ]]; then echo ext2/ext3; else command stat "$@"; fi; }; _pf_check_cache_space 8301; echo "fail=$PF_FAIL"; echo "$PF_CHECKS_JSON"')"
+grep -qx 'fail=1' <<<"$out" && grep -q '"cache_space","ok":false,"detail":"the uncompressed dump of vmid 8301 needs about' <<<"$out" \
+    && ok "preflight cache_space: FAIL when the dump ZFS measures does not fit in CACHE_DIR" || bad "cache space full: $out"
+out="$(ZD 'PREFLIGHT_CACHE_FREE_PCT=0; _pf_check_cache_space 8301; echo "fail=$PF_FAIL"; echo "[$PF_CHECKS_JSON]"')"
+[[ "$out" == $'fail=0\n[]' ]] && ok "preflight cache_space: PREFLIGHT_CACHE_FREE_PCT=0 checks nothing" || bad "cache space off: $out"
+sed -i 's/logicalreferenced=9999999999999999/logicalreferenced=3000/; s/^rpool\/data\/subvol-8301-disk-1 .*//' "$RUN/zfs-rpool"
+sed -i 's/subvol-8301-disk-1,mp=\/data,size=4G/subvol-8301-disk-1,mp=\/data,size=9000T/' "$RUN/conf/8301.conf"
+out="$(ZD '_pf_check_cache_space 8301; echo "fail=$PF_FAIL"; printf "%s\n" "${PF_WARNINGS[@]}"')"
+grep -qx 'fail=0' <<<"$out" && grep -q 'the dump of vmid 8301 may not fit' <<<"$out" \
+    && ok "preflight cache_space: a size= guess that does not fit only warns" || bad "cache space guess: $out"
+# CACHE_DIR on a compressing filesystem: its free space is physical, the
+# estimate logical, so a shortfall only warns; compression off is a FAIL again.
+# stat -f and df --output=source answer as for a ZFS dataset rpool/cache.
+fsz='stat() { if [[ "$1" == -f ]]; then echo zfs; else command stat "$@"; fi; }
+     df() { if [[ "$1" == --output=source ]]; then printf "Filesystem\nrpool/cache\n"; else command df "$@"; fi; }; '
+sed -i 's/logicalreferenced=3000/logicalreferenced=9999999999999999/' "$RUN/zfs-rpool"
+printf '%s\n' 'rpool/cache 0 compression=lz4' >> "$RUN/zfs-rpool"
+out="$(ZD "$fsz"'_pf_check_cache_space 8301; echo "fail=$PF_FAIL"; printf "%s\n" "${PF_WARNINGS[@]}"')"
+grep -qx 'fail=0' <<<"$out" && grep -q 'the dump of vmid 8301 may not fit .*the filesystem compresses' <<<"$out" \
+    && ok "preflight cache_space: CACHE_DIR on a ZFS dataset with compression on only warns (physical free vs logical size)" || bad "cache space compressing: $out"
+sed -i 's/^rpool\/cache 0 compression=lz4$/rpool\/cache 0 compression=off/' "$RUN/zfs-rpool"
+out="$(ZD "$fsz"'_pf_check_cache_space 8301; echo "fail=$PF_FAIL"')"
+grep -qx 'fail=1' <<<"$out" && ok "preflight cache_space: ... and FAILs when that dataset has compression off" || bad "cache space compression off: $out"
+fsz='stat() { if [[ "$1" == -f ]]; then echo btrfs; else command stat "$@"; fi; }; '
+out="$(ZD "$fsz"'_pf_check_cache_space 8301; echo "fail=$PF_FAIL"')"
+grep -qx 'fail=0' <<<"$out" && ok "preflight cache_space: btrfs counts as compressing (a warning only)" || bad "cache space btrfs: $out"
+sed -i 's/logicalreferenced=9999999999999999/logicalreferenced=3000/' "$RUN/zfs-rpool"
 
 # ============================================================================
 # time zones: vzdump names are the node's local time; instants stay instants
@@ -582,7 +699,7 @@ if ! TZ=Asia/Kolkata date -d '2026-01-15 05:00:00' +%z 2>/dev/null | grep -q '+0
     skip "time zones: no tzdata for Asia/Kolkata"
 else
     # vzdump archive names: the ts is the name's text, in every zone
-    out=""; for z in "${ZONES[@]}"; do out+="$(TZ=$z bash -c 'source lib/prune.sh; _archive_ts vzdump-lxc-101-2026_01_15-05_00_00.tar') "; done
+    out=""; for z in "${ZONES[@]}"; do out+="$(TZ=$z bash -c 'source lib/restic.sh; _archive_ts vzdump-lxc-101-2026_01_15-05_00_00.tar') "; done
     [[ "$out" == "2026_01_15-05_00_00 2026_01_15-05_00_00 2026_01_15-05_00_00 " ]] && ok "TZ: _archive_ts takes the name's text as it is" || bad "archive ts: $out"
     # the storage plugin's ctime fallback: the name is the node's local time
     if command -v perl >/dev/null 2>&1 && perl -I tests/perl/lib -e 'require "./pve-plugin/PboPlugin.pm"' 2>/dev/null; then

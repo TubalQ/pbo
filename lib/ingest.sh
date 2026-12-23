@@ -36,9 +36,17 @@
 # Failures: when nothing reached a repo the archive goes back to the spool, so
 # `ingest --pending` retries it (and the PVE storage lists it as "not ingested").
 # When the cache has it but the copy to offsite failed, the loose archive is
-# dropped, the snapshot is recorded under STATE_DIR/ingest-copy/<vmid>_<ts>, and
-# `ingest --pending` copies exactly the recorded snapshots (never an unfiltered
-# copy: that would bring back snapshots offsite retention removed on purpose).
+# dropped, the snapshot is recorded under STATE_DIR/ingest-copy/<vmid>_<ts>
+# (_copy_pending_mark, lib/restic.sh; backup and batch record theirs there
+# too), and `ingest --pending` copies exactly the recorded snapshots (never an
+# unfiltered copy: that would bring back snapshots offsite retention removed
+# on purpose).
+# An ingest killed between taking the archive out of the spool and the end of
+# its upload (a reboot, the job stopped) leaves a record in
+# STATE_DIR/ingest-inflight/<archive>: `ingest --pending`, and any backup of
+# the guest before it empties CACHE_DIR/<vmid>, puts the archive back into the
+# spool (_ingest_inflight_recover), and doctor reports it. An archive whose
+# snapshot is already in the repo (complete) is never uploaded twice.
 
 INGEST_USAGE="ingest --vmid <vmid> --archive <spool archive> | ingest --pending"
 IG_PATH="" IG_BASE="" IG_TYPE="" IG_TS=""
@@ -49,21 +57,44 @@ _ingest_spool() { printf '%s/dump' "${PVE_SPOOL_DIR%/}"; }
 # _ingest_defer_dir → where backup-end records stop-mode archives for job-end:
 # one empty file per archive, named like it.
 _ingest_defer_dir() { printf '%s/ingest-deferred' "${STATE_DIR%/}"; }
-_ingest_copy_dir()  { printf '%s/ingest-copy' "${STATE_DIR%/}"; }
+# _ingest_inflight_dir → one empty file per archive an ingest took out of the
+# spool and has not finished with
+_ingest_inflight_dir() { printf '%s/ingest-inflight' "${STATE_DIR%/}"; }
 
-# _ingest_copy_mark <vmid> <ts>: record a snapshot that is in the cache repo but
-# not offsite, for `ingest --pending`.
-_ingest_copy_mark() {
-    local d; d="$(_ingest_copy_dir)"
-    ( umask 077; mkdir -p -- "$d" && : > "$d/${1}_${2}" ) 2>/dev/null \
-        || log_warn "ingest $1: could not record ts=$2 for 'ingest --pending' in $d; run 'pbo ingest --pending' after fixing it, or copy it by hand"
+# _ingest_inflight_list [vmid] → the recorded archive names (of one guest)
+_ingest_inflight_list() {
+    local d; d="$(_ingest_inflight_dir)"
+    [[ -d "$d" ]] || return 0
+    find "$d" -maxdepth 1 -type f -name "vzdump-*-${1:-[0-9]*}-*" -printf '%f\n' 2>/dev/null | sort || true
 }
 
-# _ingest_copy_list → recorded <vmid>_<ts> names, oldest first.
-_ingest_copy_list() {
-    local d; d="$(_ingest_copy_dir)"
-    [[ -d "$d" ]] || return 0
-    find "$d" -maxdepth 1 -type f -name '*_*' -printf '%T@ %f\n' 2>/dev/null | sort -n | cut -d' ' -f2- || true
+# _ingest_inflight_recover <vmid>: the caller holds the guest's lock. Each
+# archive of <vmid> an interrupted ingest left in CACHE_DIR/<vmid> goes back
+# into the spool with its .log (the .conf sidecar is made again), so `ingest
+# --pending` uploads it, and the dump directory can be emptied. A record whose
+# archive is gone (the ingest got as far as removing it) is just dropped.
+_ingest_inflight_recover() {
+    local vmid="$1" d base spool dumpdir stem re="^${INGEST_ARCHIVE_GLOB_RE}$"
+    d="$(_ingest_inflight_dir)"; [[ -d "$d" ]] || return 0
+    spool="$(_ingest_spool)"; dumpdir="${CACHE_DIR%/}/$vmid"
+    while IFS= read -r base; do
+        [[ -n "$base" ]] || continue
+        if [[ ! "$base" =~ $re || ! "$base" =~ ^vzdump-(lxc|qemu)-${vmid}- ]]; then continue; fi
+        if [[ ! -f "$dumpdir/$base" || -L "$dumpdir/$base" ]]; then
+            rm -f -- "$d/$base"; continue
+        fi
+        stem="${base%.*}"
+        if [[ -d "$spool" ]] && mv -T -- "$dumpdir/$base" "$spool/$base" 2>/dev/null; then
+            [[ -f "$dumpdir/$stem.log" && ! -L "$dumpdir/$stem.log" ]] && { mv -T -- "$dumpdir/$stem.log" "$spool/$stem.log" 2>/dev/null || true; }
+            rm -f -- "$dumpdir/$base.conf" "$d/$base"
+            log_warn "ingest $vmid: an interrupted ingest had left $base in $dumpdir: it is back in the spool, 'pbo ingest --pending' uploads it"
+            audit_log "ingest vmid=$vmid archive=$base: back in the spool after an interrupted ingest"
+        else
+            log_warn "ingest $vmid: an interrupted ingest left $base in $dumpdir and it cannot go back to the spool $spool: move it there by hand, then run 'pbo ingest --pending'"
+            return 1
+        fi
+    done < <(_ingest_inflight_list "$vmid")
+    return 0
 }
 
 # _ingest_check_archive <vmid> <path>: refuse anything but an uncompressed
@@ -89,15 +120,8 @@ _ingest_check_archive() {
     IG_PATH="$real" IG_BASE="$base"
 }
 
-# _ingest_snap_id <repo> <vmid> <ts> → the id of the newest snapshot with those
-# tags (empty when there is none or the repo cannot be read).
-_ingest_snap_id() {
-    _restic "$1" --no-lock snapshots --json --tag "vmid=$2,ts=$3" 2>/dev/null \
-        | jq -r 'if type == "array" and length > 0 then (max_by(.time) | .id // empty) else empty end' 2>/dev/null || true
-}
-
-# _ingest_same_fs <a> <b>: both directories on the same mount, so mv is a rename.
-_ingest_same_fs() { [[ "$(stat -c '%d %m' -- "$1" 2>/dev/null)" == "$(stat -c '%d %m' -- "$2" 2>/dev/null)" ]]; }
+# _ingest_snap_id <repo> <vmid> <ts>: _restic_snap_id (lib/restic.sh)
+_ingest_snap_id() { _restic_snap_id "$@"; }
 
 # _ingest_catalog <vmid> <ts> <type> <base> <size> <cache_snap> <offsite_snap> <keep> <name>:
 # the new snapshot in the catalogue. In standalone there may be no index; that is
@@ -105,6 +129,47 @@ _ingest_same_fs() { [[ "$(stat -c '%d %m' -- "$1" 2>/dev/null)" == "$(stat -c '%
 _ingest_catalog() {
     if _catalog_valid "$PBO_CATALOG" || ! _integration_standalone; then
         _catalog_add_entry "$@" || true
+    fi
+    return 0
+}
+
+# _ingest_already <vmid> <src> <base> <type> <ts> <size> <snapshot id> <jobfile>:
+# the write repo holds a complete snapshot of this archive already. The spool
+# copy goes; in cached mode the snapshot is copied offsite when it is not
+# there yet (recorded for --pending when that fails, as after an upload).
+_ingest_already() {
+    local vmid="$1" src="$2" base="$3" gtype="$4" ts="$5" size="$6" sid="$7" jobfile="$8"
+    local lsrc="${src%/*}/${base%.*}.log" cs="" os="" code
+    log_info "ingest $vmid: $base is in $(_mask_url "$(_restic_write_repo)") already (snapshot ${sid:0:8}, an earlier ingest uploaded it): not uploaded again"
+    rm -f -- "$src"
+    [[ -f "$lsrc" && ! -L "$lsrc" ]] && rm -f -- "$lsrc"
+    rm -f -- "$(_ingest_defer_dir)/${base}" 2>/dev/null || true
+    UD_KEEP="$(_guest_keep_tag "$vmid")" UD_NAME="" UD_LOCK="" UD_MSG=""
+    if [[ "${LOCAL_REPO:-true}" == "true" ]]; then
+        cs="$sid"
+        if _copy_offsite_on; then
+            os="$(_restic_snap_id "$RESTIC_OFFSITE_REPO" "$vmid" "$ts")"
+            if [[ -z "$os" ]]; then
+                if _upload_copy "$vmid" "$ts" "$jobfile" ingest; then
+                    os="$(_restic_snap_id "$RESTIC_OFFSITE_REPO" "$vmid" "$ts")"
+                else
+                    _copy_pending_mark "$vmid" "$ts"
+                    _ingest_catalog "$vmid" "$ts" "$gtype" "$base" "$size" "$cs" "" "$UD_KEEP" ""
+                    code="$EX_UNAVAILABLE"; [[ -n "$UD_LOCK" ]] && code="$EX_TEMPFAIL"
+                    die "$code" "ingest $vmid: $base is in the cache repo, but the copy → offsite failed${UD_LOCK:+: repo locked ($UD_LOCK)}${UD_MSG:+: $UD_MSG}; 'pbo ingest --pending' copies it (see $jobfile)"
+                fi
+            fi
+        fi
+    else
+        os="$sid"
+    fi
+    _ingest_catalog "$vmid" "$ts" "$gtype" "$base" "$size" "$cs" "$os" "$UD_KEEP" ""
+    audit_log "ingest vmid=$vmid archive=$base ts=$ts: already uploaded (cache=${cs:0:8} offsite=${os:0:8})"
+    if [[ "${JSON_OUTPUT:-0}" == 1 ]]; then
+        json_result "ingested" "true" "vmid" "$vmid" "ts" "$ts" "type" "$gtype" "archive" "$base" "size:n" "$size" \
+            "snapshot_cache" "$cs" "snapshot_offsite" "$os" "repo" "$(_restic_read_repo)" "job" "$jobfile" "already:b" "true"
+    else
+        log_info "ingest $vmid: DONE, ts=$ts (already uploaded; cache ${cs:0:8}${os:+, offsite ${os:0:8}})"
     fi
     return 0
 }
@@ -125,24 +190,80 @@ ingest_archive() {
     # another ingest (the hook or --pending) may have taken it between the check and the lock
     [[ -f "$src" && ! -L "$src" ]] || die "$EX_DATAERR" "ingest: $base is no longer in the spool (ingested by another run?)"
     [[ -r "$RESTIC_PASSWORD_FILE" ]] || die "$EX_CONFIG" "ingest: missing password file $RESTIC_PASSWORD_FILE (the archive stays in the spool)"
+    # the write repo must exist, and be the one pbo backs up to: an ingest
+    # never creates one (_restic_require); offsite is not touched before the
+    # copy (an offsite outage still leaves the backup in the cache)
+    _restic_require "ingest $vmid (the archive stays in the spool)"
     # a spool elsewhere on its filesystem leaves CACHE_DIR to be made here, with its permissions
     _cache_dir_ensure ingest
     mkdir -p "$dumpdir" "$JOBS_DIR" || die "$EX_CANTCREAT" "ingest: cannot create $dumpdir (the archive stays in the spool)"
-    # a rename, never a copy: the spool must be on the cache's filesystem (doctor checks it too)
-    _ingest_same_fs "$(dirname -- "$src")" "$dumpdir" \
-        || die "$EX_CONFIG" "ingest: the spool $(dirname -- "$src") and $dumpdir are not on the same filesystem; PVE_SPOOL_DIR must live on CACHE_DIR's filesystem (the archive stays in the spool)"
-    # the write repo must exist; offsite is not touched before the copy (an
-    # offsite outage still leaves the backup in the cache)
-    local wrepo rc=0; wrepo="$(_restic_write_repo)"
-    _restic_ensure "$wrepo" || rc=$?
-    (( rc == 0 )) || _restic_init_die "$( [[ "$wrepo" == "$RESTIC_CACHE_REPO" ]] && echo cache || echo offsite )" "$rc"
+    # the spool must be on the cache's filesystem: refused otherwise (78), as
+    # always. On that filesystem but through another mount (_same_mount: a
+    # bind mount, where rename(2) gives EXDEV) mv copies the whole archive
+    # instead of renaming it: slower, but it works, and installs set up that
+    # way before the mount check went on ingesting. A warning, not a refusal,
+    # so the spool never fills because of it; doctor and integrate flag it.
+    local sdir; sdir="$(dirname -- "$src")"
+    _same_fs "$sdir" "$dumpdir" \
+        || die "$EX_CONFIG" "ingest: the spool $sdir and $dumpdir are not on the same filesystem; PVE_SPOOL_DIR must live on CACHE_DIR's filesystem (the archive stays in the spool)"
+    _same_mount "$sdir" "$dumpdir" \
+        || log_warn "ingest: the spool $sdir and $dumpdir are $_SM_WHY: the archive is copied, not renamed; put PVE_SPOOL_DIR on CACHE_DIR's mount ('pbo integrate status' shows same_fs_as_cache)"
+    local wrepo; wrepo="$(_restic_write_repo)"
 
     local jobfile; jobfile="${JOBS_DIR}/ingest-${vmid}-$(date +%Y%m%d-%H%M%S).log"
     local size; size="$(stat -c %s -- "$src" 2>/dev/null || echo 0)"
+    # Uploaded before? (an ingest that was cut off after its snapshot was
+    # made, or that failed in the copy and was moved back by hand). A complete
+    # snapshot of this archive is never made twice: retention would count both.
+    # One that does not hold the whole archive (restic exit 3) is forgotten
+    # and the archive is uploaded again.
+    if ! _restic_snap_id_r "$wrepo" "$vmid" "$ts"; then
+        die "$EX_UNAVAILABLE" "ingest $vmid: cannot list the snapshots of $(_mask_url "$wrepo") (the archive stays in the spool)"
+    fi
+    if [[ -n "$RSI_R" ]]; then
+        local hrc=0
+        _restic_snap_has "$wrepo" "$RSI_R" "$base" "$size" || hrc=$?
+        if (( hrc == 0 )); then
+            _ingest_already "$vmid" "$src" "$base" "$gtype" "$ts" "$size" "$RSI_R" "$jobfile"
+            return "$EX_OK"
+        elif (( hrc == 2 )); then
+            # unsure is not incomplete: a complete snapshot is never forgotten on a failed ls
+            die "$EX_UNAVAILABLE" "ingest $vmid: cannot list snapshot ${RSI_R:0:8} in $(_mask_url "$wrepo") (the archive stays in the spool)"
+        fi
+        if _forget_allowed "$wrepo"; then
+            log_warn "ingest $vmid: snapshot ${RSI_R:0:8} (vmid=$vmid, ts=$ts) does not hold all of $base: an earlier upload that restic could not finish reading; it is forgotten and the archive uploaded again"
+            _restic_w "$wrepo" forget "$RSI_R" >/dev/null 2>&1 \
+                || die "$EX_SOFTWARE" "ingest $vmid: cannot forget the incomplete snapshot ${RSI_R:0:8} in $(_mask_url "$wrepo") (the archive stays in the spool)"
+            audit_log "ingest vmid=$vmid ts=$ts: incomplete snapshot ${RSI_R:0:8} forgotten before the upload"
+        else
+            # append-only offsite: this host never forgets there; the janitor's
+            # retention removes the incomplete snapshot (the older one of this ts)
+            log_warn "ingest $vmid: snapshot ${RSI_R:0:8} (vmid=$vmid, ts=$ts) does not hold all of $base; offsite is append-only, so it stays for the janitor and the archive is uploaded again"
+            audit_log "ingest vmid=$vmid ts=$ts: incomplete snapshot ${RSI_R:0:8} left for the janitor (offsite append-only)"
+        fi
+    fi
+    # an earlier ingest of this guest that was cut off: its archive back to the spool first
+    _ingest_inflight_recover "$vmid" || die "$EX_CANTCREAT" "ingest $vmid: an interrupted ingest left an archive in $dumpdir (see above; $base stays in the spool)"
+    # The move is a rename (no space); the upload adds at most about the
+    # archive's size to the cache repo (a first backup; restic deduplicates,
+    # so later ones add far less). That is no reason to refuse an archive PVE
+    # already wrote, but a cache about to fill up is worth a line.
+    local free; free="$(df -PB1 "$dumpdir" 2>/dev/null | awk 'NR==2{print $4}')"
+    if [[ "$free" =~ ^[0-9]+$ && "$size" =~ ^[0-9]+$ ]] && (( free < size )); then
+        log_warn "ingest $vmid: $(_pf_h "$free") free in $CACHE_DIR, $base is $(_pf_h "$size"): a first upload of it can need up to that much in the cache repo"
+    fi
     log_info "ingest $vmid: $base ($size bytes) → $dumpdir"
     # clean dumpdir → the snapshot holds exactly this archive and its sidecar
     rm -f "${dumpdir}"/vzdump-* 2>/dev/null || true
-    mv -T -- "$src" "${dumpdir}/${base}" || die "$EX_CANTCREAT" "ingest: cannot move $base into $dumpdir (the archive stays in the spool)"
+    # recorded before the move, so an ingest cut off after it leaves a trace
+    # (_ingest_inflight_recover); without the record the archive does not move
+    local ifl; ifl="$(_ingest_inflight_dir)/$base"
+    ( umask 077; mkdir -p -- "${ifl%/*}" && : > "$ifl" ) 2>/dev/null \
+        || die "$EX_CANTCREAT" "ingest: cannot record $base in $(_ingest_inflight_dir) (the archive stays in the spool)"
+    if ! mv -T -- "$src" "${dumpdir}/${base}"; then
+        rm -f -- "$ifl"
+        die "$EX_CANTCREAT" "ingest: cannot move $base into $dumpdir (the archive stays in the spool)"
+    fi
     # vzdump's own log, when it is already there (stop mode: job-end runs after
     # log-end, which keeps it for us; snapshot mode: vzdump writes it only after
     # backup-end, so it stays in the Proxmox task history instead)
@@ -159,18 +280,20 @@ ingest_archive() {
             # nothing reached a repo: back to the spool, `ingest --pending` retries it
             local where="the archive is back in the spool"
             rm -f "${dumpdir}/${base}.conf"
-            mv -T -- "${dumpdir}/${base}" "$src" 2>/dev/null || where="the archive stays in $dumpdir"
+            if mv -T -- "${dumpdir}/${base}" "$src" 2>/dev/null; then rm -f -- "$ifl"
+            else where="the archive stays in $dumpdir ('pbo ingest --pending' puts it back)"; fi
             (( haslog )) && { mv -T -- "${dumpdir}/${stem}.log" "$lsrc" 2>/dev/null || true; }
             code="$EX_SOFTWARE"; [[ -n "$UD_LOCK" ]] && code="$EX_TEMPFAIL"
-            die "$code" "ingest $vmid: restic backup of $base failed${UD_LOCK:+: repo locked ($UD_LOCK)}; $where (see $jobfile)"
+            die "$code" "ingest $vmid: restic backup of $base failed${UD_LOCK:+: repo locked ($UD_LOCK)}${UD_MSG:+: $UD_MSG}; $where (see $jobfile)"
         fi
-        # in the cache, not offsite: the loose archive goes, `ingest --pending` copies the snapshot
-        rm -f "${dumpdir}"/vzdump-* 2>/dev/null || true
-        _ingest_copy_mark "$vmid" "$ts"
+        # in the cache, not offsite: _upload_dumpdir dropped the loose archive
+        # and recorded the snapshot, `ingest --pending` copies it
+        rm -f -- "$ifl"
         _ingest_catalog "$vmid" "$ts" "$gtype" "$base" "$size" "$(_ingest_snap_id "$RESTIC_CACHE_REPO" "$vmid" "$ts")" "" "$UD_KEEP" "$UD_NAME"
         code="$EX_UNAVAILABLE"; [[ -n "$UD_LOCK" ]] && code="$EX_TEMPFAIL"
-        die "$code" "ingest $vmid: $base is in the cache repo, but the copy → offsite failed${UD_LOCK:+: repo locked ($UD_LOCK)}; 'pbo ingest --pending' copies it (see $jobfile)"
+        die "$code" "ingest $vmid: $base is in the cache repo, but the copy → offsite failed${UD_LOCK:+: repo locked ($UD_LOCK)}${UD_MSG:+: $UD_MSG}; 'pbo ingest --pending' copies it (see $jobfile)"
     fi
+    rm -f -- "$ifl"
 
     local cs="" os=""
     if [[ "${LOCAL_REPO:-true}" == "true" ]]; then
@@ -188,6 +311,27 @@ ingest_archive() {
         log_info "ingest $vmid: DONE, ts=$ts (cache ${cs:0:8}${os:+, offsite ${os:0:8}})"
     fi
     return "$EX_OK"
+}
+
+# _ingest_inflight_pending: _ingest_inflight_recover for every guest with a
+# record, under that guest's lock (non-blocking: a busy guest is left for the
+# next run) and the cache lock (a cache move waits for it). Nothing recorded:
+# no lock taken.
+_ingest_inflight_pending() {
+    local base v seen=' '
+    [[ -n "$(_ingest_inflight_list)" ]] || return 0
+    acquire_cache_lock "ingest --pending"
+    while IFS= read -r base; do
+        v="${base#vzdump-*-}"; v="${v%%-*}"
+        [[ "$v" =~ ^[0-9]+$ && "$seen" != *" $v "* ]] || continue
+        seen+="$v "
+        if ! _batch_vmid_lock "$v"; then
+            log_info "ingest --pending: vmid $v is busy, its interrupted ingest is left for the next run"; continue
+        fi
+        _ingest_inflight_recover "$v" || true
+        _batch_vmid_unlock "$BL_FD"
+    done < <(_ingest_inflight_list)
+    return 0
 }
 
 # _vzdump_running: vzdump holds its node lock (VZDUMP_LOCK). Tested with a
@@ -221,19 +365,34 @@ _ingest_pending_list() {
 # those: an unfiltered copy would re-upload whatever offsite retention removed.
 ingest_pending() {
     local cands=() f busy=0
+    # archives an interrupted ingest left in CACHE_DIR/<vmid>: back to the
+    # spool first, so this run uploads them (a guest whose lock is held is
+    # being ingested or backed up right now, and is left alone)
+    [[ "${DRY_RUN:-0}" == 1 ]] || _ingest_inflight_pending
     mapfile -t cands < <(_ingest_pending_list)
     if (( ${#cands[@]} )) && _vzdump_running; then
         busy=1
         log_info "ingest --pending: vzdump is running (${VZDUMP_LOCK} held), ${#cands[@]} spool archive(s) left for the next run"
         cands=()
     fi
-    local copy_on=0
-    [[ "${LOCAL_REPO:-true}" == "true" && "${OFFSITE_ENABLED:-true}" == "true" && -n "${RESTIC_OFFSITE_REPO:-}" ]] && copy_on=1
+    local copy_on=0 stale
+    _copy_offsite_on && copy_on=1
+    # copy records left from before offsite copying was turned off: nothing can
+    # retry them, and kept they would hold a FAIL in doctor; they go (doctor
+    # finds cache-only snapshots again once copying is back on)
+    stale=0
+    (( copy_on )) || stale="$(_copy_pending_list | grep -c . || true)"
     if [[ "${DRY_RUN:-0}" == 1 ]]; then
         for f in "${cands[@]+"${cands[@]}"}"; do log_info "[dry-run] ingest --pending: would ingest ${f##*/}"; done
-        if (( copy_on )); then for f in $(_ingest_copy_list); do log_info "[dry-run] ingest --pending: would copy ${f%%_*} ts=${f#*_} cache → offsite"; done; fi
+        if (( copy_on )); then for f in $(_copy_pending_list); do log_info "[dry-run] ingest --pending: would copy ${f%%_*} ts=${f#*_} cache → offsite"; done; fi
+        (( stale > 0 )) && log_info "[dry-run] ingest --pending: offsite copying is off, would remove ${stale} copy record(s) in $(_copy_pending_dir)"
         [[ "${JSON_OUTPUT:-0}" == 1 ]] && json_result "dry_run" "true" "pending:n" "${#cands[@]}" "vzdump_running:b" "$( ((busy)) && echo true || echo false )"
         return "$EX_OK"
+    fi
+    if (( stale > 0 )); then
+        find "$(_copy_pending_dir)" -maxdepth 1 -type f -name '*_*' -delete 2>/dev/null || true
+        log_info "ingest --pending: offsite copying is off: ${stale} copy record(s) removed from $(_copy_pending_dir)"
+        audit_log "ingest --pending: ${stale} copy record(s) removed (offsite copying is off)"
     fi
     (( ${#cands[@]} )) && log_info "ingest --pending: ${#cands[@]} spool archive(s) older than ${INGEST_PENDING_MIN:-10} min"
     local okn=0 failn=0 failed=() base v rc re="^${INGEST_ARCHIVE_GLOB_RE}$"
@@ -246,24 +405,49 @@ ingest_pending() {
         ( _close_lock_fds; "${SELF_DIR}/pbo" ingest --vmid "$v" --archive "$f" ) >&2 || rc=$?
         if (( rc == 0 )); then okn=$((okn+1)); else failn=$((failn+1)); failed+=("$base"); log_warn "ingest --pending: $base failed (exit $rc)"; fi
     done
-    local copy=off marks=() m cv ct copied=0
+    local copy=off marks=() m cv ct copied=0 lost=0 cdir
     if (( copy_on )); then
         copy=none
-        mapfile -t marks < <(_ingest_copy_list)
-        local jobfile="" tsre='^[0-9]{4}_[0-9]{2}_[0-9]{2}-[0-9]{2}_[0-9]{2}_[0-9]{2}$'
+        cdir="$(_copy_pending_dir)"
+        mapfile -t marks < <(_copy_pending_list)
+        local jobfile="" offbad=0
         for m in "${marks[@]+"${marks[@]}"}"; do
-            cv="${m%%_*}"; ct="${m#*_}"
-            if [[ ! "$cv" =~ ^[0-9]+$ || ! "$ct" =~ $tsre ]]; then
-                log_warn "ingest --pending: ignoring a malformed record $(_ingest_copy_dir)/$m"; rm -f -- "$(_ingest_copy_dir)/$m"; continue
+            if ! _copy_pending_valid "$m"; then
+                log_warn "ingest --pending: ignoring a malformed record $cdir/$m"; rm -f -- "$cdir/$m"; continue
+            fi
+            cv="$CPV_VMID" ct="$CPV_TS"
+            if (( offbad )) || [[ ! -r "$RESTIC_PASSWORD_FILE" ]]; then copy=failed; continue; fi
+            if ! _repo_verify offsite "$RESTIC_OFFSITE_REPO"; then
+                offbad=1; copy=failed; log_warn "ingest --pending: $RV_MSG; the recorded copies wait"; continue
+            fi
+            # the record is done only when the snapshot is offsite: a copy that
+            # matched nothing (the snapshot is gone from the cache) exits 0 too
+            if ! _restic_snap_id_r "$RESTIC_OFFSITE_REPO" "$cv" "$ct"; then
+                copy=failed; log_warn "ingest --pending: cannot list the offsite snapshots of $cv ts=$ct"; continue
+            fi
+            if [[ -n "$RSI_R" ]]; then
+                log_info "ingest --pending: $cv ts=$ct is offsite already"
+                rm -f -- "$cdir/$m"; copied=$((copied+1)); [[ "$copy" == failed ]] || copy=ok; continue
+            fi
+            if ! _restic_snap_id_r "$RESTIC_CACHE_REPO" "$cv" "$ct"; then
+                copy=failed; log_warn "ingest --pending: cannot list the cache snapshots of $cv ts=$ct"; continue
+            fi
+            if [[ -z "$RSI_R" ]]; then
+                # nothing to copy, ever: say so loudly once, never count it as copied
+                lost=$((lost+1)); copy=failed; rm -f -- "$cdir/$m"
+                log_error "ingest --pending: $cv ts=$ct waited for its offsite copy but is no longer in the cache repo: that backup is NOT offsite"
+                audit_log "ingest --pending: vmid=$cv ts=$ct lost before its offsite copy (gone from the cache)"
+                continue
             fi
             if [[ -z "$jobfile" ]]; then
                 mkdir -p "$JOBS_DIR" 2>/dev/null || true
                 jobfile="${JOBS_DIR}/ingest-pending-$(date +%Y%m%d-%H%M%S).log"
             fi
             log_info "ingest --pending: restic copy $cv ts=$ct cache → offsite"
-            if [[ -r "$RESTIC_PASSWORD_FILE" ]] && run_stream "$jobfile" "restic-copy[$cv]" -- \
-                    _restic_w "$RESTIC_OFFSITE_REPO" copy --from-repo "$RESTIC_CACHE_REPO" --tag "vmid=$cv,ts=$ct"; then
-                rm -f -- "$(_ingest_copy_dir)/$m"; copied=$((copied+1)); [[ "$copy" == failed ]] || copy=ok
+            if run_stream "$jobfile" "restic-copy[$cv]" -- \
+                    _restic_w "$RESTIC_OFFSITE_REPO" copy --from-repo "$RESTIC_CACHE_REPO" --tag "vmid=$cv,ts=$ct" \
+               && _restic_snap_id_r "$RESTIC_OFFSITE_REPO" "$cv" "$ct" && [[ -n "$RSI_R" ]]; then
+                rm -f -- "$cdir/$m"; copied=$((copied+1)); [[ "$copy" == failed ]] || copy=ok
             else
                 copy=failed; log_warn "ingest --pending: restic copy of $cv ts=$ct cache → offsite failed (see $jobfile)"
             fi
@@ -275,22 +459,29 @@ ingest_pending() {
     local good=true; (( failn == 0 )) && [[ "$copy" != failed ]] || good=false
     if [[ "${JSON_OUTPUT:-0}" == 1 ]]; then
         json_result "$( [[ "$good" == true ]] && echo ok || echo partial )" "$good" "ingested:n" "$okn" "failed:n" "$failn" "copied:n" "$copied" \
-            "failed_archives" "${failed[*]:-}" "vzdump_running:b" "$( ((busy)) && echo true || echo false )" "copy" "$copy"
+            "lost:n" "$lost" "failed_archives" "${failed[*]:-}" "vzdump_running:b" "$( ((busy)) && echo true || echo false )" "copy" "$copy"
     else
-        log_info "ingest --pending: done, ${okn} ingested, ${failn} failed, ${copied} offsite copies, copy ${copy}"
+        local lt=""; (( lost == 0 )) || lt=", ${lost} lost (gone from the cache before their copy)"
+        log_info "ingest --pending: done, ${okn} ingested, ${failn} failed, ${copied} offsite copies${lt}, copy ${copy}"
     fi
     (( failn == 0 )) || return "$EX_SOFTWARE"
     [[ "$copy" != failed ]] || return "$EX_UNAVAILABLE"
     return "$EX_OK"
 }
 
-# _ingest_pending_hook <what>: at the start of run-schedule with the integration
-# on, pick up spool leftovers in a child pbo. A failure is a warning and never
-# fails the caller (doctor flags spool archives older than 24 h).
+# _ingest_pending_hook <what>: at the start of run-schedule, pick up spool
+# leftovers (integration on) and the offsite copies that failed (any mode:
+# backup and batch record theirs too) in a child pbo. Standalone with nothing
+# recorded starts no child. A failure is a warning and never fails the
+# caller (doctor flags what is stuck).
 _ingest_pending_hook() {
-    _integration_standalone && return 0
     [[ "${DRY_RUN:-0}" == 1 ]] && return 0
     _is_janitor && return 0
+    if _integration_standalone; then
+        # copy records count only with an offsite tier to copy to
+        local recs=""; _copy_offsite_on && recs="$(_copy_pending_list)"
+        [[ -n "$recs$(_ingest_inflight_list)" ]] || return 0
+    fi
     local rc=0
     # the caller refreshes the catalogue itself at the end; output → stderr (our stdout may be JSON)
     ( _close_lock_fds; PBO_INGEST_NO_REFRESH=1 "${SELF_DIR}/pbo" ingest --pending ) >&2 || rc=$?
@@ -321,8 +512,10 @@ rdo_ingest() {
 }
 
 # ---------------------------------------------------------------------------
-# pbo _vzdump-hook <phase> [<mode> <vmid>]: run by lib/vzdump-hook, only for a
-# storage of type pbo. Arguments and environment as PVE::VZDump::run_hook_script
+# pbo _vzdump-hook <phase> [<mode> <vmid>]: run by lib/vzdump-hook for a
+# storage of type pbo, and for every other backup when VZDUMP_CHAIN_HOOK is
+# set (PBO_HOOK_FOREIGN=1: only the chained hook runs then). Arguments and
+# environment as PVE::VZDump::run_hook_script
 # passes them (VZDump.pm:787-815): phase, and for guest phases mode and vmid;
 # TARGET, DUMPDIR, VMTYPE, LOGFILE, STOREID. A non-zero exit fails the guest.
 # ---------------------------------------------------------------------------
@@ -412,9 +605,52 @@ _hook_log_end() {
     return 0
 }
 
+# _hook_chain_run <phase> [<mode> <vmid>]: the chained hook (VZDUMP_CHAIN_HOOK,
+# lib/backup.sh), with vzdump's arguments and only vzdump's environment (the
+# variables vzdump set for this phase, and PATH), stdin closed, its output to
+# the task log. → its exit status; 0 without a chained hook. One pbo refuses
+# (_chain_hook_check) is not run: 126, the reason on stderr (the task log).
+_hook_chain_run() {
+    local h="${VZDUMP_CHAIN_HOOK:-}" k rc=0
+    local -a env=()
+    [[ -n "$h" ]] || return 0
+    if ! _chain_hook_check "$h"; then
+        log_error "pbo: VZDUMP_CHAIN_HOOK refused, not run ($*): $CHK_WHY; this backup fails until it is fixed (pbo doctor)"
+        return 126
+    fi
+    # what vzdump exported (run_hook_script's `local %ENV`): bash sets
+    # HOSTNAME by itself, so only an exported one is vzdump's
+    for k in STOREID DUMPDIR VMTYPE HOSTNAME TARGET LOGFILE; do
+        [[ "$(declare -p "$k" 2>/dev/null)" == "declare -x "* ]] && env+=("$k=${!k}")
+    done
+    env -i PATH="${PATH:-/usr/sbin:/usr/bin:/sbin:/bin}" "${env[@]+"${env[@]}"}" "$CHK_REAL" "$@" </dev/null || rc=$?
+    (( rc == 0 )) || log_warn "pbo: the chained hook $h failed in phase ${1:-?}${3:+ of vmid $3} (exit $rc)"
+    return "$rc"
+}
+
 rdo_vzdump_hook() {
     export PBO_NO_NOTIFY=1   # a refused or failed guest fails the PVE job, which PVE notifies about
-    local phase="${1:-}" mode="${2:-}" vmid="${3:-}"
+    local phase="${1:-}" mode="${2:-}" vmid="${3:-}" crc=0
+    # the chained hook first, in every phase, for every storage. vzdump
+    # judges pbo's hook by its exit status: a chained hook that fails makes
+    # it fail, so vzdump fails the guest (or the job) as it would with that
+    # hook as its own script
+    _hook_chain_run "$@" || crc=$?
+    if [[ "${PBO_HOOK_FOREIGN:-0}" == 1 ]]; then
+        # not a pbo storage (another storage, or pbo's own --dumpdir run):
+        # the chained hook was all there is to do
+        (( crc == 0 )) || die 1 "pbo: the chained hook VZDUMP_CHAIN_HOOK failed in phase $phase (exit $crc)"
+        PBO_AUDIT_DONE=1
+        return 0
+    fi
+    # pbo's own part: at backup-start (accept the guest) and backup-end (the
+    # upload) only when the chained hook succeeded, since vzdump fails the
+    # guest anyway; in the other phases (the cleanup of log-end, the stop-mode
+    # uploads of job-end) in any case, and then the chained hook's failure
+    case "$phase" in
+        backup-start|backup-end)
+            (( crc == 0 )) || die 1 "pbo: the chained hook VZDUMP_CHAIN_HOOK failed in phase $phase${vmid:+ of vmid $vmid} (exit $crc)" ;;
+    esac
     case "$phase" in
         backup-start)
             require_vmid "$vmid"
@@ -436,5 +672,6 @@ rdo_vzdump_hook() {
             # --pending) and any later phase: nothing to do, nothing to audit
             PBO_AUDIT_DONE=1 ;;
     esac
+    (( crc == 0 )) || die 1 "pbo: the chained hook VZDUMP_CHAIN_HOOK failed in phase $phase${vmid:+ of vmid $vmid} (exit $crc)"
     return 0
 }
