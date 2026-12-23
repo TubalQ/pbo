@@ -398,9 +398,9 @@ inst_plugin_remove() {
     inst_reload_pve
 }
 
-# inst_integration_files: the hook and the units the integration needs (installed, not enabled).
+# inst_integration_files: the units the integration needs (installed, not
+# enabled); the hook is a program file (inst_program_files).
 inst_integration_files() {
-    install -m 0755 "$SRC/lib/vzdump-hook" "$LIBDIR/vzdump-hook"
     echo "    vzdump hook → $LIBDIR/vzdump-hook"
     local u
     for u in pbo-catalog.service pbo-catalog.timer pbo-mount.service; do
@@ -468,6 +468,10 @@ inst_program_files() {
     install -d -m 0755 "$LIBDIR" "$LIBDIR/lib"
     install -m 0755 "$SRC/pbo" "$LIBDIR/pbo"
     install -m 0644 "$SRC"/lib/*.sh "$LIBDIR/lib/"
+    # pbo's vzdump hook in every mode: the integration names it in
+    # vzdump.conf, and pbo's own vzdump runs pass it (--script) when
+    # VZDUMP_CHAIN_HOOK is set, standalone too
+    install -m 0755 "$SRC/lib/vzdump-hook" "$LIBDIR/vzdump-hook"
     ln -sf "$LIBDIR/pbo" "$BIN"
     echo "    $BIN → $LIBDIR/pbo"
     # The old name 'lxc-offsite' is no longer installed (the .deb never had it).

@@ -25,6 +25,7 @@ the offsite copy the thing that has to survive when the host doesn't.
 | rest-server HTTP password | `RESTIC_REST_PASSWORD_FILE` | 0600 root | Read and append on an append-only server. No deletes. |
 | Pinned host key / server cert | `/etc/pbo/known_hosts`, `RESTIC_CACERT` | 0644 | Not secret. Stops a MITM from posing as the target. |
 | Backend credentials (S3, B2, Azure, GCS, Swift, rclone) | `RESTIC_ENV_FILE`, default `/etc/pbo/restic.env` | 0600 root (0400 or 0600 the janitor user) | Whatever the provider's key allows, usually read, write and delete on the bucket. |
+| Heartbeat URL | `HEARTBEAT_URL` in the local config | 0600 root (the config) | Checking in for this node: whoever has it can report a healthy run that never happened. Read by curl from its stdin, never logged, ignored in the cluster-shared config. |
 | ntfy token | `NTFY_TOKEN` in the config, or `NTFY_CREDS_FILE`, default `/etc/pbo/ntfy.creds` | 0600 root at the default path; 0640 with group sharing works only for a shared file kept outside `/etc/pbo` (set `NTFY_CREDS_FILE` to it), because `/etc/pbo` itself stays 0700 (doctor checks, `doctor --fix` fixes) | Sending notifications. Passed to curl on stdin, never on its command line. The file is read with the strict KEY=VALUE reader, never run. |
 | Janitor copy of the repo password | janitor `/etc/pbo/restic-pass` | 0400 server user | Same as the DR key, plus delete rights on the repo files. |
 | The DR export | where `pbo key export --to FILE` writes it (`/root/pbo-dr-key-<node>.txt` suggested by `pbo init` and the menu) | 0600 root, written atomically, never through a symlink | Everything the DR key does, plus the SFTP key and the rest-server or backend credentials it holds. Move it off the host and delete it there. |
@@ -52,7 +53,7 @@ and vzdump hook. Since 0.6 a strict reader reads it (`lib/config_parse.sh`, ADR
   guard and apt's terminal log.
 
 Some keys still name programs root runs (flagged `exec` in the schema:
-`RESTIC_BIN`, `RESTIC_SFTP_COMMAND`, `PBO_VZDUMP_HOOK`). So the file rules stay:
+`RESTIC_BIN`, `RESTIC_SFTP_COMMAND`, `PBO_VZDUMP_HOOK`, `VZDUMP_CHAIN_HOOK`). So the file rules stay:
 pbo refuses a config that is group- or world-writable or owned by anyone but root
 (or the janitor user on a janitor), and `pbo doctor` checks that its directory is
 not writable by others either. The config can hold an ntfy token and topic and the
@@ -61,8 +62,8 @@ SFTP command: keep it 0600.
 **The cluster-shared file.** pmxcfs replicates `/etc/pve/pbo/config` to every node
 in cleartext, with its own modes (root:www-data 0640). So keep secrets out of
 `/etc/pve`, and pbo ignores there every key flagged `exec` or `local-only`
-(`RESTIC_SFTP_COMMAND`, `RESTIC_BIN`, `PBO_VZDUMP_HOOK`, `RESTIC_ENV_FILE`,
-`PVE_STORAGE_ID`, ...; doctor FAIL, `pbo config check` error): one node's admin
+(`RESTIC_SFTP_COMMAND`, `RESTIC_BIN`, `PBO_VZDUMP_HOOK`, `VZDUMP_CHAIN_HOOK`,
+`RESTIC_ENV_FILE`, `HEARTBEAT_URL`, `PVE_STORAGE_ID`, ...; doctor FAIL, `pbo config check` error): one node's admin
 cannot make every node run a program or read its credentials from a file in
 pmxcfs. Ignored rather than refused, so one node's edit cannot stop pbo on all of
 them. `pbo config set --shared` refuses secret, exec and per-node keys, and
@@ -83,7 +84,7 @@ program's arguments. The answers file is read by the strict reader and refused
 (78, before any step runs) when it is a symlink or no regular file, not owned by
 root (or the user pbo runs as), has `mode & 027`, lies below `/etc/pbo` or the config's directory (backed up
 by `backup-host`), or holds a secret key (`NTFY_URL`, `NTFY_TOPIC`, `NTFY_TOKEN`,
-`RESTIC_SFTP_COMMAND`, `RESTIC_PASSWORD`-like names), an unknown key or shell code. The DR key and
+`HEARTBEAT_URL`, `RESTIC_SFTP_COMMAND`, `RESTIC_PASSWORD`-like names), an unknown key or shell code. The DR key and
 rest-server password files are opened once and checked and read through that open
 file, so a file put in place of the path later is never used. A refusal never
 repeats a secret value, and the audit record masks it.
@@ -166,7 +167,9 @@ before root's `setfacl`). While it runs it holds every pbo lock and the cache lo
 (`LOCK_DIR/pbo.cache`) exclusive, so backups, ingest, restores, test restores and
 the mount stop with exit 75 instead of writing into a half-moved tree; while its
 journal says unfinished, those, `restic init` and the vzdump hook refuse to run, so
-no process with the old path creates a new, empty repo there.
+no process with the old path creates a new, empty repo there. Backups never
+create a repo at all (only `pbo init` does), and they refuse one whose id differs
+from the one recorded for that tier (`STATE_DIR/repo-id/`, exit 78).
 
 An empty cache (a new install, the first `pbo init`) is not moved: pbo only
 refuses a relative path, a system directory, a symlink at the target itself, a
@@ -175,10 +178,15 @@ permission rule. It does not check who owns the directories above it, so put the
 cache under a path only root can write (such as `/var/cache/pbo`).
 
 `pbo backup-host` leaves out private key material: the DR key, the rest-server
-password, an old pbo-web key (0.4), `/etc/pve/priv` (the cluster CA key, authkey, tokens), the
-nodes' TLS keys, SSH keys and any `*.key` (`HOST_BACKUP_EXCLUDES`). A secret never
-goes into the repo it protects. Logs (`/var/log/pbo`) are 0600 and URL credentials
-are masked in log lines, job logs, alerts and JSON.
+password, an old pbo-web key (0.4), `/etc/pve/priv` (the cluster CA key, authkey,
+tokens), the nodes' TLS keys, SSH keys and any `*.key` (`HOST_BACKUP_EXCLUDES`). The
+key that decrypts the repo never goes into it. The rest of `/etc/pbo` does,
+encrypted like everything else in the repo: `RESTIC_ENV_FILE` (backend credentials)
+and a credentials file it names there, `NTFY_CREDS_FILE`, and the config with its
+ntfy token and `HEARTBEAT_URL`. Add those paths to `HOST_BACKUP_EXCLUDES` if they
+must not be in the repo. Logs (`/var/log/pbo`) are 0600. URL credentials are masked
+in pbo's own log lines, alerts and JSON; the output of restic and vzdump in the job
+logs is written as they print it (restic hides the password of a URL itself).
 
 ### Who can do what
 
@@ -191,7 +199,7 @@ are masked in log lines, job logs, alerts and JSON.
 | Root on the janitor | Delete everything it serves | Reach the PVE hosts (it has no credentials for them) | Keep it on separate hardware and location, nothing inbound but the rest-server port, no SSH, provider snapshots under it if it's rented |
 | Local non-root user on the host | Nothing by default | Read secrets (0600 root); change the config (refused if writable by others) | — |
 | Proxmox user with access to the `pbo` storage (integration on) | List every snapshot, read guest configs, restore any of them to a new guest that keeps the original's network and mounts (a privileged CT too, with `Sys.Modify`) | Remove, prune or unprotect snapshots (the plugin refuses), read the DR key | Keep the storage's permissions to administrators (`doctor` and `integrate enable` warn about anyone else); `pbo restore` for isolated copies |
-| Someone who gets the DR key | Decrypt every snapshot they can reach | Delete through an append-only server | Store it offline (password manager + paper/USB); `pbo rotate-key` after a leak |
+| Someone who gets the DR key | Decrypt every snapshot they can reach | Delete through an append-only server | Store it offline (password manager + paper/USB); `pbo rotate-key` after a leak, then `pbo key export` again (doctor warns until you do) |
 
 ### Things to know
 
@@ -238,7 +246,18 @@ are masked in log lines, job logs, alerts and JSON.
   timers apply` (the drop-ins in the systemd directory) and the permission and
   schedule pass of `pbo doctor --fix` before the drop to that user. None of them
   writes into the janitor user's directories, and `config set|unset` take their lock
-  on the config's own directory, not in the user's LOCK_DIR.
+  on the config's own directory, not in the user's LOCK_DIR. `pbo-janitor.service` is
+  also sandboxed (`NoNewPrivileges`, `PrivateTmp`, `PrivateDevices`,
+  `ProtectSystem=full`, the kernel and control-group protections,
+  `RestrictNamespaces`); not `ProtectSystem=strict` or `ProtectHome`, since the repo
+  can be anywhere. The host's units get no such sandbox: vzdump, `pct`, `qm` and the
+  FUSE mount need the host's mount namespace.
+- **Test hooks count only with `PBO_TESTING=1`.** The variables the test suites set
+  to stand in for a host (`PBO_TEST_*`, `PBO_JANITOR_ALLOW_ROOT`, `PBO_RUNUSER_BIN`,
+  `PBO_SELF_BIN`, ...; `CS_TEST_HOOKS` in `lib/config_schema.sh`) are removed from
+  pbo's environment at start otherwise, with a note on stderr. One left over in a
+  shell or a unit drop-in cannot make a cache move skip its checks or a janitor run
+  its prune as root.
 - **Restore always goes to a new vmid** and never overwrites a running guest. Every
   restore and test-restore lands in the audit log: `LOG_DIR/audit.log` (text, rotated
   weekly, 12 kept) and `LOG_DIR/audit.jsonl` (one JSON object per command with user,
@@ -271,7 +290,19 @@ root-only `/run/pbo`; pbo refuses a mount point anywhere else. Only give
 the `pbo` storage to administrators. The hook runs as root for every vzdump on
 the node but returns at once unless the job writes to a `pbo` storage; if the hook
 file goes missing, every backup on the node fails, which is why `pbo integrate
-disable` (and the package's prerm) remove the line first.
+disable` removes the line first, and the `pbo-pve-storage` package refuses to be
+removed while the line or a `pbo` storage is still configured.
+
+`VZDUMP_CHAIN_HOOK` names a program of your own that pbo's hook runs as root in
+every phase of every backup on the node (Proxmox jobs to any storage, and pbo's own
+runs). pbo runs it only when it is an absolute path to a regular executable file
+owned by root, not writable by group or others, in directories (up to `/`, also
+through a symlink it is reached by) that are not writable by group or others either,
+and it runs the resolved file it checked. Otherwise every backup that would run it
+fails, and `pbo doctor` says why. The key is never read from the cluster-shared
+config. pbo's own hook has to be installed for it: `install.sh` installs it in every
+mode, but with the packages it ships only in `pbo-pve-storage`, so a host with the
+`pbo` package alone fails every backup that would run the chained hook.
 
 pbo 0.4 had a web UI (`pbo-web`, port 8008); it was removed in 0.5 (first released in 0.6.0), together with
 its root helper. If you ran it, close TCP 8008 in the firewall.
@@ -285,8 +316,8 @@ its root helper. If you ran it, close TCP 8008 in the firewall.
 
   | Key | Fingerprint | Use |
   |---|---|---|
-  | primary (Ed25519, certify only, until 2031-12) | `B7A9 6A8D B1D1 217E 8332  E726 B0B7 819F 481F B306` | kept offline; makes, renews and revokes the subkey |
-  | subkey (Ed25519, sign, until 2028-12) | `DB89 6962 433F F9EB 1EDA  50BC 7E3E 509E 9594 8F83` | CI signs `Release` with it (`InRelease`, `Release.gpg`, SHA-512) |
+  | primary (Ed25519, certify only, until 2031-11-30) | `B7A9 6A8D B1D1 217E 8332  E726 B0B7 819F 481F B306` | kept offline; makes, renews and revokes the subkey |
+  | subkey (Ed25519, sign, until 2028-11-30) | `DB89 6962 433F F9EB 1EDA  50BC 7E3E 509E 9594 8F83` | CI signs `Release` with it (`InRelease`, `Release.gpg`, SHA-512) |
 
   `pbo-archive-keyring` installs the key as `/usr/share/keyrings/pbo-archive-keyring.pgp`
   and a deb822 source with `Signed-By`: apt trusts the key for this repository only.

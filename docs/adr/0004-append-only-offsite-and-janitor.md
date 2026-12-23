@@ -64,7 +64,9 @@ repo has a different owner than the repo's `config`.
 **The janitor watches the hosts.** It has no guests of its own, so `doctor`
 there checks the newest snapshot of every vmid in the repo against
 `DOCTOR_MAX_AGE`. A host that stops sending backups shows up on a machine the
-host can't touch. `host-*` (manual `backup-host`) is not age-checked.
+host can't touch. `host-*` (`backup-host`, by hand or by the opt-in host-backup timer) is not
+age-checked here (on the host, doctor checks it against `HOST_BACKUP_MAX_AGE`
+while the timer is on, since 0.7.6).
 
 ## Consequences
 - The janitor must be a machine the hosts have no admin access to. A janitor in

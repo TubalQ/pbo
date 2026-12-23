@@ -1,6 +1,6 @@
 # ADR 0002, VM and cluster support
 
-- **Status:** Accepted (direction), 2026-09-04
+- **Status:** Accepted (direction), 2026-09-04; built (VMs and the cluster model A).
 - **Decision:** Support **qemu VMs** (in addition to LXC) via type-branched
   backup/restore, and make the tool **cluster-aware** via the model **agent-per-node
   + shared offsite repo + cluster-replicated config** (pmxcfs). Phased: **VM locally

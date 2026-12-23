@@ -90,11 +90,12 @@ another config file than
 .TP
 .B PBO_REPO
 .BR cache " or " offsite :
-the repo list, restore and the other readers use, that tier alone (restore,
-fetch and restore\-host do not fall back to the other tier; \-\-tier does)
+the tier list, usage, guests, restore, fetch, test\-restore and restore\-host
+read, alone: it wins over \-\-tier, and restore, fetch and restore\-host do not
+fall back to the other tier
 .TP
 .B PBO_NO_NOTIFY
-1: send no alert
+1: send no alert (a command run on a terminal sends none anyway)
 .TP
 .B PBO_AUDIT_USER
 who the run is for, in the audit log and as a job's started_by (default:
@@ -145,8 +146,16 @@ writes it (atomically, the file's owner, mode and ACL kept),
 .B pbo config check
 reads it the way every command does, and
 .B pbo config template
-prints the annotated example. A key the reader does not know, a value its type
-refuses or shell code stops every command with exit 78.
+prints the annotated example. A line the reader cannot read (shell code, an
+unclosed quote, an export of anything but a proxy variable) stops every command
+with exit 78. A key it does not know (ignored) and a value its type refuses are
+warnings, which
+.B pbo config check
+and
+.B pbo doctor
+list;
+.B pbo config set
+refuses both.
 .PP
 Secret keys are never printed. A key marked per node or naming a program is
 ignored in the cluster-shared file.
@@ -209,7 +218,8 @@ EOF
 .SH FILES
 .TP
 .I /etc/pbo/config
-the host's (or janitor's) configuration, mode 0600
+the configuration: mode 0600 root:root on a host, 0640 root:<JANITOR_USER> on a
+janitor
 .TP
 .I /usr/share/doc/pbo/examples/config.example
 the annotated example

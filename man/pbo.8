@@ -46,17 +46,17 @@ the same as init, with its flags (an alias); without a terminal and without answ
 .B menu
 interactive prompt\-CLI, guests/backup/restore/status
 .TP
-.B backup <vmid>
-dump \(-> restic backup \(-> copy offsite (global lock)
+.B backup [\-\-queue] <vmid>
+dump \(-> restic backup \(-> copy offsite (global lock); \-\-queue: wait for a running backup. Never creates a repo (pbo init does: 69 when it does not open, 78 when another repo is there); a failed offsite copy is recorded and retried
 .TP
 .B preflight <vmid>
 run the preflight checks only (exists/space/cache/repo)
 .TP
-.B run\-schedule [\-\-stream|\-\-batch]  back up this node's guests \(-> the SAME repo
-\-\-stream: dump\(->upload one at a time (low disk, default) \-\-batch: dump all to cache\(->upload (if there is room)
+.B run\-schedule [\-\-stream|\-\-batch]
+back up this node's guests \(-> the SAME repo \-\-stream: dump\(->upload one at a time (low disk, default) \-\-batch: dump all to cache\(->upload (if there is room). It first retries waiting offsite copies (ingest \-\-pending); starts no guest outside BACKUP_WINDOW_START\-END (they are reported deferred, exit 0); sends one alert per run; pings HEARTBEAT_URL when it succeeds
 .TP
 .B status
-running jobs, queue length, who holds the global lock
+who holds the global lock and the newest per\-run logs (\-\-json: also the schedule lock and the active background jobs)
 .TP
 .B metrics [\-\-no\-write]
 Prometheus metrics (also written to METRICS_FILE)
@@ -65,16 +65,16 @@ Prometheus metrics (also written to METRICS_FILE)
 send a test alert through ntfy and/or Proxmox notifications
 .TP
 .B doctor [\-\-fix [\-\-fix\-parents]] [\-\-perms\-only] | doctor \-\-report
-health check (repo, timer and its schedule, permissions, restic version, notification templates, per\-guest age); \-\-fix applies the permission table (modes, owners, the CACHE_DIR ACL), the timer drop\-ins and the Proxmox notification templates (audited, with \-\-dry\-run listed only); on a janitor also /etc/logrotate.d/pbo (rotation as JANITOR_USER), \-\-fix\-parents also lets unprivileged CTs pass the directories above CACHE_DIR (u:<uid>:\-\-x), \-\-perms\-only checks (or fixes) permissions alone. \-\-report: the environment for a bug report (versions, filesystem, backend types, tools; no host name, URL, path or secret)
+health check (repo, timer and its schedule, permissions, restic version, notification templates, per\-guest age); \-\-fix applies the permission table (modes, owners, the CACHE_DIR ACL), the timer drop\-ins, the Proxmox notification templates and records the cache snapshots newer than their guest's newest offsite one for the offsite copy retry (audited, with \-\-dry\-run listed only); on a janitor also /etc/logrotate.d/pbo (rotation as JANITOR_USER). \-\-fix\-parents also lets unprivileged CTs pass the directories above CACHE_DIR (u:<uid>:\-\-x), \-\-perms\-only checks (or fixes) permissions alone. \-\-report: the environment for a bug report (versions, filesystem, backend types, tools; no host name, URL, path or secret)
 .TP
 .B guests
-every guest: policy, newest snapshot, staleness, last restore test
+every guest: policy, newest snapshot, staleness, last restore test, and NOT COVERED for a guest of this node no backup covers
 .TP
-.B job start <command> [args]  run an action in the background (backup, restore, verify, prune,
-test\-restore, ...); prints the job id at once
+.B job start <command> [args]
+run an action in the background (backup, restore, verify, prune, test\-restore, ...); prints the job id at once
 .TP
 .B job list [\-\-limit N] | show <id> | log <id> [\-\-from N] [\-\-follow] | cancel <id>
-\&.
+the background jobs: list them, one job's state, its log (\-\-follow waits for more), cancel a running one
 .TP
 .B policy get <vmid>
 the guest's pbo policy (skip, stop mode, own retention)
@@ -125,19 +125,19 @@ the example config generated from the schema (etc/config.example)
 read the config the way pbo reads it (no shell code: KEY=VALUE, quotes, ${KEY} references) and list errors and warnings by line; \-\-file checks F alone (\-\-shared: as the cluster\-shared file, whose exec and local\-only keys pbo ignores). \-\-compare\-bash also sources it as pbo 0.5 did (a clean subshell; it RUNS the file) and names every key bash reads differently. Exit 78 when pbo refuses or ignores a line
 .TP
 .B version
-pbo, restic and contract versions
+pbo and restic versions, the JSON (and config) schema version, role and node
 .TP
 .B list [\-\-reasons] [vmid]
-list offsite archives (size, date; \-\-reasons adds retention bucket)
+list the archives of the read tier (offsite when enabled, else the cache; PBO_REPO picks one) (size, date; \-\-reasons adds retention bucket)
 .TP
 .B usage
-repo size, dedup ratio, snapshot count
+repo size, dedup ratio, snapshot count (of the same tier as list)
 .TP
 .B fetch <vmid> <ts> [\-\-tier cache|offsite]
 extract+verify one snapshot into CACHE_DIR/fetch\-<vmid> (no global lock); the archive stays there until removed (rm \-rf that dir)
 .TP
 .B restore <vmid> <ts> \-\-to N [\-\-storage S] [\-\-yes] [\-\-start] [\-\-keep\-network] [\-\-tier cache|offsite]
-restore to a new vmid (no global lock). The copy is isolated: NICs link_down, no autostart, no bind/device mounts, hooks or raw lxc lines. \-\-start boots it. \-\-keep\-network restores it exactly as the original was (disaster recovery): refused while the original still exists anywhere in the cluster. Restore and fetch read offsite (when enabled) or \-\-tier first, and the other tier when that one cannot be read or lacks the snapshot
+restore to a new vmid (no global lock). The copy is isolated: NICs link_down, no autostart, no bind/device mounts, hooks or raw lxc lines. \-\-start boots it. \-\-keep\-network restores it exactly as the original was (disaster recovery): refused while the original still exists anywhere in the cluster. Without \-\-yes it fetches the snapshot and prints the restore command only (a preview). \-\-storage: default the first storage that can hold the guest. Restore, fetch and restore\-host read offsite (when enabled) or \-\-tier first, and the other tier when that one cannot be read or lacks the snapshot
 .TP
 .B restore <vmid> <ts> \-\-to N [\-\-storage S] [\-\-yes] [\-\-start] [\-\-isolate] [\-\-restricted]
 for scripts: \-\-isolate names the default (a usage error with \-\-keep\-network); \-\-restricted refuses a privileged container and \-\-keep\-network (exit 64), for a wrapper acting for a user who may not create one: the caller's own limit, pbo checks no permission
@@ -145,8 +145,8 @@ for scripts: \-\-isolate names the default (a usage error with \-\-keep\-network
 .B verify [\-\-scheduled]
 verify repo integrity (restic check); \-\-scheduled reads the next 1/VERIFY_ROTATE slice of the data (all of it over N runs), then alerts when a guest has no backup newer than DOCTOR_MAX_AGE
 .TP
-.B prune [\-\-if\-owner] [\-\-queue]  apply retention (cache keep\-last, offsite GFS); \-\-if\-owner: only on
-the PRUNE_OWNER node (one that is no node of the cluster: 78), \-\-queue: wait for a running backup
+.B prune [\-\-if\-owner] [\-\-queue]
+apply retention (cache keep\-last, offsite GFS); \-\-if\-owner: only on the PRUNE_OWNER node (one that is no node of the cluster: 78), \-\-queue: wait for a running backup
 .TP
 .B unlock
 remove a stale restic repo lock (after a killed run)
@@ -155,7 +155,7 @@ remove a stale restic repo lock (after a killed run)
 rotate the repo password (DR key) to the value in <file>
 .TP
 .B test\-restore <vmid> [\-\-tier cache|offsite] [\-\-restricted]
-full restore to a throwaway vmid, boot, destroy (recorded as evidence); reads one tier only: offsite when enabled, or \-\-tier. \-\-restricted: a privileged container fails the test (stage restricted), as restore \-\-restricted refuses it
+full restore to a throwaway vmid, boot, the TR_CHECK checks, destroy (recorded as evidence); reads one tier only: offsite when enabled, or \-\-tier. \-\-restricted: a privileged container fails the test (stage restricted), as restore \-\-restricted refuses it
 .TP
 .B test\-restore \-\-scheduled [\-\-tier cache|offsite]
 test the guest(s) that went longest without a test (TR_PER_RUN), among those with a snapshot in the tier the tests read
@@ -167,7 +167,7 @@ restore\-test evidence: every test, its stages, coverage per guest
 back up THIS host's config + rebuild metadata (SSH/DR keys excluded); \-\-queue: wait for a running backup (pbo\-host\-backup.timer)
 .TP
 .B restore\-host <node> <ts> \-\-to <dir> [\-\-path <p>] [\-\-tier cache|offsite]
-extract a host snapshot's files to <dir> (copy back by hand)
+extract a host snapshot's files to <dir>, a new or empty directory outside the system paths (copy back by hand); reads offsite (when enabled) or \-\-tier first, then the other tier
 .TP
 .B catalog refresh [\-\-out <file>] [\-\-alert\-stale]
 write the index the Proxmox storage plugin reads (both tiers, read without locks; an unreadable tier keeps the old index); \-\-alert\-stale: then alert when a guest has no backup newer than DOCTOR_MAX_AGE (pbo\-catalog.service)
@@ -185,7 +185,7 @@ remove staged archives older than PVE_STAGING_TTL (mount links: PVE_STAGING_LINK
 upload an archive a PVE backup job wrote to the pbo spool (the vzdump hook runs this; guest lock only, cache and offsite)
 .TP
 .B ingest \-\-pending
-ingest spool archives older than INGEST_PENDING_MIN (10 min) unless vzdump runs, and copy offsite the ingested snapshots whose copy failed
+put back archives an interrupted ingest left, ingest spool archives older than INGEST_PENDING_MIN (10 min) unless vzdump runs, and copy offsite every snapshot whose copy failed (backup, batch, backup\-host, ingest); one gone from the cache is reported lost (non\-zero exit). Without an offsite tier the copy records are removed
 .TP
 .B integrate status
 the Proxmox integration: mode, PVE versions, plugin, storage, hook, spool, catalogue, readiness stamp, PVE jobs to pbo, the storage.cfg/vzdump.conf recipe
@@ -206,10 +206,10 @@ prepare, then register: the hook line and the stamp before the storage, the mode
 the storage for browsing and restores only: no spool path, no hook, no backup target (not with integrated: only PVE jobs back up there)
 .TP
 .B integrate disable [\-\-yes]
-back to standalone: mode first, then the readiness stamp, hook, storage and timer go (refused while an enabled PVE job writes to pbo)
+back to standalone: mode first, then the readiness stamp, hook, storage and timer go; a script: line prepare moved into VZDUMP_CHAIN_HOOK is put back into vzdump.conf (refused while an enabled PVE job writes to pbo)
 .TP
 .B key export \-\-to <file>|\- [\-\-force] [\-\-no\-ssh\-key | \-\-ssh\-key <file>]
-the disaster\-recovery export: the repos, the DR key (RESTIC_PASSWORD), the rest\-server login, RESTIC_SFTP_COMMAND with the SSH private key it logs in with (as ssh \-G resolves it; not with \-\-no\-ssh\-key; \-\-ssh\-key: that file only; several default keys and none named: 78) and the server's known_hosts entries, RESTIC_ENV_FILE's lines and the credentials files it names. Written atomically, mode 0600 (an existing file only with \-\-force; never through a symlink or into a directory others can write), or to stdout (\-). The list of what it holds, and of what it does not, goes to stderr: store it off this host, delete it here
+the disaster\-recovery export: the repos, the DR key (RESTIC_PASSWORD), the rest\-server login, RESTIC_SFTP_COMMAND with the SSH private key it logs in with (as ssh \-G resolves it; not with \-\-no\-ssh\-key; \-\-ssh\-key: that file only; several default keys and none named: 78) and the server's known_hosts entries, RESTIC_ENV_FILE's lines and the credentials files it names. Written atomically, mode 0600 (an existing file only with \-\-force; never through a symlink or into a directory others can write), or to stdout (\-). The list of what it holds, and of what it does not, goes to stderr: store it off this host, delete it here. The export is recorded (STATE_DIR/ key\-export.json, no secret); doctor warns until the DR key is exported and again after it changes
 .TP
 .B help
 this list (also \-h, \-\-help; with \-\-json: {usage})
@@ -218,14 +218,17 @@ this list (also \-h, \-\-help; with \-\-json: {usage})
 .B 0
 ok
 .TP
+.B 1
+something to do (config migrate \-\-check)
+.TP
 .B 64
 usage
 .TP
 .B 65
-bad data
+bad data (restore: no such snapshot or its read failed)
 .TP
 .B 69
-unavailable (doctor: problems found)
+unavailable (a repo that does not open; doctor: problems found)
 .TP
 .B 70
 internal error
@@ -238,6 +241,9 @@ busy (lock held or queued)
 .TP
 .B 78
 config error
+.TP
+.B 143
+stopped by SIGTERM (a unit's time limit or a shutdown)
 .SH FILES
 .TP
 .I /etc/pbo/config
@@ -265,11 +271,12 @@ another config file than
 .TP
 .B PBO_REPO
 .BR cache " or " offsite :
-the repo list, restore and the other readers use, that tier alone (restore,
-fetch and restore\-host do not fall back to the other tier; \-\-tier does)
+the tier list, usage, guests, restore, fetch, test\-restore and restore\-host
+read, alone: it wins over \-\-tier, and restore, fetch and restore\-host do not
+fall back to the other tier
 .TP
 .B PBO_NO_NOTIFY
-1: send no alert
+1: send no alert (a command run on a terminal sends none anyway)
 .TP
 .B PBO_AUDIT_USER
 who the run is for, in the audit log and as a job's started_by (default:

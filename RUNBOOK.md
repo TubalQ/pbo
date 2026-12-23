@@ -25,7 +25,10 @@ On a host that replaces a lost one, give init the same target: it finds the repo
 there and asks for its DR key instead of making a new one. Give it the export you
 kept (`pbo key export` wrote it; a file with a `RESTIC_PASSWORD=` line), or type the
 key; init keeps it only once it opens the repo. Then restore as in [Restore with the
-tool](#restore-with-the-tool).
+tool](#restore-with-the-tool). In cached mode init also creates a new cache repo,
+which re-uploads every guest on its first copy offsite unless you create it from
+the offsite repo first ([A new cache next to an existing
+offsite](#a-new-cache-next-to-an-existing-offsite)).
 
 Neither `install.sh` nor the package installs the old name of the tool,
 `lxc-offsite`. A `lxc-offsite` link an older `install.sh` made is left in place
@@ -34,8 +37,9 @@ on an upgrade (it still runs pbo); remove it once nothing calls it.
 ### Removing pbo
 
 From the packages: `pbo timers disable all`, then `apt remove pbo-pve-storage
-pbo` (`purge` also removes what pbo wrote in `/etc`: the logrotate file and
-pbo's own timer drop-ins, never `/etc/pbo`). The prerm of `pbo-pve-storage` refuses while a `pbo` storage or
+pbo` (`purge` also removes what pbo wrote in `/etc`: the logrotate file, pbo's own
+timer drop-ins and, on a single node, the notification templates it copied that
+are still unchanged; never `/etc/pbo`). The prerm of `pbo-pve-storage` refuses while a `pbo` storage or
 pbo's hook line is configured (`pbo integrate disable` first), then stops
 `pbo-mount.service` and disables `pbo-catalog.timer`.
 
@@ -138,6 +142,28 @@ timers as they were. Every change goes through `pbo config set`.
   they are valid; a schedule is written with its timer drop-in.
 - **Last**, `pbo doctor --fix` applies the permission table and shows the report,
   then the summary.
+
+## Upgrading to 0.7.6
+
+Upgrade as for any 0.7 release (below). What changes for you:
+
+- Backups, run-schedule, `pbo ingest` and `pbo backup-host` no longer create a repo
+  that is missing: they stop with 69 and say why. A host set up with `pbo init` sees
+  no difference; a script that relied on the first backup creating the repo runs
+  `pbo init --repos-only` first. The first backup after the upgrade records the id
+  of each repo it backs up to (`STATE_DIR/repo-id/`), and later backups refuse a
+  repo with another id at that place (78).
+- `pbo doctor` warns "the DR key was never exported" until you run `pbo key export
+  --to FILE` once: the export is recorded now (`STATE_DIR/key-export.json`). It warns
+  again after `pbo rotate-key`, until the new key is exported.
+- With the packages, `/etc/logrotate.d/pbo` is no longer a conffile. An existing
+  file stays as it is on every upgrade; to take a newer template, delete the file
+  and reinstall the package.
+- `pbo backup-host` refuses any argument other than `--queue` (64).
+- The host backup has its own timer, `pbo-host-backup.timer`, off until you enable
+  it (`pbo timers enable host-backup`).
+- A command run on a terminal, and a usage error (64), no longer sends an alert. A
+  script that relied on such an alert runs without a terminal (`</dev/null`).
 
 ## Upgrading to 0.7
 
@@ -251,7 +277,8 @@ mode. The keys you are most likely to touch:
   a directory, or another restic backend (`s3:`, `b2:`, `azure:`, `gs:`, `swift:`,
   `rclone:`, with its credentials in `RESTIC_ENV_FILE`, below). A new value needs
   `--yes`: pbo moves no snapshot, and pointing it somewhere else orphans every
-  snapshot already in the old repo.
+  snapshot already in the old repo. Run `pbo init` after the change: backups never
+  create the repo.
 - `RESTIC_SFTP_COMMAND` is the full ssh command restic runs for an sftp repo, with
   host, port, key and the pinned host key. Without it restic runs `ssh <user>@<host>
   -s sftp` (port 22, the default keys). `pbo init` adds `-o ServerAliveInterval=30
@@ -333,7 +360,7 @@ pbo unlock                     # clear a stale repo lock after a killed run
 pbo rotate-key <file>          # rotate the repo password (DR key) to a new value
 pbo test-restore <vmid>        # restore a throwaway copy, boot it, destroy it
 pbo backup-host                # back up THIS host's config + rebuild metadata
-pbo restore-host <node> <ts> --to <dir> [--path <p>]   # extract host files
+pbo restore-host <node> <ts> --to <dir> [--path <p>] [--tier cache|offsite]   # extract host files
 ```
 
 Host backup (`backup-host`) captures the host's own config into
@@ -341,7 +368,10 @@ the same repo (`type=host`, shown as `host-<node>`): `/etc/pve`, networking,
 `/etc/pbo`, systemd units, cron and apt sources (`HOST_BACKUP_PATHS`), plus
 rebuild metadata (`pveversion -v`, the manual package list, storage/network
 layout). SSH keys and the DR key are excluded on purpose (`HOST_BACKUP_EXCLUDES`),
-so keep your own offline copy of those. `restore-host` extracts the files to a
+so keep your own offline copy of those. The rest of `/etc/pbo` is included,
+encrypted like every snapshot: `RESTIC_ENV_FILE` (backend credentials),
+`NTFY_CREDS_FILE` and the config with its ntfy token and `HEARTBEAT_URL`. Add them
+to `HOST_BACKUP_EXCLUDES` if they must not be in the repo. `restore-host` extracts the files to a
 directory; you copy them back to live paths (e.g. `/etc/pve`) by hand.
 
 It runs by hand unless `pbo-host-backup.timer` is enabled (`pbo timers enable
@@ -354,11 +384,12 @@ run is in `journalctl -u pbo-host-backup.service`.
 `verify` is structure-only by default; `VERIFY_READ_DATA=1 pbo verify` reads every
 pack (slow over SFTP) and `VERIFY_SUBSET=5% pbo verify` reads a cheap sample.
 
-To run nightly backups at 05:00 and weekly retention on Sunday 06:30 (`pbo init`
-offers these on a first setup):
+To run nightly backups at 05:00, weekly retention on Sunday 06:30 and the weekly
+integrity check, which is also the freshness alert of a standalone host (`pbo init`
+offers these three on a first setup):
 
 ```bash
-pbo timers enable backup prune   # pbo.timer: run-schedule, 05:00 daily; pbo-prune.timer: prune --if-owner, Sunday 06:30
+pbo timers enable default        # pbo.timer: run-schedule, 05:00 daily; pbo-prune.timer: prune --if-owner, Sunday 06:30; pbo-verify.timer: verify --scheduled, Wednesday 10:00
 pbo timers                       # each timer: enabled, its schedule, the next run
 journalctl -u pbo.service -f
 ```
@@ -416,8 +447,13 @@ prune or verify schedule.
 **A backup window.** `BACKUP_WINDOW_END=07:00` stops run-schedule from starting a
 guest after 07:00 (the first 07:00 after the run started; the guest already
 running finishes). The guests left over are reported as deferred (a warning, not a
-failure) and backed up by the next run. Throttle the upload instead, or as well,
-with `RESTIC_LIMIT_UPLOAD` (KiB/s; remote repos only).
+failure, exit 0) and backed up by the next run. `BACKUP_WINDOW_START=22:00` adds a
+start bound: a run that starts outside START to END (the range may wrap past
+midnight), such as pbo.timer catching up after the host was down or a manual run
+in the day, starts no guest and reports them all as deferred. Throttle the upload
+instead, or as well, with `RESTIC_LIMIT_UPLOAD` (KiB/s; remote repos only);
+`RESTIC_LIMIT_DOWNLOAD` limits restores, verify and the reads of a copy the same
+way.
 
 ## Restore with the tool
 
@@ -502,6 +538,16 @@ backend, export the variables of `RESTIC_ENV_FILE` first (`set -a; .
 /etc/pbo/restic.env; set +a` in that shell). This form works with SFTP targets
 such as a Storage Box.
 
+For a rest-server repo, drop the `-o sftp.command=...` and give restic the login
+from the export (pbo passes it the same way); add `--cacert <file>` when the config
+has `RESTIC_CACERT` (the export holds only its path: copy the certificate from the
+server):
+
+```bash
+export RESTIC_REST_USERNAME="$(v RESTIC_REST_USERNAME)" RESTIC_REST_PASSWORD="$(v RESTIC_REST_PASSWORD)"
+R() { restic -r "$REPO" --password-file /etc/pbo/restic-pass "$@"; }
+```
+
 The key is a single point of failure. restic encrypts everything, so without the
 password you cannot even list the snapshots. Keep it in a password manager and
 offline, and test a recovery from a clean machine at least once.
@@ -516,7 +562,8 @@ so you get cluster-wide dedup with no central coordinator. Points to remember:
 - You can share the non-secret config through `/etc/pve/pbo/config` (`pbo config set
   --shared`) so you edit it once. The local file still wins where they differ. Keys
   that run a program or describe one node (`RESTIC_SFTP_COMMAND`, `RESTIC_BIN`,
-  `RESTIC_ENV_FILE`, `PVE_STORAGE_ID`, ...) are ignored there: set them per node.
+  `VZDUMP_CHAIN_HOOK`, `RESTIC_ENV_FILE`, `HEARTBEAT_URL`, `PVE_STORAGE_ID`, ...)
+  are ignored there: set them per node.
 - Prune from one node only, or set `PRUNE_OWNER`, because prune takes an exclusive
   lock.
 - Stagger the backup times per node (`pbo config set SCHEDULE_BACKUP ...` on each
@@ -595,15 +642,23 @@ Only with `PBO_INTEGRATION=both` or `integrated` (README, "Proxmox GUI").
   first in every phase of every backup. It must be a root-owned regular file that
   group and others cannot write, in directories they cannot write; otherwise
   every backup on the node fails until it is fixed, and `pbo doctor` says why.
-  `pbo integrate disable` gives `vzdump.conf` its `script:` line back.
+  `pbo integrate disable` gives `vzdump.conf` its `script:` line back (only a line
+  that prepare moved, and only while the hook still passes those checks). pbo's own
+  hook has to be installed for it: `install.sh` installs it in every mode, but with
+  the packages it ships only in `pbo-pve-storage`, so without that package every
+  backup that would run the chained hook fails, and doctor says why.
 - **Back to standalone.** Delete or disable the Proxmox jobs that target `pbo`
   (pbo never edits jobs.cfg), then `pbo integrate disable --yes` and
   `./install.sh --integration standalone`. The pbo timer backs up every guest
   again from the next night.
 - **Rebuilding the host.** Install pbo, restore `/etc/pbo` and the DR key, run
-  `./install.sh --integration both`, `pbo integrate enable both`, then recreate the
-  Proxmox jobs from your recipe. The snapshots are all in the repos; the catalogue
-  is rebuilt from them.
+  `./install.sh --integration both` (or install both packages), then `pbo init
+  --repos-only`: it opens the offsite repo and creates the cache repo, which a backup
+  never does (without it every backup stops with 69). Create the cache from the
+  offsite repo first, or the next copies upload every guest again ([A new cache next
+  to an existing offsite](#a-new-cache-next-to-an-existing-offsite)). Then `pbo
+  integrate enable both`, and recreate the Proxmox jobs from your recipe. The
+  snapshots are all in the repos; the catalogue is rebuilt from them.
 
 ## Moving the cache directory
 
@@ -701,7 +756,8 @@ cache is moved only while it is empty.
   `pbo-verify.timer`, weekly by default (`SCHEDULE_VERIFY`), so a stall can stay
   silent for up to `DOCTOR_MAX_AGE` plus a week. For daily coverage standalone,
   set `HEARTBEAT_URL` or a more frequent `SCHEDULE_VERIFY`. The alert repeats at
-  most once a day while the same guests stay stale.
+  most once a day while the same guests stay stale. `FRESHNESS_ALERT=false` turns
+  it off.
 - **"the guest was running before its stop-mode backup and is not running now".**
   vzdump starts a guest it stopped again, also after a failure; this one stayed
   down (a start that failed, a cancelled job). Start it (`pct start` / `qm start`)
@@ -745,14 +801,39 @@ cache is moved only while it is empty.
   minutes".** pbo is staging the archive in the background (an offsite-only one is
   copied out with `restic dump`, a snapshot that new is not in
   the mount yet for a while). Try again; the staging logs are in `/var/lib/pbo/jobs/stage-*`.
-- **A Proxmox backup job to `pbo` failed at job-end.** Its archives are in the cache
-  repo but not offsite (or still in the spool). `pbo ingest --pending` finishes them;
-  `pbo doctor` fails while one waits for longer than `PVE_SPOOL_MAX_AGE`.
+- **A Proxmox backup job to `pbo` failed at job-end.** See "A Proxmox job to `pbo`
+  failed" in [The Proxmox integration](#the-proxmox-integration).
 - **Exit 69, "the cache repo ... does not open: is the disk it is on mounted?"**
   Backups open the repo that is there and never create one (only `pbo init`
   does). Mount the disk or import the pool (the message names the mount point
   when fstab or ZFS says one belongs there) and run the backup again. A new,
-  empty cache on purpose: `pbo init`.
+  empty cache on purpose: `pbo init` (see the next point first). In offsite-only
+  mode (`LOCAL_REPO=false`) the message is "the offsite repo ... does not open":
+  check the login, the network and `RESTIC_ENV_FILE`; after a change of
+  `RESTIC_OFFSITE_REPO`, run `pbo init`.
+- **A new cache next to an existing offsite.** `pbo init` creates a missing cache
+  repo with chunker parameters of its own, not those of the offsite repo. The
+  chunks then differ, so the next copy of every guest uploads it in full again, and
+  the offsite repo holds both until retention removes the old snapshots. To avoid
+  that, create the cache repo from the offsite repo before `pbo init` (it then opens
+  it), with the paths of your config:
+
+  ```bash
+  restic init -r /var/cache/pbo/repo --password-file /etc/pbo/restic-pass \
+      --from-repo "$REPO" --from-password-file /etc/pbo/restic-pass \
+      --copy-chunker-params -o sftp.command="$SFTP"
+  pbo init --repos-only
+  ```
+
+  `/var/cache/pbo/repo` is `RESTIC_CACHE_REPO`, `REPO` is `RESTIC_OFFSITE_REPO` and
+  `SFTP` is `RESTIC_SFTP_COMMAND`, as in [Recovery without the
+  tool](#recovery-without-the-tool-if-the-script-is-broken-or-gone). Without a
+  `RESTIC_SFTP_COMMAND` drop the `-o sftp.command=...`; for another backend export
+  the variables of `RESTIC_ENV_FILE` in that shell first (`set -a; .
+  /etc/pbo/restic.env; set +a`), and for a rest-server its login as shown there.
+  When CACHE_DIR did not exist before, restic created it 0700: run `pbo doctor
+  --fix` afterwards, which gives it pbo's permission rule (an unprivileged CT's
+  backup passes it through an ACL entry).
 - **Exit 78, "the cache repo ... has the id X, but pbo backed up to Y".** The
   repo at the configured place is not the one pbo wrote to before (another disk,
   an empty repo made on an unmounted mount point). Find the right one; if the repo
@@ -774,6 +855,16 @@ cache is moved only while it is empty.
   between taking the archive out of the spool and uploading it.
   `pbo ingest --pending` (or the next backup of the guest) puts it back into the
   spool and uploads it.
+- **`NOT COVERED` in `pbo guests`, or a doctor warning that a guest is not
+  covered.** With an explicit `BACKUP_ORDER`, a guest of this node that the list
+  leaves out, that no Proxmox job owns and that has no `pbo-skip` tag. Add it to the
+  list, tag it `pbo-skip`, or go back to `BACKUP_ORDER=auto`.
+- **A restore test fails at the stage `check`.** A `TR_CHECK` entry of that guest
+  failed in the booted copy, or timed out (`TR_CHECK_TIMEOUT`). `pbo
+  restore-report` names the check.
+- **Doctor warns about offsite copies recorded without an offsite tier.** Offsite
+  was turned off (`OFFSITE_ENABLED=false` or an empty `RESTIC_OFFSITE_REPO`) while
+  copies waited. They pin nothing any more; `pbo ingest --pending` removes them.
 
 ## Where things live
 
@@ -788,7 +879,7 @@ cache is moved only while it is empty.
 | Jobs | `/var/lib/pbo/runs/<id>/` (meta, log, result); per-run command logs in `/var/lib/pbo/jobs/` |
 | Restore-test evidence | `/var/lib/pbo/restore-tests.jsonl`, `restore-report.{json,txt}` |
 | Locks | `/run/pbo/` (root only; `pbo.config` while the config is written, `pbo.cache` while the cache moves) |
-| systemd | `pbo.timer`, `pbo-prune.timer`, `pbo-verify.timer`, `pbo-test-restore.timer` (+ `.service`); with the integration `pbo-catalog.timer`, `pbo-mount.service`; on a janitor `pbo-janitor.timer`. A schedule other than the default: `/etc/systemd/system/<timer>.d/schedule.conf` |
+| systemd | `pbo.timer`, `pbo-prune.timer`, `pbo-verify.timer`, `pbo-test-restore.timer`, `pbo-host-backup.timer` (+ `.service`; the last two are off until enabled by name); with the integration `pbo-catalog.timer`, `pbo-mount.service`; on a janitor `pbo-janitor.timer`. A schedule other than the default: `/etc/systemd/system/<timer>.d/schedule.conf` |
 | Proxmox integration | plugin `/usr/share/perl5/PVE/Storage/Custom/PboPlugin.pm`, hook `.../pbo/vzdump-hook`, catalogue `/var/lib/pbo/catalog/index.json`, spool `PVE_SPOOL_DIR`, staging `PVE_STAGING_DIR`, an ingest in progress `/var/lib/pbo/ingest-inflight/` |
 | Retries and repo ids | offsite copies pending (any mode) `/var/lib/pbo/ingest-copy/`; the id of each repo pbo backs up to `/var/lib/pbo/repo-id/` |
 | Source | `github.com/TubalQ/pbo` |

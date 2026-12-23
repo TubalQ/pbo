@@ -3,7 +3,7 @@
 Versions follow [semver](https://semver.org/). Until 1.0, a minor bump can change
 behaviour; the entry says so when it does.
 
-## Unreleased
+## 0.7.6 (unreleased)
 
 ### Fixed
 
@@ -72,7 +72,6 @@ behaviour; the entry says so when it does.
 - **A failed or empty vzdump left a partial dump below CACHE_DIR** until the
   next backup of the guest; it is removed at once now, as is the dump of a
   backup whose upload failed.
-
 - **A restic prune that failed after its forget looked like a successful
   prune**: the error was swallowed, `pbo prune` exited 0 and the repo kept
   growing. It exits 69 now, names the tier in `failed_tiers` and the new
@@ -98,14 +97,28 @@ behaviour; the entry says so when it does.
   everywhere without a word**: every node's `prune --if-owner` skipped.
   That prune now fails with 78 and alerts, and doctor warns (it also says
   which node prunes).
+- **An alert could carry a credential that the log line masked**: an error
+  message with a URL holding a user and password (or a token in its query)
+  was masked in the log but sent as it was to ntfy and the Proxmox
+  notifications. Alerts get the same masking as the log line now, also the
+  first error a scheduled run keeps for its one summary alert.
+- **A janitor command started as root could lock the janitor out of its own
+  locks**: before it re-ran itself as `JANITOR_USER`, pbo made STATE_DIR, its
+  jobs directory and LOCK_DIR as root, so with LOCK_DIR below the janitor's
+  state directory its prune and verify stopped with 73. Root makes none of
+  them now; the janitor user does. A janitor where an older version already
+  made them as root: `pbo doctor --fix` as root gives STATE_DIR and LOCK_DIR
+  back to `JANITOR_USER`; the jobs directory below STATE_DIR it does not
+  check, so change its owner by hand (`chown <JANITOR_USER>: <STATE_DIR>/jobs`).
 - **A guest that ran before its stop-mode backup and stayed down after it
   went unnoticed.** pbo checks it after the dump (also when the dump failed
   or the run was cut off) and logs an error, which alerts; it does not start
   the guest itself.
 - **The per-run logs in `STATE_DIR/jobs` were never removed** (vzdump's and
-  restic's output, one per backup). `pbo prune` and run-schedule remove the
-  ones older than `JOB_LOG_DAYS`. The description of `JOB_KEEP` said
-  `STATE_DIR/jobs`; it keeps the background jobs of `STATE_DIR/runs`.
+  restic's output, one per backup). `pbo prune` (on a janitor too),
+  run-schedule and `pbo job start` remove the ones older than
+  `JOB_LOG_DAYS`. The description of `JOB_KEEP` said `STATE_DIR/jobs`; it
+  keeps the background jobs of `STATE_DIR/runs`.
 - **A restore said "no snapshot" when the repo could not be read, and
   dropped restic's error.** `pbo restore`, `fetch`, `test-restore` and
   `restore-host` threw restic's stderr away: a refused login, a missing
@@ -168,7 +181,6 @@ behaviour; the entry says so when it does.
   temporary file in the same directory, flushed, renamed, the directory
   flushed), so a power cut leaves the old file or the new one, never an
   empty one.
-
 - **A janitor installed from the package could not write its logs after
   the first rotation**: the package ships `/etc/logrotate.d/pbo` with
   `create 0600 root root` and no `su` (right for a host), so logrotate
@@ -204,6 +216,12 @@ behaviour; the entry says so when it does.
   the logrotate file, the old `lxc-offsite` link, the notification
   templates (single node). A janitor gets its own list (the old link too:
   older versions made it there as well).
+- **The apt workflow stopped on a release candidate**: GitHub stores a `~`
+  in an asset name as `.`, so `sha256sum -c` found no `pbo_X~rcN_all.deb`.
+  `packaging/check-release-debs.sh` checks each package against the hash in
+  its own `.sha256` by content (a changed package, a missing `.sha256` or
+  one without its package fails), a failed download stops the run, and CI
+  names a candidate's files as GitHub stores them before it attaches them.
 
 ### Added
 
@@ -223,7 +241,10 @@ behaviour; the entry says so when it does.
   size, so a shortfall is a warning there. The part only guessed from disk
   sizes (LVM, directory storages) is a warning too, since a dump of a thin
   disk is much smaller than the disk: a backup that ran before does not
-  stop on a guess. `0` turns the check off.
+  stop on a guess. `0` turns the check off. This is new: a guest whose
+  ZFS-measured dump does not fit on a non-compressing CACHE_DIR now fails
+  preflight where 0.7.5 ran the dump; lower `PREFLIGHT_CACHE_FREE_PCT` or set
+  it to `0` to keep the old behaviour.
   Ingest warns when the cache has less room than the archive's size (the
   archive is renamed, which takes no space; the repo may grow by up to that).
 - **The repository id per tier** (`STATE_DIR/repo-id/cache`, `.../offsite`):
@@ -241,7 +262,6 @@ behaviour; the entry says so when it does.
   newer than their guest's newest offsite one with no copy recorded
   (`doctor --fix` records them for the retry); a warning when CACHE_DIR is
   below a mount point with nothing mounted on it.
-
 - **A freshness alert (a dead man's switch on the host)**:
   `pbo verify --scheduled` (the verify timer) and the new
   `pbo catalog refresh --alert-stale` (the catalogue timer of the Proxmox
@@ -317,8 +337,11 @@ behaviour; the entry says so when it does.
   pbo's checks; a key set by hand never becomes a `script:` line, and
   vzdump.conf is not created for it. In standalone mode doctor warns when
   vzdump.conf runs a different hook script than `VZDUMP_CHAIN_HOOK`, since
-  pbo's own backups then run only the key's hook.
-
+  pbo's own backups then run only the key's hook. The key needs pbo's vzdump
+  hook on the node: `install.sh` installs it in every mode now (it did only
+  with `--integration both|integrated`, so on a standalone host every backup
+  failed with "pbo's vzdump hook ... is missing"); with the packages the hook
+  ships in `pbo-pve-storage`, so install that package to use the key.
 - **CI: the suites as root**: a job runs `tests/all.sh` as root in a Debian
   trixie container (`tests/container/root-suite.sh`), so a pull request
   runs the checks a plain user skips (owners, `setpriv`, `runuser`, the
@@ -354,10 +377,9 @@ behaviour; the entry says so when it does.
 
 - **The storage plugin is tested with qemu-server 9.2.26 and pve-container
   6.1.30** (Proxmox VE 9.3.1, libpve-storage-perl 9.1.26 as before): the
-  plugin's `%TESTED` and `INTEG_TESTED` say so, after
+  plugin's `%TESTED` and `PVE_TESTED` (lib/pve_versions.sh) say so, after
   `tests/integration/pve-storage.sh --load-only` and `--full` on such a
   host. doctor and the task log no longer warn about them there.
-
 - **`/etc/logrotate.d/pbo` is no longer a conffile of the `pbo` package**: a
   janitor's `pbo doctor --fix` (which the postinst runs) rewrites it, which a
   maintainer script must not do to a conffile, and dpkg then stopped every
@@ -372,6 +394,10 @@ behaviour; the entry says so when it does.
   file. `install.sh` installs are unchanged.
 - **`pbo backup-host` takes `--queue` and refuses other arguments** (64; it
   ignored them before).
+- **`prune --if-owner` fails (78) when `PRUNE_OWNER` names no node of the
+  cluster** instead of skipping (see Fixed): a cluster with a stale or
+  mistyped `PRUNE_OWNER` gets a failing `pbo-prune.timer` and an alert until
+  it is corrected or unset.
 - **`pbo integrate prepare|enable` with a foreign `script:` in vzdump.conf**
   still refuses without `--chain-hook`, but on a terminal it asks first (not
   with `--yes`), and the refusal names `--chain-hook`.
@@ -397,8 +423,9 @@ behaviour; the entry says so when it does.
   changed: doctor warns, and running `pbo init` again with the target kept
   adds them (RUNBOOK, "Configuration").
 - **`pbo.service` gives vzdump 10 minutes to clean up when it is stopped**
-  (`TimeoutStopSec=10min`). Its start limit stays `infinity` by default, the
-  old behaviour, because a first full upload can take days. Once that is
+  (`TimeoutStopSec=10min`). Its start timeout (`TimeoutStartSec`) stays
+  `infinity` by default, the old behaviour, because a first full upload can
+  take days. Once that is
   done, a bound is recommended, so that a run hung on a dead connection
   cannot block the following nights: `systemctl edit pbo.service`,
   `[Service]` `TimeoutStartSec=23h` (RUNBOOK, "The nightly run hangs"). The
@@ -460,7 +487,6 @@ behaviour; the entry says so when it does.
   `started_by` and `via` and the audit log record); whom `JOB_MAX_PER_USER`
   counts (`started_by`). The flags, the JSON fields and both keys are
   unchanged.
-
 - **A test suite that cannot run is reported, never passed**: a suite that
   skips as a whole (restic, jq or perl missing, no POSIX ACLs) exits 77;
   `tests/all.sh` names it under its header and in a closing "skipped"

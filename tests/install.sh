@@ -282,7 +282,7 @@ out="$(MOCK_SYSTEMCTL_ENABLED="" F both '')"
 [[ "$out" == *"pbo init offers to enable the timers (the restore test only on a yes). By hand instead:
   pbo timers enable backup                 (backups, nightly: SCHEDULE_BACKUP)
   pbo timers enable prune                  (prune, weekly: SCHEDULE_PRUNE)
-  pbo timers enable verify                 (integrity, weekly, 1/12 of the data per run: SCHEDULE_VERIFY)
+  pbo timers enable verify                 (integrity, weekly, 1/VERIFY_ROTATE of the data per run: SCHEDULE_VERIFY)
   pbo timers enable test-restore           (restore test, weekly, one guest per run: SCHEDULE_TEST_RESTORE)
   pbo timers enable host-backup            (this host's configuration, daily: SCHEDULE_HOST_BACKUP)
 '$fm/sbin/pbo timers' shows when each runs"* \
@@ -450,7 +450,7 @@ out="$(MOCK_SYSTEMCTL_ENABLED="$all_timers pbo-catalog.timer" F both both)"
 rm -f "$fm/pve/.members"
 # the integration files' line says whether pbo-catalog.timer is enabled
 out="$(MOCK_SYSTEMCTL_ENABLED="pbo-catalog.timer" F both both inst_integration_files)"
-[[ "$out" == *"pbo-catalog.timer (enabled)"* && -x "$fm/lib/vzdump-hook" && -f "$fm/units/pbo-catalog.timer" ]] \
+[[ "$out" == *"pbo-catalog.timer (enabled)"* && -f "$fm/units/pbo-catalog.timer" ]] \
     && ok "integration files: pbo-catalog.timer shown as enabled when it is" || bad "integration files enabled: $out"
 out="$(MOCK_SYSTEMCTL_ENABLED="" F both both inst_integration_files)"
 [[ "$out" == *"pbo-catalog.timer (not enabled: 'pbo integrate enable' starts it)"* ]] && ok "integration files: ... and as not enabled when it is not" || bad "integration files off: $out"

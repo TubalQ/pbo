@@ -597,6 +597,8 @@ menu_help() {
     printf '                  backup, and the next scheduled run.\n'
     printf '    %s6 Restore%s      Pick a guest, then a snapshot (newest first), then a new vmid and\n' "$B" "$Z"
     printf '                  storage. A host snapshot instead extracts its files to a directory.\n'
+    printf '                  When the offsite tier cannot be read or holds no archive, it lists\n'
+    printf '                  and restores from the cache tier.\n'
     printf '    %s7 Maintenance%s  See below.\n\n' "$B" "$Z"
 
     printf '  %sMaintenance%s\n' "$B" "$Z"

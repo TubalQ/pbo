@@ -23,8 +23,16 @@ writes it (atomically, the file's owner, mode and ACL kept),
 .B pbo config check
 reads it the way every command does, and
 .B pbo config template
-prints the annotated example. A key the reader does not know, a value its type
-refuses or shell code stops every command with exit 78.
+prints the annotated example. A line the reader cannot read (shell code, an
+unclosed quote, an export of anything but a proxy variable) stops every command
+with exit 78. A key it does not know (ignored) and a value its type refuses are
+warnings, which
+.B pbo config check
+and
+.B pbo doctor
+list;
+.B pbo config set
+refuses both.
 .PP
 Secret keys are never printed. A key marked per node or naming a program is
 ignored in the cluster-shared file.
@@ -58,7 +66,7 @@ enum:snapshot,suspend,stop, default snapshot. vzdump \-\-mode for every guest no
 vmids\-csv. these vmids are also backed up with \-\-mode stop (comma\-separated)
 .TP
 .B PREFLIGHT_POOL_FREE_PCT
-int:0:, default 150. preflight: the ZFS pool of a guest needs this much free space, in percent of what its backed\-up volumes use
+int:0:, default 150. preflight: the ZFS dataset of the storage of a guest (its storage.cfg pool, e.g. rpool/data) needs this much available space (zfs get available: a quota or reservation counts), in percent of what its backed\-up volumes use
 .TP
 .B PREFLIGHT_CACHE_FREE_PCT
 int:0:, default 110. preflight: CACHE_DIR needs this much free space, in percent of the estimated uncompressed dump of the guest (from ZFS; a guess from disk sizes, or a CACHE_DIR on a compressing filesystem, only warns); 0 = no check
@@ -132,7 +140,7 @@ timespan, default 15m, janitor only. RandomizedDelaySec= of pbo\-janitor.timer
 .SS retention (applied by the pbo\-prune.timer, or `pbo prune`)
 .TP
 .B KEEP_LOCAL
-int:1:, default 2. local cache repo: snapshots kept per guest
+int:1:, default 2. local cache repo: snapshots kept per guest (one still waiting for its offsite copy is kept on top of these)
 .TP
 .B RESTIC_KEEP_LAST
 int:1:, default ${KEEP_LOCAL}. local cache repo: keep\-last per guest (follows KEEP_LOCAL)
@@ -175,7 +183,7 @@ path, default /etc/pbo/ntfy.creds. alternative: NTFY_URL / NTFY_TOKEN / NTFY_TOP
 name, default NTFY_TOPIC. the key in NTFY_CREDS_FILE that holds the topic (for a file shared with other tools)
 .TP
 .B NOTIFY_LEVEL
-enum:,fail,warn,all. fail: failures only | warn: + warnings | all: + every successful run
+enum:,fail,warn,all. fail: failures only | warn: + warnings | all: + every successful run; empty = fail (all while the deprecated NTFY_ON_SUCCESS=true)
 .TP
 .B NOTIFY_PVE
 enum:auto,true,false, default auto. Proxmox notifications: auto | true | false
@@ -292,7 +300,7 @@ path. the HTTP password of that user, 0600
 path. the self\-signed cert of the server, pinned (restic \-\-cacert)
 .TP
 .B PBO_ROLE
-enum:host,janitor, default host. host | janitor (install.sh \-\-janitor; see etc/config.janitor.example)
+enum:host,janitor, default host. host | janitor (install.sh \-\-janitor; see config.janitor.example in /usr/share/doc/pbo/examples or etc/ of the source)
 .TP
 .B JANITOR_USER
 string, default restic, janitor only. janitor: the user rest\-server runs as; root re\-execs pbo as this user
@@ -333,7 +341,7 @@ enum:standalone,both,integrated, default standalone. standalone | both | integra
 string, default computed at run time, per node. the pbo storage in PVE: pbo on a single node, pbo\-<node> in a cluster (an entry pbo made for this node keeps its id)
 .TP
 .B PVE_SPOOL_DIR
-dir, default ${CACHE_DIR}/spool. PVE jobs write here (same filesystem and mount as CACHE_DIR: ingest renames into it); the default follows CACHE_DIR
+dir, default ${CACHE_DIR}/spool. PVE jobs write here (same filesystem and mount as CACHE_DIR: ingest renames the archives from here into CACHE_DIR); the default follows CACHE_DIR
 .TP
 .B PVE_STAGING_DIR
 dir, default ${CACHE_DIR}/staging. archives staged for a restore from the PVE GUI; the default follows CACHE_DIR
@@ -384,14 +392,14 @@ path, default /etc/vzdump.conf. its storage: line is the default for jobs withou
 path, default /etc/pve/storage.cfg. read when `pvesh get /storage` fails
 .TP
 .B VZDUMP_LOCK
-path, default /var/run/vzdump.lock. the vzdump node lock: `ingest \-\-pending` waits for no running vzdump
+path, default /var/run/vzdump.lock. the vzdump node lock: while vzdump holds it, `ingest \-\-pending` leaves the spool archives for its next run and a cache move does not start
 .TP
 .B PBO_PVE_PLUGIN_PATH
 path, default /usr/share/perl5/PVE/Storage/Custom/PboPlugin.pm. where `pbo integrate` and doctor look for the plugin
 .TP
 .B PBO_VZDUMP_HOOK
 command, names a program. the `script:` pbo puts in vzdump.conf; empty: the vzdump\-hook next to pbo
-.SS host backup (`pbo backup\-host`, manual only, tagged type=host)
+.SS host backup (`pbo backup\-host`, by hand or daily with pbo\-host\-backup.timer once enabled; tagged type=host)
 .TP
 .B HOST_BACKUP_PATHS
 list, default /etc/pve /etc/network/interfaces /etc/network/interfaces.d /etc/hosts /etc/hostname /etc/resolv.conf /etc/fstab /etc/vzdump.conf /etc/pbo /etc/systemd/system /etc/cron.d /etc/apt/sources.list /etc/apt/sources.list.d. what `pbo backup\-host` saves
@@ -565,7 +573,8 @@ integrated mode: the guest of the first backup (a PVE task) (vmid; the first\-ba
 .SH FILES
 .TP
 .I /etc/pbo/config
-the host's (or janitor's) configuration, mode 0600
+the configuration: mode 0600 root:root on a host, 0640 root:<JANITOR_USER> on a
+janitor
 .TP
 .I /usr/share/doc/pbo/examples/config.example
 the annotated example
