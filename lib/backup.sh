@@ -115,10 +115,13 @@ _chain_hook_dirs_ok() {
     done
 }
 
-# _chain_hook_check <path> → 0 when pbo may run it; CHK_WHY says why not
+# _chain_hook_check <path> → 0 when pbo may run it; CHK_WHY says why not.
+# CHK_REAL is the resolved file that was checked: run that, not <path>, so a
+# link in the middle of a chain (whose directory nobody checked) cannot be
+# swapped between the check and the run
 _chain_hook_check() {
     local p="$1" real st u m
-    CHK_WHY=''
+    CHK_WHY='' CHK_REAL=''
     if [[ ! "$p" =~ ^/[^[:space:]]+$ ]]; then
         CHK_WHY="'$p' is not an absolute path (VZDUMP_CHAIN_HOOK takes the path of one program, never a command line)"; return 1
     fi
@@ -134,6 +137,7 @@ _chain_hook_check() {
     if (( 8#$m & 8#022 )); then CHK_WHY="$p is writable by group or others (mode $m)"; return 1; fi
     _chain_hook_dirs_ok "$p" || return 1
     [[ "$real" == "$p" ]] || _chain_hook_dirs_ok "$real" || return 1
+    CHK_REAL="$real"
     return 0
 }
 

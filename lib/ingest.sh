@@ -623,7 +623,7 @@ _hook_chain_run() {
     for k in STOREID DUMPDIR VMTYPE HOSTNAME TARGET LOGFILE; do
         [[ "$(declare -p "$k" 2>/dev/null)" == "declare -x "* ]] && env+=("$k=${!k}")
     done
-    env -i PATH="${PATH:-/usr/sbin:/usr/bin:/sbin:/bin}" "${env[@]+"${env[@]}"}" "$h" "$@" </dev/null || rc=$?
+    env -i PATH="${PATH:-/usr/sbin:/usr/bin:/sbin:/bin}" "${env[@]+"${env[@]}"}" "$CHK_REAL" "$@" </dev/null || rc=$?
     (( rc == 0 )) || log_warn "pbo: the chained hook $h failed in phase ${1:-?}${3:+ of vmid $3} (exit $rc)"
     return "$rc"
 }

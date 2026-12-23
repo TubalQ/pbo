@@ -236,6 +236,8 @@ out="$(S '
         # tests/complete.sh (0.7.4): bash'"'"'s completion variables
         case "$k" in COMP_LINE|COMP_POINT) continue ;; esac
         case "$k" in PBO_CONFIG|PBO_CONFIG_LOADED|PBO_CONFIG_SHARED_LOADED) continue ;; esac   # set by load_config, not keys
+        # tests/alarms.sh: the alert state of one run (lib/common.sh), not keys
+        case "$k" in PBO_ALERT_ONCE|PBO_ALERT_SKIP|PBO_ALERT_FIRST_ERROR) continue ;; esac
         { _cs_env_switch "$k" || _cs_test_hook "$k"; } && continue
         _cs_has "$k" || printf "%s " "$k"
     done')"

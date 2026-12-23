@@ -772,6 +772,8 @@ log_error() { PBO_ERROR_LOGGED=1; _log ERROR "$@"; _alert_error "$*"; }
 PBO_ALERT_SKIP=0 PBO_ALERT_ONCE=0 PBO_ALERT_FIRST_ERROR=''
 _alert_error() {
     [[ "$PBO_ALERT_SKIP" != 1 ]] || return 0
+    # the alert leaves the host: the same masking as the log line (_log)
+    set -- "$(_mask_url "$1")"
     if [[ "$PBO_ALERT_ONCE" == 1 ]]; then
         [[ -n "$PBO_ALERT_FIRST_ERROR" ]] || PBO_ALERT_FIRST_ERROR="$1"
         return 0

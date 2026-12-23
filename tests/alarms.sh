@@ -334,6 +334,14 @@ wait "$pg" 2>/dev/null
     && ok "run_stream: after SIGTERM to the group the reader still drains the writer's cleanup output" \
     || bad "run_stream reader under SIGTERM: res=$(cat "$RUN/rs.res" 2>/dev/null) job=$(cat "$RUN/rs.job")"
 
+# an alert leaves the host: credentials in a repository URL are masked in it,
+# as they are in the log line (also the first error kept for a run-schedule)
+m="$(env -i PATH="$PATH" bash -c 'set -u; source lib/common.sh; notify_failure() { printf "%s|" "$1"; }
+    PBO_ALERT_SKIP=0 PBO_ALERT_ONCE=0; _alert_error "failed: rest:https://u:s3cr3t@backup.example/r sftp:u1@backup.example:/x"
+    PBO_ALERT_ONCE=1 PBO_ALERT_FIRST_ERROR=""; _alert_error "rest:https://u:s3cr3t@backup.example/"; printf "%s" "$PBO_ALERT_FIRST_ERROR"' 2>&1)"
+[[ "$m" != *s3cr3t* && "$m" != *u1@* && "$m" == *'https://***@backup.example/r'*'https://***@backup.example/' ]] \
+    && ok "an alert masks credentials in a repository URL" || bad "alert masking: $m"
+
 rm -rf "$RUN"
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 (( fail == 0 ))
