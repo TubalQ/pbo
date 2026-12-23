@@ -65,7 +65,7 @@ Prometheus metrics (also written to METRICS_FILE)
 send a test alert through ntfy and/or Proxmox notifications
 .TP
 .B doctor [\-\-fix [\-\-fix\-parents]] [\-\-perms\-only] | doctor \-\-report
-health check (repo, timer and its schedule, permissions, restic version, notification templates, per\-guest age); \-\-fix applies the permission table (modes, owners, the CACHE_DIR ACL), the timer drop\-ins and the Proxmox notification templates (audited, with \-\-dry\-run listed only), \-\-fix\-parents also lets unprivileged CTs pass the directories above CACHE_DIR (u:<uid>:\-\-x), \-\-perms\-only checks (or fixes) permissions alone. \-\-report: the environment for a bug report (versions, filesystem, backend types, tools; no host name, URL, path or secret)
+health check (repo, timer and its schedule, permissions, restic version, notification templates, per\-guest age); \-\-fix applies the permission table (modes, owners, the CACHE_DIR ACL), the timer drop\-ins and the Proxmox notification templates (audited, with \-\-dry\-run listed only); on a janitor also /etc/logrotate.d/pbo (rotation as JANITOR_USER), \-\-fix\-parents also lets unprivileged CTs pass the directories above CACHE_DIR (u:<uid>:\-\-x), \-\-perms\-only checks (or fixes) permissions alone. \-\-report: the environment for a bug report (versions, filesystem, backend types, tools; no host name, URL, path or secret)
 .TP
 .B guests
 every guest: policy, newest snapshot, staleness, last restore test
@@ -89,7 +89,7 @@ the pbo timers: enabled, the schedule and where it comes from (default or config
 write the timers' schedule drop\-ins from the config (<timer>.d/ schedule.conf; none for a default), daemon\-reload, restart the enabled ones whose schedule changed (install.sh and the .deb run it)
 .TP
 .B timers enable default|<name>...
-enable and start timers: default is pbo.timer, pbo\-prune.timer and pbo\-verify.timer (on a janitor pbo\-janitor.timer, which first gets User=/Group= JANITOR_USER in a drop\-in); a name is backup, prune, verify, test\-restore, catalog, janitor or the unit. The restore test boots guests: it is enabled only by name. The schedule drop\-ins are written first (as timers apply); a timer already enabled and running is left alone; \-\-dry\-run shows the plan
+enable and start timers: default is pbo.timer, pbo\-prune.timer and pbo\-verify.timer (on a janitor pbo\-janitor.timer, which first gets User=/Group= JANITOR_USER in a drop\-in); a name is backup, prune, verify, test\-restore, host\-backup, catalog, janitor or the unit. The restore test boots guests and host\-backup (backup\-host, daily) is new to an upgraded host: both are enabled only by name. The schedule drop\-ins are written first (as timers apply); a timer already enabled and running is left alone; \-\-dry\-run shows the plan
 .TP
 .B timers disable all|default|<name>...
 disable and stop timers (all: every pbo timer of this role)
@@ -133,17 +133,20 @@ list offsite archives (size, date; \-\-reasons adds retention bucket)
 .B usage
 repo size, dedup ratio, snapshot count
 .TP
-.B fetch <vmid> <ts>
-extract+verify one snapshot into the cache (no global lock)
+.B fetch <vmid> <ts> [\-\-tier cache|offsite]
+extract+verify one snapshot into CACHE_DIR/fetch\-<vmid> (no global lock); the archive stays there until removed (rm \-rf that dir)
 .TP
-.B restore <vmid> <ts> \-\-to N [\-\-storage S] [\-\-yes] [\-\-start] [\-\-keep\-network]
-restore to a new vmid (no global lock). The copy is isolated: NICs link_down, no autostart, no bind/device mounts, hooks or raw lxc lines. \-\-start boots it. \-\-keep\-network restores it exactly as the original was (disaster recovery): refused while the original still exists anywhere in the cluster
+.B restore <vmid> <ts> \-\-to N [\-\-storage S] [\-\-yes] [\-\-start] [\-\-keep\-network] [\-\-tier cache|offsite]
+restore to a new vmid (no global lock). The copy is isolated: NICs link_down, no autostart, no bind/device mounts, hooks or raw lxc lines. \-\-start boots it. \-\-keep\-network restores it exactly as the original was (disaster recovery): refused while the original still exists anywhere in the cluster. Restore and fetch read offsite (when enabled) or \-\-tier first, and the other tier when that one cannot be read or lacks the snapshot
+.TP
+.B restore <vmid> <ts> \-\-to N [\-\-storage S] [\-\-yes] [\-\-start] [\-\-isolate] [\-\-restricted]
+for scripts: \-\-isolate names the default (a usage error with \-\-keep\-network); \-\-restricted refuses a privileged container and \-\-keep\-network (exit 64), for a wrapper acting for a user who may not create one: the caller's own limit, pbo checks no permission
 .TP
 .B verify [\-\-scheduled]
-verify repo integrity (restic check); \-\-scheduled reads the next 1/VERIFY_ROTATE slice of the data (all of it over N runs)
+verify repo integrity (restic check); \-\-scheduled reads the next 1/VERIFY_ROTATE slice of the data (all of it over N runs), then alerts when a guest has no backup newer than DOCTOR_MAX_AGE
 .TP
 .B prune [\-\-if\-owner] [\-\-queue]  apply retention (cache keep\-last, offsite GFS); \-\-if\-owner: only on
-the PRUNE_OWNER node, \-\-queue: wait for a running backup
+the PRUNE_OWNER node (one that is no node of the cluster: 78), \-\-queue: wait for a running backup
 .TP
 .B unlock
 remove a stale restic repo lock (after a killed run)
@@ -151,23 +154,23 @@ remove a stale restic repo lock (after a killed run)
 .B rotate\-key <file>
 rotate the repo password (DR key) to the value in <file>
 .TP
-.B test\-restore <vmid>
-full restore to a throwaway vmid, boot, destroy (recorded as evidence)
+.B test\-restore <vmid> [\-\-tier cache|offsite] [\-\-restricted]
+full restore to a throwaway vmid, boot, destroy (recorded as evidence); reads one tier only: offsite when enabled, or \-\-tier. \-\-restricted: a privileged container fails the test (stage restricted), as restore \-\-restricted refuses it
 .TP
-.B test\-restore \-\-scheduled
-test the guest(s) that went longest without a test (TR_PER_RUN)
+.B test\-restore \-\-scheduled [\-\-tier cache|offsite]
+test the guest(s) that went longest without a test (TR_PER_RUN), among those with a snapshot in the tier the tests read
 .TP
 .B restore\-report [\-\-days N]
 restore\-test evidence: every test, its stages, coverage per guest
 .TP
-.B backup\-host
-back up THIS host's config + rebuild metadata (SSH/DR keys excluded)
+.B backup\-host [\-\-queue]
+back up THIS host's config + rebuild metadata (SSH/DR keys excluded); \-\-queue: wait for a running backup (pbo\-host\-backup.timer)
 .TP
-.B restore\-host <node> <ts> \-\-to <dir> [\-\-path <p>]
+.B restore\-host <node> <ts> \-\-to <dir> [\-\-path <p>] [\-\-tier cache|offsite]
 extract a host snapshot's files to <dir> (copy back by hand)
 .TP
-.B catalog refresh [\-\-out <file>]  write the index the Proxmox storage plugin reads (both tiers,
-read without locks; an unreadable tier keeps the old index)
+.B catalog refresh [\-\-out <file>] [\-\-alert\-stale]
+write the index the Proxmox storage plugin reads (both tiers, read without locks; an unreadable tier keeps the old index); \-\-alert\-stale: then alert when a guest has no backup newer than DOCTOR_MAX_AGE (pbo\-catalog.service)
 .TP
 .B catalog show
 the index
@@ -187,8 +190,8 @@ ingest spool archives older than INGEST_PENDING_MIN (10 min) unless vzdump runs,
 .B integrate status
 the Proxmox integration: mode, PVE versions, plugin, storage, hook, spool, catalogue, readiness stamp, PVE jobs to pbo, the storage.cfg/vzdump.conf recipe
 .TP
-.B integrate prepare [both|integrated] [\-\-yes]
-make this node ready for the pbo storage, which it does not add: the catalogue, the spool, the vzdump hook line, pbo\-catalog.timer and the readiness stamp STATE_DIR/pve\-ready.<id> (node, mode, paths, version) the storage plugin checks; a second run writes nothing. Without a mode: the one in use, and a catalogue\-only storage stays one
+.B integrate prepare [both|integrated] [\-\-chain\-hook] [\-\-yes]
+make this node ready for the pbo storage, which it does not add: the catalogue, the spool, the vzdump hook line, pbo\-catalog.timer and the readiness stamp STATE_DIR/pve\-ready.<id> (node, mode, paths, version) the storage plugin checks; a second run writes nothing. Without a mode: the one in use, and a catalogue\-only storage stays one. vzdump.conf with its own script: is refused, unless \-\-chain\-hook (or a yes on a terminal) moves it to VZDUMP_CHAIN_HOOK, which pbo's hook runs in every phase
 .TP
 .B integrate prepare both \-\-catalog\-only [\-\-yes]
 the same for a storage for browsing and restores only (no spool path, no hook line)
@@ -196,7 +199,7 @@ the same for a storage for browsing and restores only (no spool path, no hook li
 .B integrate register [\-\-gui] [\-\-yes]
 add the pbo storage to PVE (pvesm add), then set the mode, taken from the readiness stamp (78 without one: integrate prepare first); \-\-gui changes nothing in storage.cfg and prints the GUI path to add it instead (doctor warns until it is there). Prints the backup job to create (Datacenter \-> Backup, the storage, compression none, guests)
 .TP
-.B integrate enable <both|integrated> [\-\-yes]
+.B integrate enable <both|integrated> [\-\-chain\-hook] [\-\-yes]
 prepare, then register: the hook line and the stamp before the storage, the mode last. Its id is PVE_STORAGE_ID: pbo on a single node, pbo\-<node> (\-\-nodes <node>, pinned in the local config) in a cluster; an entry pbo already made for this node keeps its id
 .TP
 .B integrate enable both \-\-catalog\-only [\-\-yes]
@@ -262,10 +265,22 @@ another config file than
 .TP
 .B PBO_REPO
 .BR cache " or " offsite :
-the repo list, restore and the other readers use
+the repo list, restore and the other readers use, that tier alone (restore,
+fetch and restore\-host do not fall back to the other tier; \-\-tier does)
 .TP
 .B PBO_NO_NOTIFY
 1: send no alert
+.TP
+.B PBO_AUDIT_USER
+who the run is for, in the audit log and as a job's started_by (default:
+SUDO_USER, else the login); a wrapper that runs pbo for someone else sets it
+.TP
+.B PBO_AUDIT_VIA
+what started the run, in the audit log and as a job's via (default:
+.BR cli )
+.TP
+.B PBO_AUDIT_CLIENT
+the address the wrapper's user came from (an IP address), in the audit log
 .SH SEE ALSO
 .BR pbo.conf (5),
 .BR restic (1),

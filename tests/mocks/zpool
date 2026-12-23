@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
-# mock: zpool list -Hpo free <pool>
+# mock: zpool list -Hpo free <pool>, from $MOCK_ZPOOL_FREE ("<pool> <free>" per
+# line). Like the real zpool it takes pool names only: a dataset (rpool/data)
+# is refused, and so is a pool that is not listed.
 p="${*: -1}"
-awk -v p="$p" '$1==p{print $2; f=1} END{exit !f}' "$MOCK_ZPOOL_FREE" 2>/dev/null
+if [[ "$p" == */* ]]; then
+    echo "cannot open '$p': invalid character '/' in pool name" >&2; exit 1
+fi
+awk -v p="$p" '$1==p{print $2; f=1} END{ if (!f) print "cannot open '\''" p "'\'': no such pool" > "/dev/stderr"; exit !f}' "${MOCK_ZPOOL_FREE:-/dev/null}"

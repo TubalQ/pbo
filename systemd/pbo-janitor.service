@@ -18,5 +18,26 @@ Group=restic
 #          its host stopped sending
 ExecStart=/bin/sh -c 'rc=0; /usr/local/lib/pbo/pbo prune --queue || rc=1; /usr/local/lib/pbo/pbo verify --scheduled || rc=1; /usr/local/lib/pbo/pbo doctor || rc=1; exit $$rc'
 TimeoutStartSec=infinity
+# Sandboxed: the janitor runs as an unprivileged user and needs its repo, its
+# own directories and the network (notifications), nothing else of the
+# system. ProtectSystem=full makes /usr, /boot and /etc read-only; it is not
+# "strict" and ProtectHome= is off because the repo can be anywhere (below
+# /srv, /home or a mount point), and a ReadWritePaths= list here could not
+# follow the config. The host's units are not sandboxed: vzdump, pct, qm and
+# the FUSE mount need the whole system and the host's mount namespace.
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
 Nice=10
 IOSchedulingClass=idle

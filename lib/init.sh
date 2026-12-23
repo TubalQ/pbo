@@ -3,7 +3,7 @@
 # installation shares.
 #  - `pbo init` and its alias `pbo setup` (init_main, below the post-install
 #    part): the guide, the answers path, the plan and the 0.6 repos-only init;
-#    the steps reuse the bodies in lib/menu.sh;
+#    the step bodies are in lib/init_steps.sh;
 #  - the completion stamp: init writes STATE_DIR/init_completed_at once a
 #    setup ran its steps up to the timers without a stop (_init_mark_completed);
 #  - doctor's grace period after a new setup: until the first scheduled backup
@@ -24,13 +24,16 @@ _init_stamp_file() { printf '%s/init_completed_at' "${STATE_DIR%/}"; }
 # could not be written: the caller says so (doctor then has no grace period).
 _init_mark_completed() {
     [[ "${DRY_RUN:-0}" == 1 ]] && return 0
-    local f d tmp
-    f="$(_init_stamp_file)"; d="${f%/*}"
-    [[ -d "$d" && ! -L "$d" && ! -L "$f" ]] || return 1
-    tmp="$(mktemp "$d/.init_completed_at.XXXXXX" 2>/dev/null)" || return 1
-    if printf '%s\n' "$(date +%s)" > "$tmp" && chmod 0644 -- "$tmp" && mv -f -- "$tmp" "$f"; then return 0; fi
-    rm -f -- "$tmp"
-    return 1
+    _atomic_write --no-symlink "$(_init_stamp_file)" 0644 < <(printf '%s\n' "$(date +%s)")
+}
+
+# _init_stamp_completed: the check step's effect function for the stamp: in a
+# plan its row; otherwise the stamp (_init_mark_completed), the marker of the
+# first setup that began removed. 1 when the stamp could not be written.
+_init_stamp_completed() {
+    if _init_planning; then _init_row create "$(_init_stamp_file): doctor's grace period for this new setup"; return 0; fi
+    _init_mark_completed || return 1
+    rm -f -- "$(_init_pending_file)"
 }
 
 # _init_pending_file → STATE_DIR/init_pending: a first setup began and has not
@@ -44,14 +47,9 @@ _init_pending_file() { printf '%s/init_pending' "${STATE_DIR%/}"; }
 # through a symlink, nothing in a dry run); 1 when it could not be written
 _init_mark_pending() {
     [[ "${DRY_RUN:-0}" == 1 ]] && return 0
-    local f d tmp
-    f="$(_init_pending_file)"; d="${f%/*}"
-    [[ -d "$d" && ! -L "$d" && ! -L "$f" ]] || return 1
-    [[ ! -f "$f" ]] || return 0
-    tmp="$(mktemp "$d/.init_pending.XXXXXX" 2>/dev/null)" || return 1
-    if printf '%s\n' "$(date +%s)" > "$tmp" && chmod 0644 -- "$tmp" && mv -f -- "$tmp" "$f"; then return 0; fi
-    rm -f -- "$tmp"
-    return 1
+    local f; f="$(_init_pending_file)"
+    [[ -L "$f" || ! -f "$f" ]] || return 0
+    _atomic_write --no-symlink "$f" 0644 < <(printf '%s\n' "$(date +%s)")
 }
 
 # _init_completed_r → _INIT_AT: when the first setup ended (epoch seconds), from
@@ -161,6 +159,9 @@ _doctor_grace_note() {
 # exit status is 0, so apt's configure never breaks on it. It never enables or
 # disables a timer and never touches the Proxmox integration: only pbo init
 # and the operator do. The steps:
+#   0. layout deb only: /etc/logrotate.d/pbo from the package's template when
+#      there is none (_post_install_logrotate; the one file it writes itself,
+#      in place of the conffile the package no longer ships);
 #   1. config check (report only), when a config file exists;
 #   2. doctor --fix --perms-only (the permission table), when a config file
 #      exists: without one nothing of the operator's is there to fix yet;
@@ -208,6 +209,30 @@ _post_install_show() {
     [[ -z "${4:-}" ]] || printf '    %s\n' "$4"
 }
 
+# _post_install_logrotate QUIET JSON: a package install (layout deb) writes
+# /etc/logrotate.d/pbo from the template the package ships when there is no
+# such file yet (lib/logrotate.sh _logrotate_install_default: an existing one
+# is never replaced). Not a step of its own in --json: a problem is said on
+# stderr, which the postinst shows. Under the test suite (PBO_TESTING=1) only
+# PBO_TEST_LOGROTATE_CONF and PBO_TEST_LOGROTATE_TEMPLATE are used, never the
+# machine's files: without the first, nothing is done.
+_post_install_logrotate() {
+    local quiet="$1" json="$2" f=/etc/logrotate.d/pbo t=/usr/share/pbo/logrotate st rc=0 chk=''
+    if [[ "${PBO_TESTING:-0}" == 1 ]]; then
+        f="${PBO_TEST_LOGROTATE_CONF:-}"; t="${PBO_TEST_LOGROTATE_TEMPLATE:-}"
+        [[ -n "$f" ]] || return 0
+    fi
+    [[ "${DRY_RUN:-0}" == 1 ]] && chk=--check
+    st="$(_logrotate_install_default "$t" "$f" "$chk")" || rc=$?
+    if (( rc )); then
+        printf 'pbo _post-install: could not write %s from %s (%s): logrotate does not rotate the logs of pbo until it exists\n' "$f" "$t" "${st:-write failed}" >&2
+        return 0
+    fi
+    [[ "$st" == created ]] || return 0
+    (( quiet || json )) && return 0
+    _post_install_show "Logrotate" 1 "$f: $([[ -n "$chk" ]] && printf 'would be written' || printf written) from $t"
+}
+
 _post_install() {
     local layout='' quiet=0 self="${SELF_DIR}/pbo" dry=()
     while (( $# )); do
@@ -236,6 +261,9 @@ _post_install() {
     done
     local -a steps=()
     local out rc show note bad=0 cfgbad=0
+    # 0. the package's logrotate file, before the permission pass turns it
+    # into a janitor's (install.sh writes its own)
+    [[ "$layout" == deb ]] && _post_install_logrotate "$quiet" "$json"
     # 1. config check
     if (( have_local || have_shared )); then
         rc=0; out="$("$self" "${dry[@]+"${dry[@]}"}" config check </dev/null 2>&1)" || rc=$?
@@ -415,12 +443,14 @@ INIT_RETENTION|yn|advanced|n (y when the answers give a KEEP_* key)|change the r
 INIT_NTFY|enum:keep,on,off|advanced|keep|ntfy: keep it, set it up (a terminal only), or turn it off
 INIT_INTEGRATION|enum:standalone,both,integrated|integration|first setup: both with the storage plugin, else standalone; a rerun: the mode in use|the Proxmox integration mode
 INIT_CATALOG_ONLY|yn|integration|y for a catalogue-only storage in use, else n|both: a storage for browsing and restores only
+INIT_CHAIN_HOOK|yn|integration|n|vzdump.conf runs its own hook script: move it into VZDUMP_CHAIN_HOOK, which the hook of pbo runs in every phase (pbo integrate prepare --chain-hook); no keeps prepare refusing
 INIT_PREPARE|yn|integration|y (n on a rerun that keeps the mode)|prepare this node (pbo integrate prepare)
 INIT_REGISTER|enum:now,gui|integration|now (gui on a rerun that keeps the mode)|add the storage now (pvesm add) or in the GUI
 INIT_DISABLE|yn|integration|n|turn the integration off (pbo integrate disable)
 INIT_SCHEDULE|yn|timers|n (y when the answers give a SCHEDULE_* key)|change when the timers run
 INIT_TIMERS|yn|timers|y on a first setup, n on a rerun|enable the default timers: pbo.timer, pbo-prune.timer, pbo-verify.timer (an explicit n turns them off)
 INIT_TEST_RESTORE_TIMER|yn|timers|n|enable pbo-test-restore.timer: it restores and boots a copy of a guest (an explicit n turns it off)
+INIT_HOST_BACKUP_TIMER|yn|timers|n|enable pbo-host-backup.timer: a daily backup of the configuration of this host, pbo backup-host (an explicit n turns it off)
 INIT_EXPORT|enum:show,file,done|export|file on a first setup, done on a rerun|the DR key export: show it, write it to a file, or already done
 INIT_EXPORT_FILE|path|export|pbo-dr-key-<node>.txt in the home of root, as the menu suggests|the file the export is written to (0600)
 INIT_EXPORT_REPLACE|yn|export|n|replace an existing export file
@@ -462,7 +492,7 @@ _init_tty() {
 
 # --- the arguments ---------------------------------------------------------------------------
 INIT_REPOS_ONLY=0 INIT_PLAN_FLAG=0 INIT_YES=0 INIT_ANSWERS_FILE='' INIT_DRKEY_STDIN=0 INIT_HAVE_ANSWERS=0
-INIT_PLAN=0 INIT_PLAN_MODE=0 INIT_INTERACTIVE=1 INIT_RERUN=0 INIT_STEP='' INIT_STEP_ASK=0 INIT_STOP_MSG='' INIT_PLAN_RC=0
+INIT_PLAN=0 INIT_PLAN_MODE=0 INIT_INTERACTIVE=1 INIT_RERUN=0 INIT_STEP='' INIT_STEP_ASK=0 INIT_PLAN_RC=0
 INIT_PLAN_KEY='' INIT_LOCK_FD='' INIT_EXPORTED='' INIT_DR_KEY_IN='' INIT_PLAN_PENDING='' INIT_PLAN_PENDING_SAID=0
 INIT_SETS=() INIT_PATHS=() INIT_ROWS=() INIT_DECISIONS=() INIT_RIP_ROWS=() INIT_UNUSED=()
 # _INIT_SECV: the content of the secret files the answers name (the DR key,
@@ -992,7 +1022,7 @@ _init_plan_cache_dir() {
 # a plan add it as a row (action run, what INIT_CMD_WHAT, else the command)
 # and run nothing; its exit status
 _init_cmd() {
-    if (( INIT_PLAN )); then
+    if _init_planning; then
         local c="$*"
         c="${c#_sched_systemctl }"; [[ "$c" == "$*" ]] || c="systemctl $c"
         _init_row run "${INIT_CMD_WHAT:-$c}" "$c"
@@ -1025,8 +1055,9 @@ _init_lock() {
 
 # --- the steps ---------------------------------------------------------------------------------
 # Each _init_step_<name> returns its status: 0, or the reason it stopped or
-# failed (1 is read as 78, a config error). INIT_STOP_MSG: what to do about a
-# stop; INIT_FAIL_WHAT: how the closing list names a failure.
+# failed (1 is read as 78, a config error). _setup_stop_why: what to do about
+# a stop; _setup_fail_why: how the closing list names a failure (both set the
+# locals of _init_run_step for this one step).
 
 # 1. preflight (read only): who runs it, Proxmox VE, the node, the versions,
 # what is configured; first setup or rerun.
@@ -1065,7 +1096,7 @@ _init_step_preflight() {
         what='first setup'
     fi
     printf '  %s%s.%s\n' "$C_B" "$what" "$C_0"
-    (( ! INIT_PLAN )) || _init_row keep "$what"
+    _init_note keep "$what"
     return 0
 }
 
@@ -1078,8 +1109,8 @@ _init_step_preflight() {
 # written.
 _init_no_tier() {
     [[ "${LOCAL_REPO:-true}" != true && ( "${OFFSITE_ENABLED:-true}" != true || -z "${RESTIC_OFFSITE_REPO:-}" ) ]] || return 0
-    INIT_STOP_MSG="no local cache repo and no offsite repo: there is nothing to back up into"
-    printf '  %s%s.%s\n' "$C_R" "$INIT_STOP_MSG" "$C_0"
+    _setup_stop_why "no local cache repo and no offsite repo: there is nothing to back up into"
+    printf '  %s%s.%s\n' "$C_R" "no local cache repo and no offsite repo: there is nothing to back up into" "$C_0"
     return "$EX_CONFIG"
 }
 
@@ -1091,14 +1122,14 @@ _init_step_target() { _setup_offsite_step || return; _init_no_tier; }
 _init_step_dr_key() { _setup_drkey_step; }
 
 # 4. the cache (_setup_cache_step): on or off, the directory
-_init_step_cache() { _setup_cache_step || return; _init_no_tier; }
+_init_step_cache() { _setup_cache_step "$INIT_RERUN" || return; _init_no_tier; }
 
 # 5. the repos: restic_init through pbo (`pbo init --repos-only`), or in a
 # plan its probe (_restic_init_plan_r, with the DR key the plan writes first)
 _init_step_repos() {
     printf '\n%s— Repos —%s\n' "$C_B" "$C_0"
     local rc row tier repo st act
-    if (( INIT_PLAN )); then
+    if _init_planning; then
         RIP_KEY="$INIT_PLAN_KEY" CM_INIT_PLANNED=1 RIP_OFFSITE_PENDING="$INIT_PLAN_PENDING"
         _restic_init_plan_r
         RIP_KEY='' CM_INIT_PLANNED=0 RIP_OFFSITE_PENDING=''
@@ -1118,7 +1149,7 @@ _init_step_repos() {
     printf '  Creating/verifying the restic repo(s)…\n'
     _setup_pbo init --repos-only; rc=$?
     if (( rc != 0 )); then
-        INIT_STOP_MSG="the repo init failed (exit $rc): fix the target above and run pbo init again (it keeps what is set)"
+        _setup_stop_why "the repo init failed (exit $rc): fix the target above and run pbo init again (it keeps what is set)"
         printf '  %sinit failed (exit %s): fix the target above and run pbo init again (it keeps what is set).%s\n' "$C_R" "$rc" "$C_0"
         return "$rc"
     fi
@@ -1129,7 +1160,7 @@ _init_step_repos() {
 _init_step_guests() {
     if [[ "$(_integration_mode)" == integrated ]]; then
         printf '\n%s— Guests —%s\n  Skipped: in integrated mode the PVE backup jobs choose the guests (Datacenter -> Backup).\n' "$C_B" "$C_0"
-        (( ! INIT_PLAN )) || _init_row skip "integrated mode: the PVE backup jobs choose the guests"
+        _init_note skip "integrated mode: the PVE backup jobs choose the guests"
         return 0
     fi
     _setup_guests_step
@@ -1143,7 +1174,7 @@ _init_step_advanced() {
     for k in $INIT_ADVANCED_KEYS; do _setup_given "$k" && def=y; done
     if ! _setup_yn INIT_ADVANCED "Adjust backup mode, retention and notifications?" "$def"; then
         printf '  Kept as they are (BACKUP_MODE=%s, retention, notifications).\n' "${BACKUP_MODE:-stream}"
-        (( ! INIT_PLAN )) || _init_row keep "the backup mode, retention and notifications as they are"
+        _init_note keep "the backup mode, retention and notifications as they are"
         return 0
     fi
     _setup_mode_step || return
@@ -1154,8 +1185,8 @@ _init_step_advanced() {
 # 8. the Proxmox integration (_setup_integration_step: prepare, then register)
 _init_step_integration() {
     local rc=0
-    _setup_integration_step || rc=$?
-    (( rc == 0 )) || INIT_FAIL_WHAT="the Proxmox integration, ${SETUP_INTEG_FAIL:-the step failed}"
+    _setup_integration_step "$INIT_RERUN" || rc=$?
+    (( rc == 0 )) || _setup_fail_why "the Proxmox integration, ${SETUP_INTEG_FAIL:-the step failed}"
     return "$rc"
 }
 
@@ -1186,7 +1217,7 @@ _init_step_notifications() {
         sum="$INIT_MATCH_SUM"
     fi
     if _ntfy_configured 2>/dev/null; then printf '  ntfy: on (%s).\n' "$(_mask_url "${NTFY_URL:-}")"; fi
-    (( ! INIT_PLAN )) || _init_row keep "read only: $sum"
+    _init_note keep "read only: $sum"
     return 0
 }
 
@@ -1302,30 +1333,38 @@ _init_matcher_eval() {
 # pbo-prune.timer, pbo-verify.timer; pbo.timer also in integrated mode: it runs
 # the only scheduled `ingest --pending` and the catalogue refresh), yes by
 # default; pbo-test-restore.timer is a question of its own, no by default (it
-# boots a copy of a guest). A rerun leaves the active timers as they are and
-# every "enable" defaults to no. An explicit no in the answers turns them off.
+# boots a copy of a guest); pbo-host-backup.timer (the daily backup of this
+# host's configuration) one too, no by default on every run: it is strictly
+# opt-in, so neither a first setup nor an upgraded host gets it without an
+# explicit yes. A rerun leaves the active timers as they are and every
+# "enable" defaults to no. An explicit no in the answers turns them off.
 _init_step_timers() {
     _setup_schedule_step || return
     printf '\n%s— Timers —%s\n' "$C_B" "$C_0"
     if ! command -v systemctl >/dev/null 2>&1; then
         printf '  No systemctl here: the timers are not set (pbo timers enable default, where systemd runs).\n'
-        (( ! INIT_PLAN )) || _init_row skip "no systemctl here"
+        _init_note skip "no systemctl here"
         return 0
     fi
-    local u def=y rc=0 r tr=pbo-test-restore.timer what
+    local u ck d def=y rc=0 r tr=pbo-test-restore.timer hb=pbo-host-backup.timer what
     local -a on=() off=()
     (( ! INIT_RERUN )) || def=n
-    for u in pbo.timer pbo-prune.timer pbo-verify.timer; do
+    for u in $(_timers_default_units host); do
         if _sched_systemctl is-enabled --quiet "$u" </dev/null >/dev/null 2>&1; then on+=("$u"); else off+=("$u"); fi
     done
     (( ${#on[@]} == 0 )) || printf '  Enabled: %s (left as they are).\n' "${on[*]}"
     if (( ${#off[@]} )); then
-        what="pbo.timer: the nightly backup ($SCHEDULE_BACKUP), pbo-prune.timer: retention ($SCHEDULE_PRUNE), pbo-verify.timer: the integrity check ($SCHEDULE_VERIFY)"
-        [[ "$(_integration_mode)" != integrated ]] || what="pbo.timer: spool leftovers and the catalogue, no backups of its own ($SCHEDULE_BACKUP), pbo-prune.timer: retention, pbo-verify.timer: the integrity check"
+        # what each one does and when, from the timer catalogue (lib/timers.sh);
+        # in integrated mode pbo.timer runs no backups of its own
+        what=''
+        while IFS='|' read -r u _ ck _ _ _ d; do
+            [[ "$u" != pbo.timer || "$(_integration_mode)" != integrated ]] || d='spool leftovers and the catalogue, no backups of its own'
+            what+="${what:+, }$u: $d (${!ck-})"
+        done < <(_timer_catalog host default)
         printf '  %s%s%s\n' "$C_D" "$what" "$C_0"
         if _setup_yn INIT_TIMERS "Enable ${off[*]}?" "$def"; then
-            if (( INIT_PLAN )); then _init_row enable "${off[*]}" "pbo timers enable ${off[*]}"
-            else _setup_pbo timers enable "${off[@]}" || { rc=$?; INIT_FAIL_WHAT="the timers: 'pbo timers enable ${off[*]}' failed"; }; fi
+            _setup_effect enable "${off[*]}" "pbo timers enable ${off[*]}" _setup_pbo timers enable "${off[@]}" \
+                || { rc=$?; _setup_fail_why "the timers: 'pbo timers enable ${off[*]}' failed"; }
         else
             printf '  Left off: %s (pbo timers enable default enables them).\n' "${off[*]}"
         fi
@@ -1334,20 +1373,31 @@ _init_step_timers() {
         _init_consumed INIT_TIMERS
         if [[ "${INIT_ANS[INIT_TIMERS],,}" =~ ^(n|no|false)$ ]]; then
             printf '  The answers turn the default timers off.\n'
-            if (( INIT_PLAN )); then _init_row disable "${on[*]}" "pbo timers disable ${on[*]}"
-            else _setup_pbo timers disable "${on[@]}" || { rc=$?; INIT_FAIL_WHAT="the timers: 'pbo timers disable ${on[*]}' failed"; }; fi
+            _setup_effect disable "${on[*]}" "pbo timers disable ${on[*]}" _setup_pbo timers disable "${on[@]}" \
+                || { rc=$?; _setup_fail_why "the timers: 'pbo timers disable ${on[*]}' failed"; }
         fi
     fi
     if _sched_systemctl is-enabled --quiet "$tr" </dev/null >/dev/null 2>&1; then
         printf '  %s is enabled (left as it is).\n' "$tr"
         _init_consumed INIT_TEST_RESTORE_TIMER
         if _setup_given INIT_TEST_RESTORE_TIMER && [[ "${INIT_ANS[INIT_TEST_RESTORE_TIMER],,}" =~ ^(n|no|false)$ ]]; then
-            if (( INIT_PLAN )); then _init_row disable "$tr" "pbo timers disable test-restore"
-            else _setup_pbo timers disable test-restore || { r=$?; (( rc )) || { rc=$r; INIT_FAIL_WHAT="the timers: 'pbo timers disable test-restore' failed"; }; }; fi
+            _setup_effect disable "$tr" "pbo timers disable test-restore" _setup_pbo timers disable test-restore \
+                || { r=$?; (( rc )) || { rc=$r; _setup_fail_why "the timers: 'pbo timers disable test-restore' failed"; }; }
         fi
     elif _setup_yn INIT_TEST_RESTORE_TIMER "Enable $tr (the restore test: it restores and boots a copy of one guest, $SCHEDULE_TEST_RESTORE)?" n; then
-        if (( INIT_PLAN )); then _init_row enable "$tr" "pbo timers enable test-restore"
-        else _setup_pbo timers enable test-restore || { r=$?; (( rc )) || { rc=$r; INIT_FAIL_WHAT="the timers: 'pbo timers enable test-restore' failed"; }; }; fi
+        _setup_effect enable "$tr" "pbo timers enable test-restore" _setup_pbo timers enable test-restore \
+            || { r=$?; (( rc )) || { rc=$r; _setup_fail_why "the timers: 'pbo timers enable test-restore' failed"; }; }
+    fi
+    if _sched_systemctl is-enabled --quiet "$hb" </dev/null >/dev/null 2>&1; then
+        printf '  %s is enabled (left as it is).\n' "$hb"
+        _init_consumed INIT_HOST_BACKUP_TIMER
+        if _setup_given INIT_HOST_BACKUP_TIMER && [[ "${INIT_ANS[INIT_HOST_BACKUP_TIMER],,}" =~ ^(n|no|false)$ ]]; then
+            _setup_effect disable "$hb" "pbo timers disable host-backup" _setup_pbo timers disable host-backup \
+                || { r=$?; (( rc )) || { rc=$r; _setup_fail_why "the timers: 'pbo timers disable host-backup' failed"; }; }
+        fi
+    elif _setup_yn INIT_HOST_BACKUP_TIMER "Enable $hb (a backup of this host's configuration: /etc/pve, the network, /etc/pbo; $SCHEDULE_HOST_BACKUP)?" n; then
+        _setup_effect enable "$hb" "pbo timers enable host-backup" _setup_pbo timers enable host-backup \
+            || { r=$?; (( rc )) || { rc=$r; _setup_fail_why "the timers: 'pbo timers enable host-backup' failed"; }; }
     fi
     return "$rc"
 }
@@ -1358,7 +1408,7 @@ _init_step_export() {
     printf '\n%s— Export the DR key —%s\n' "$C_B" "$C_0"
     local def=2 f rc=0
     local -a force=()
-    if [[ ! -s "${RESTIC_PASSWORD_FILE:-}" ]] && (( ! INIT_PLAN )); then
+    if [[ ! -s "${RESTIC_PASSWORD_FILE:-}" ]] && ! _init_planning; then
         printf '  No DR key yet: nothing to export.\n'; return 0
     fi
     (( ! INIT_RERUN )) || def=3
@@ -1370,9 +1420,8 @@ _init_step_export() {
         printf '  No such choice: not exported (pbo key export --to FILE).\n'; return 0
     fi
     case "$((10#$_PI))" in
-        1)  _setup_pbo key export --to - || { rc=$?; INIT_FAIL_WHAT="the DR key export: 'pbo key export --to -' failed"; } ;;
-        2)  _setup_ask INIT_EXPORT_FILE "File (written 0600)" "$(_menu_export_default)" _setup_chk_abs_nb || return 1
-            f="$_SV"
+        1)  _setup_pbo key export --to - || { rc=$?; _setup_fail_why "the DR key export: 'pbo key export --to -' failed"; } ;;
+        2)  _setup_ask f INIT_EXPORT_FILE "File (written 0600)" "$(_menu_export_default)" _setup_chk_abs_nb || return 1
             if [[ -e "$f" || -L "$f" ]]; then
                 if ! _setup_yn INIT_EXPORT_REPLACE "$f exists. Replace it?" n; then
                     printf '  Not written: %s is kept as it is.\n' "$f"; return 0
@@ -1380,9 +1429,9 @@ _init_step_export() {
                 force=(--force)
             fi
             if _setup_pbo key export --to "$f" "${force[@]+"${force[@]}"}"; then INIT_EXPORTED="$f"
-            else rc=$?; INIT_FAIL_WHAT="the DR key export: 'pbo key export --to $f' failed"; fi ;;
+            else rc=$?; _setup_fail_why "the DR key export: 'pbo key export --to $f' failed"; fi ;;
         *)  printf '  Skipped (pbo key export --to FILE exports it).\n'
-            (( ! INIT_PLAN )) || _init_row skip "already done" ;;
+            _init_note skip "already done" ;;
     esac
     return "$rc"
 }
@@ -1399,18 +1448,18 @@ _init_step_first_backup() {
     if [[ "$mode" == integrated ]]; then
         printf '  Integrated mode: the PVE backup jobs back up the guests (pbo.service backs up none). A first one can run\n'
         printf '  now as a Proxmox task for one guest, to the pbo storage, as a job would.\n'
-        _setup_yn INIT_FIRST_BACKUP "Back up one guest now (a PVE task)?" n || { printf '  No first backup now: the PVE backup job makes it.\n'; (( ! INIT_PLAN )) || _init_row skip "the PVE backup job makes it"; return 0; }
+        _setup_yn INIT_FIRST_BACKUP "Back up one guest now (a PVE task)?" n || { printf '  No first backup now: the PVE backup job makes it.\n'; _init_note skip "the PVE backup job makes it"; return 0; }
         # the default: the first guest of the set a job to pbo backs up (the
         # order of BACKUP_ORDER), not one tagged pbo-skip
         g=''
         while read -r x; do
             [[ "$x" =~ ^[0-9]+$ ]] && ! _guest_skipped "$x" && { g="$x"; break; }
         done < <(_backup_set_all 2>/dev/null)
-        _setup_ask INIT_FIRST_BACKUP_GUEST "Guest (vmid)" "$g" _init_chk_vmid || return 1
+        _setup_ask g INIT_FIRST_BACKUP_GUEST "Guest (vmid)" "$g" _init_chk_vmid || return 1
         # the guest's own mode, as the jobs register printed: stop for a fuse
         # container, VZDUMP_STOP_VMIDS or the tag pbo-stop (pbo's hook refuses
         # such a guest in another mode), else VZDUMP_MODE
-        g="$_SV" sid="$(_pve_storage_id)" node="$(_local_node)" gm="$(_effective_mode "$_SV")"
+        sid="$(_pve_storage_id)" node="$(_local_node)" gm="$(_effective_mode "$g")"
         # pvesh waits for the task: the API's vzdump forks its worker without
         # the background flag, and pvesh runs as a 'cli' environment, where
         # fork_worker runs the worker in the foreground and prints its log
@@ -1428,9 +1477,9 @@ _init_step_first_backup() {
             INIT_CMD_WHAT="a PVE backup task of guest $g (mode $gm) to the storage $sid"
         fi
         _init_cmd "${run[@]+"${run[@]}"}" pvesh create "/nodes/$node/vzdump" --vmid "$g" --storage "$sid" --mode "${gm:-snapshot}" --compress 0 </dev/null \
-            || { rc="$EX_UNAVAILABLE"; INIT_FAIL_WHAT="the first backup: the PVE task for guest $g did not start$( (( ${#run[@]} )) || printf " or failed") (${run[*]+"${run[*]} "}pvesh create /nodes/$node/vzdump)"; }
+            || { rc="$EX_UNAVAILABLE"; _setup_fail_why "the first backup: the PVE task for guest $g did not start$( (( ${#run[@]} )) || printf " or failed") (${run[*]+"${run[*]} "}pvesh create /nodes/$node/vzdump)"; }
         INIT_CMD_WHAT=''
-        if (( ! rc && ! INIT_PLAN )); then
+        if (( ! rc )) && ! _init_planning; then
             if (( ${#run[@]} )); then
                 printf '  Started in the background: the task shows in the GUI (Tasks, and the guest'"'"'s Backup view), its log also in\n'
                 printf '  journalctl -fu pbo-first-backup-%s; pbo ingests the archive when the task ends.\n' "$g"
@@ -1443,12 +1492,12 @@ _init_step_first_backup() {
     command -v systemctl >/dev/null 2>&1 || { printf '  No systemctl here: run pbo run-schedule for a first backup.\n'; return 0; }
     printf '  %sThe first backup uploads every guest in full: the longest run there is.%s\n' "$C_D" "$C_0"
     _setup_yn INIT_FIRST_BACKUP "Start the first backup now, in the background (pbo.service, as the timer does)?" "$def" \
-        || { printf '  Not now: pbo.timer runs it (%s), or pbo run-schedule now.\n' "${SCHEDULE_BACKUP:-}"; (( ! INIT_PLAN )) || _init_row skip "pbo.timer runs it"; return 0; }
+        || { printf '  Not now: pbo.timer runs it (%s), or pbo run-schedule now.\n' "${SCHEDULE_BACKUP:-}"; _init_note skip "pbo.timer runs it"; return 0; }
     INIT_CMD_WHAT="the first backup of every guest, in the background"
     _init_cmd _sched_systemctl start --no-block pbo.service </dev/null \
-        || { rc="$EX_UNAVAILABLE"; INIT_FAIL_WHAT="the first backup: 'systemctl start --no-block pbo.service' failed"; }
+        || { rc="$EX_UNAVAILABLE"; _setup_fail_why "the first backup: 'systemctl start --no-block pbo.service' failed"; }
     INIT_CMD_WHAT=''
-    (( rc || INIT_PLAN )) || printf '  Started. Follow it: journalctl -fu pbo.service, or pbo status.\n'
+    (( rc )) || _init_planning || printf '  Started. Follow it: journalctl -fu pbo.service, or pbo status.\n'
     return "$rc"
 }
 _init_chk_vmid() { is_vmid "$1" || { printf "'%s' is not a vmid" "$1"; return 1; }; }
@@ -1461,14 +1510,13 @@ _init_chk_vmid() { is_vmid "$1" || { printf "'%s' is not a vmid" "$1"; return 1;
 _init_step_check() {
     local rc=0 why
     if (( ! INIT_RERUN )) || { ! _init_completed_r && [[ -f "$(_init_pending_file)" ]]; }; then
-        if (( INIT_PLAN )); then _init_row create "$(_init_stamp_file): doctor's grace period for this new setup"
-        elif _init_mark_completed; then rm -f -- "$(_init_pending_file)"
-        else printf '  %scould not write %s: doctor has no grace period for this setup.%s\n' "$C_Y" "$(_init_stamp_file)" "$C_0"; fi
+        _init_stamp_completed \
+            || printf '  %scould not write %s: doctor has no grace period for this setup.%s\n' "$C_Y" "$(_init_stamp_file)" "$C_0"
     fi
     _setup_doctor_step || rc=$?
     if (( rc )); then
         why="pbo doctor found problems (exit $rc, the FAIL lines above)"
-        INIT_FAIL_WHAT="the health check: $why"
+        _setup_fail_why "the health check: $why"
     fi
     return "$rc"
 }
@@ -1493,14 +1541,17 @@ check go'
 # _init_run_step NAME KIND: one step. A plan records its status and goes on
 # (it shows every step); a step that needs an answer the plan has not is
 # listed, not a stop. Otherwise a stop ends init with the step's status
-# (1 counts as 78), a failure of a go step is named at the end.
+# (1 counts as 78), a failure of a go step is named at the end. What the step
+# says about its stop or failure is in this function's own locals
+# INIT_STOP_MSG and INIT_FAIL_WHAT (_setup_stop_why, _setup_fail_why): they
+# live for this one step.
 _init_run_step() {
-    local name="$1" kind="$2" rc=0 before
-    INIT_STEP="$name" SETUP_STEP="$name" INIT_STEP_ASK=0 INIT_STOP_MSG='' INIT_FAIL_WHAT=''
+    local name="$1" kind="$2" rc=0 before INIT_STOP_MSG='' INIT_FAIL_WHAT=''
+    INIT_STEP="$name" SETUP_STEP="$name" INIT_STEP_ASK=0
     before="${#INIT_ROWS[@]}"
     "_init_step_${name//-/_}" || rc=$?
     (( rc != 1 )) || rc="$EX_CONFIG"
-    if (( INIT_PLAN )); then
+    if _init_planning; then
         if (( rc && INIT_STEP_ASK )); then rc=0; fi
         if (( rc )); then
             _init_row stop "init would stop here (exit $rc)${INIT_STOP_MSG:+: $INIT_STOP_MSG}"
@@ -1534,20 +1585,19 @@ _init_keep_text() {
 # _init_flow: every step in order (the guide, the answers path, a plan)
 _init_flow() {
     set +e +u
-    SETUP_EOF=0 SETUP_FIX_PARENTS=0 SETUP_PARENTS_HINT=0 SETUP_RERUN=0 SETUP_STEP='' SETUP_RC=0
+    SETUP_EOF=0 SETUP_FIX_PARENTS=0 SETUP_PARENTS_HINT=0 SETUP_STEP='' SETUP_RC=0
     SETUP_FAILS=() INIT_ROWS=() INIT_DECISIONS=() INIT_PLAN_RC=0 INIT_PLAN_KEY='' INIT_EXPORTED=''
     INIT_RIP_ROWS=() INIT_RIP_RC=0 INIT_RIP_HASKEY=0 INIT_PLAN_PENDING='' INIT_PLAN_PENDING_SAID=0 INIT_UNUSED=()
     command -v jq >/dev/null 2>&1 || die "$EX_UNAVAILABLE" "init: jq is required (apt install jq)"
     _cfg_write_ensure
     _sched_ensure
-    (( INIT_PLAN )) || _init_lock
+    _init_planning || _init_lock
     INIT_RERUN=0
     _setup_rerun_check && INIT_RERUN=1
-    SETUP_RERUN="$INIT_RERUN"
     # a first setup begins: a rerun that finishes it, should this one stop,
     # still gets doctor's grace period (_init_step_check)
-    (( INIT_PLAN || INIT_RERUN )) || _init_mark_pending || true
-    if (( ! INIT_PLAN )); then
+    _init_planning || (( INIT_RERUN )) || _init_mark_pending || true
+    if ! _init_planning; then
         printf '\n%s=== PBO · Proxmox Backup Offsite: pbo init ===%s\n' "$C_B" "$C_0"
         if (( INIT_INTERACTIVE )); then
             printf '%sEvery question offers the current setting: Enter keeps it, so running pbo init again changes only what you change.%s\n' "$C_D" "$C_0"
@@ -1564,7 +1614,7 @@ _init_flow() {
         read -r name kind <<<"$l"
         _init_run_step "$name" "$kind"
     done
-    (( INIT_PLAN )) && return 0
+    _init_planning && return 0
     _init_summary
     if (( ${#SETUP_FAILS[@]} )); then
         printf '\n  %sinit ran to the end, but not everything worked:%s\n' "$C_R" "$C_0"

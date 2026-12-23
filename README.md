@@ -40,8 +40,9 @@ Nothing exotic:
 
 - A Proxmox host (`pct`, `qm`, `vzdump`).
 - `restic` 0.14.0 or newer (`RESTIC_MIN`; a rest-server login needs 0.16.1), `jq`,
-  `zstd`, `curl`, `openssl`, `openssh-client`, `acl` (`setfacl`, `getfacl`) and
-  `util-linux` (`flock`, `setpriv`, `findmnt`). `install.sh` installs whatever's
+  `curl`, `openssl`, `openssh-client`, `acl` (`setfacl`, `getfacl`) and
+  `util-linux` (`flock`, `setpriv`, `findmnt`). pbo never compresses: vzdump
+  writes uncompressed archives for restic to deduplicate, so `zstd` is not needed. `install.sh` installs whatever's
   missing and refuses a restic older than the config needs; `pbo doctor` checks both.
 - A restic repository: an SFTP target you can log into with a key (Storage Box paths
   are relative because the account is chrooted, which is expected), a rest-server
@@ -100,7 +101,7 @@ adds the release candidates). Or the packages of a
 `packaging/build-deb.sh` builds the same locally; each has a `.sha256`):
 
 ```bash
-apt install ./pbo_<version>_all.deb               # pulls restic, jq, zstd, ...
+apt install ./pbo_<version>_all.deb               # pulls restic, jq, curl, ...
 apt install ./pbo-pve-storage_<version>_all.deb   # optional: the Proxmox integration
 pbo init
 ```
@@ -140,6 +141,15 @@ init`), and bash completion for the commands, their flags, the config keys and
 their values, this node's guests and their snapshot times (`pbo restore 101
 <Tab>`).
 
+Removing: the packages with `apt remove` (the prerm of `pbo-pve-storage`
+refuses while a `pbo` storage or the hook line is configured, then stops the
+catalogue mount and disables its timer). An install from a clone ends with
+the steps that remove it, in order: `pbo timers disable all` first (so no
+timer starts a removed program), `pbo integrate disable`, then the files it
+installed (the program, the units and their drop-in directories, the plugin,
+the manual pages, the completion, the logrotate file) and `systemctl
+daemon-reload`. `/etc/pbo` stays either way: the DR key lives there.
+
 ## Quick start
 
 ```bash
@@ -160,8 +170,12 @@ pbo init --plan   # what each step would do; writes nothing
      69: fix the server side and run `pbo init` again). The ssh command
      (`RESTIC_SFTP_COMMAND`) is written only when the port, the key, the pinned host
      key, options of your own (a `ProxyJump`, kept) or a host key ssh has not seen yet
-     needs it. A Storage Box is recognised by its host name (port 23, the account as
-     the user, and whether the box takes snapshots);
+     needs it. That command has keepalives and BatchMode (`-o ServerAliveInterval=30
+     -o ServerAliveCountMax=4 -o BatchMode=yes`): a connection that dies mid-upload
+     ends after about two minutes instead of hanging the night's run, and a lost key
+     fails at once instead of waiting at a password prompt. A Storage Box is
+     recognised by its host name (port 23, the account as the user, and whether the
+     box takes snapshots);
    - a **rest-server** (URL, user, a password file, append-only or not);
    - a **local or mounted directory**;
    - **another restic backend** (`s3:`, `b2:`, `azure:`, `gs:`, `swift:`, `rclone:`):
@@ -177,7 +191,10 @@ pbo init --plan   # what each step would do; writes nothing
    that), and warns when the root filesystem is smaller than 1.5 times your largest
    guest (all its disks). The directory is set with `pbo config set CACHE_DIR`, so a
    cache that already holds data is moved, after you have seen the plan.
-5. **Repos**: creates or checks them (`pbo init --repos-only`).
+5. **Repos**: creates or checks them (`pbo init --repos-only`), and records each
+   repo's id. Only init creates a repo: a backup that finds none (a disk not
+   mounted) stops with 69, and one that finds another repo at the same place
+   stops with 78 until init takes it.
 6. **Guests**: `auto` or a list (skipped in integrated mode, where the Proxmox backup
    jobs choose).
 7. **Backup mode, retention and ntfy**, behind one "Adjust ...? [y/N]": Enter skips all
@@ -295,6 +312,37 @@ append-only offsite after `rotate-key`), `all` also every successful run.
 `NOTIFY_PVE=true` uses both, `false` only ntfy. `pbo notify-test` sends one warning
 through whatever is active, and `doctor` warns if nothing would alert at all.
 
+What alerts, and what does not:
+
+- **One alert per run.** A nightly `run-schedule` sends one summary (which
+  guests failed, the first reason), never one per guest besides it; an error
+  in a backup that worked (a guest left down after a stop-mode backup) is
+  part of that summary. A run stopped by SIGTERM (its unit's time limit, a
+  shutdown, `systemctl stop`) exits 143 with an error and an alert.
+- **No alert for a mistyped command** (a usage error, exit 64), and none for a
+  command run on a terminal or from the menu: the person running it sees the
+  error there. Timers, jobs, a PVE backup job's hook, cron and scripts
+  without a terminal alert as before.
+- **Missing backups (a dead man's switch).** `pbo verify --scheduled` (the
+  verify timer) and `pbo catalog refresh --alert-stale` (the catalogue timer
+  of the Proxmox integration) alert when a guest of the backup set has no
+  backup newer than `DOCTOR_MAX_AGE` (48 h), whatever the reason: a timer that
+  was disabled, a node that was down, a PVE backup job that was turned off.
+  The check runs on each run of its timer: with the Proxmox integration that
+  is the catalogue timer, every 15 minutes; standalone it is only
+  `pbo-verify.timer`, weekly by default (`SCHEDULE_VERIFY`), so a stall can
+  stay silent for up to `DOCTOR_MAX_AGE` plus a week. For daily coverage
+  standalone, set `HEARTBEAT_URL` or a more frequent `SCHEDULE_VERIFY`. The
+  alert repeats at most once a day for the same guests;
+  `FRESHNESS_ALERT=false` turns it off.
+- **A dead host cannot alert itself.** `HEARTBEAT_URL` (empty by default) is
+  pinged after each `run-schedule` that succeeded; a monitor outside the host
+  (healthchecks.io, Uptime Kuma's push monitor, ...) reports a missed
+  check-in. It is per node: one check URL per node, set in the node's local
+  config (pbo ignores it in the cluster-shared config, where the check-ins of
+  the other nodes would hide one that stopped). The URL is a secret: it is
+  read on curl's standard input, never logged.
+
 ## Metrics and audit log
 
 pbo writes a Prometheus textfile after every run-schedule, verify, prune and
@@ -404,6 +452,24 @@ The throwaway needs room on `TR_STORAGE` (default: the first active storage for 
 guest type) and the archive is extracted under `CACHE_DIR` first, so plan for the
 biggest guest twice.
 
+A guest that boots can still have a service that does not start (a database whose
+files were broken at the dump). `TR_CHECK` (off by default) names checks per guest,
+run inside the booted copy once it answers:
+
+```bash
+pbo config set TR_CHECK "101=port:5432 101=unit:postgresql.service 102=exec:/usr/local/bin/healthcheck"
+```
+
+`port:<n>` passes when the guest's own TCP table shows the port listening (the copy
+has no network), `unit:<name>` when `systemctl is-active` says so, `exec:<path>` when
+that program exits 0. Containers run them with `pct exec`, VMs through the guest
+agent. Each check gets `TR_WAIT_TRIES` tries, `TR_WAIT_SLEEP` seconds apart, and
+each try at most `TR_CHECK_TIMEOUT` seconds (60 by default): a check that hangs
+counts as failed ("timed out") instead of holding the test. A failed
+check fails the test at the stage `check` (after `respond`, before `cleanup`); every
+result is in the record (`checks`), the text report and the alert, and `doctor` warns
+about an entry that is no check.
+
 ## Clusters
 
 There's no cluster mode to set up. Install it on every node and each node backs up its
@@ -417,7 +483,11 @@ pbo init                             # the same target: the repo is there, so in
 
 With `BACKUP_ORDER=auto` each node works out its own guests. Move a guest to another
 node and that node backs it up on the next run; restic tags snapshots by vmid, so the
-history isn't lost.
+history isn't lost. With an explicit `BACKUP_ORDER` list, a guest of the node that
+the list leaves out, that no Proxmox backup job owns and that is not tagged
+`pbo-skip` is backed up by nothing: `doctor` warns about it, `pbo guests` shows it
+as `NOT COVERED`, run-schedule logs it and adds it to its alert, and the metric
+`pbo_guests_not_covered` counts it. Tag it `pbo-skip` if that is meant.
 
 A few things worth getting right:
 
@@ -428,7 +498,10 @@ A few things worth getting right:
   `/etc/pve/pbo/config` and let pmxcfs sync it. The local file still holds the password
   and wins on conflicts.
 - Prune from one node only, since it takes an exclusive lock. Set `PRUNE_OWNER` to pin
-  it to a node.
+  it to a node: the prune timer runs `pbo prune --if-owner`, which skips on every
+  other node. A name no node of the cluster has (a typo, a renamed node) would
+  make every node skip, so it fails with 78 and alerts instead, and doctor
+  warns.
 - Give the nodes different backup times (`pbo config set SCHEDULE_BACKUP "*-*-*
   03:00:00"` on one, another time on the next): they share one repo, and restic's
   lock and the uplink are shared too. Set it in each node's local config: a
@@ -501,28 +574,42 @@ Commands:
   metrics [--no-write]        Prometheus metrics (also rewrites METRICS_FILE)
   list [--reasons] [vmid]     snapshots in the read repo (--reasons: why each is kept)
   usage                       repo size, dedup ratio, snapshot count
-  fetch <vmid> <ts>           extract+verify a snapshot into the cache
-  restore <vmid> <ts> --to N [--storage S] [--yes] [--start] [--keep-network]
+  fetch <vmid> <ts> [--tier cache|offsite]
+                              extract+verify a snapshot into CACHE_DIR/fetch-<vmid>; it stays
+                              there until you remove it (the output says how)
+  restore <vmid> <ts> --to N [--storage S] [--yes] [--start] [--keep-network] [--tier cache|offsite]
                               restore to a new vmid (without --yes: only the plan); the copy
                               is isolated unless --keep-network (disaster recovery, refused
-                              while the original exists)
+                              while the original exists); falls back to the other tier
+  restore <vmid> <ts> --to N [--storage S] [--yes] [--start] [--isolate] [--restricted]
+                              for scripts: --isolate names the default; --restricted refuses a
+                              privileged container and --keep-network (see Proxmox GUI)
   verify [--scheduled]        restic integrity check (both tiers); --scheduled reads 1/N of the data
-  prune [--if-owner] [--queue]  apply retention (--queue: wait for a running backup)
+                              and alerts on guests without a fresh backup (DOCTOR_MAX_AGE)
+  prune [--if-owner] [--queue]  apply retention (--if-owner: only on PRUNE_OWNER; --queue: wait
+                              for a running backup)
   unlock                      clear a stale repo lock after a killed run
   rotate-key <file>           rotate the repo password to a new value
-  test-restore <vmid>         restore to a throwaway vmid, boot, destroy (recorded as evidence)
-  test-restore --scheduled    test the guest that went longest without a test
+  test-restore <vmid> [--tier cache|offsite] [--restricted]
+                              restore to a throwaway vmid, boot, destroy (recorded as evidence);
+                              --restricted: a privileged container fails the test
+  test-restore --scheduled [--tier cache|offsite]
+                              test the guest that went longest without a test
   restore-report [--days N]   restore-test history and coverage per guest
-  backup-host                 back up this host's config + rebuild metadata
-  restore-host <node> <ts> --to <dir> [--path <p>]   extract host files to a new or empty dir
-  integrate status | enable <both|integrated> [--yes] | disable [--yes]
+  backup-host [--queue]       back up this host's config + rebuild metadata (--queue: wait for a
+                              running backup, as pbo-host-backup.timer does)
+  restore-host <node> <ts> --to <dir> [--path <p>] [--tier cache|offsite]
+                              extract host files to a new or empty dir
+  integrate status | enable <both|integrated> [--chain-hook] [--yes] | disable [--yes]
   integrate enable both --catalog-only [--yes]
-  integrate prepare [both|integrated] [--yes] | register [--gui] [--yes]
+  integrate prepare [both|integrated] [--chain-hook] [--yes] | register [--gui] [--yes]
                               the Proxmox integration (see Proxmox GUI); enable is prepare
                               (this node ready, the readiness stamp), then register (the storage)
   key export --to <file>|- [--force] [--no-ssh-key | --ssh-key <file>]
                               the DR export: repos, DR key, logins, the SFTP key (0600, or stdout)
-  catalog refresh | show | release [--all]    the index the Proxmox storage plugin reads
+  catalog refresh [--alert-stale] | show | release [--all]
+                              the index the Proxmox storage plugin reads (--alert-stale: then
+                              alert on guests without a fresh backup)
   ingest --pending            finish Proxmox job uploads that failed (spool leftovers, offsite copies)
   help                        the full list
 
@@ -585,6 +672,26 @@ pbo integrate status                  # mode, storage, hook, spool, jobs, who ow
 pbo integrate disable                 # back to standalone (refused while a Proxmox job targets pbo)
 ```
 
+vzdump runs one hook script per node (`script:` in `/etc/vzdump.conf`). When that
+line already names a hook of your own, `pbo integrate prepare`/`enable` refuses,
+unless you move your hook into the chain: `--chain-hook` (or a yes on a terminal,
+or the question in `pbo init`) sets `VZDUMP_CHAIN_HOOK` to it and puts pbo's hook
+line in its place. pbo's hook then runs your hook first in every phase of every
+backup on the node (Proxmox jobs to any storage, and pbo's own runs, which pass
+`--script` to vzdump), with the arguments and environment vzdump gives a hook,
+and its exit status counts as vzdump would count it: a failure at `backup-start`
+fails the guest. pbo runs it only when it is a regular, executable file owned by
+root that neither group nor others can write, in directories that are not
+writable either; otherwise every backup it would run for fails and `doctor`
+says why. `pbo integrate disable` puts the `script:` line back when prepare
+moved it there and pbo's checks still pass (never a key you set by hand; it
+then warns, and leaves vzdump.conf without the line). Without the integration
+(standalone), setting `VZDUMP_CHAIN_HOOK` by hand makes pbo's own backups run
+that hook instead of the `script:` of vzdump.conf (`--script` replaces it):
+`doctor` warns when the two differ, so chain one hook that runs both. A Proxmox job
+with its own `script` option replaces pbo's hook for that job: set
+`VZDUMP_CHAIN_HOOK` and remove it from the job.
+
 The storage is called `pbo` on a single node and `pbo-<node>` in a cluster (see
 [Clusters](#clusters)); `PVE_STORAGE_ID` sets another id. `pbo integrate status` and
 `pbo config get PVE_STORAGE_ID` show the one in use.
@@ -607,7 +714,13 @@ In the GUI, under the `pbo` storage:
   archive to `pbo ingest`, which uploads it to both repos before the job counts as
   done. Set compression to none (restic compresses and deduplicates) and use stop
   mode for guests that need it (fuse, the `pbo-stop` tag); the hook refuses
-  anything else.
+  anything else. The spool (`PVE_SPOOL_DIR`) must be on the filesystem of
+  `CACHE_DIR` through the same mount: ingest renames each archive into the cache,
+  and a rename across two bind mounts of one filesystem fails, so `integrate
+  enable` and `doctor` refuse a spool on another mount as they refuse one on
+  another disk. `ingest` refuses a spool on another disk (78, the archive stays
+  in the spool); on another mount of the same disk it warns and copies the
+  archive instead of renaming it.
 - **Remove**, **Prune** and **Protection** are refused: retention belongs to pbo
   (`pbo prune`, the `pbo-keep-*` tags). Notes are not stored: a job's notes
   template is ignored, and the Notes column always shows the recorded name.
@@ -623,6 +736,16 @@ comes back empty. A restore from a guest's own Backup tab replaces that guest in
 place. `pbo restore`
 stays the isolated way (network disconnected, host bindings removed). Keep the
 `pbo` storage's permissions to administrators; doctor warns about anyone else.
+
+A script that restores for someone else (a wrapper of your own around `pbo
+restore`) has two flags the removed web UI used (ADR 0008 keeps them):
+`--isolate` names the isolation, which is the default anyway (a usage error with
+`--keep-network`), and `--restricted` refuses a privileged container and
+`--keep-network` with exit 64, since Proxmox reserves creating a privileged
+container for users with Sys.Modify on `/`. `pbo test-restore <vmid>
+--restricted` fails the test of a privileged container instead (stage
+`restricted`). pbo checks no permission itself: `--restricted` is a limit the
+caller puts on its own run, so the wrapper decides when to pass it.
 
 pbo 0.4 had its own web UI (`pbo-web`, port 8008). It was removed in 0.5 (first released in 0.6.0): the
 Proxmox GUI and the CLI cover it. `install.sh` removes an old pbo-web; with .debs
@@ -644,7 +767,22 @@ Each job runs as a transient systemd unit (`pbo-job-<id>`), so it survives a
 closed terminal, and takes the same locks as on the command line:
 a backup job started while the nightly run is busy waits for it and shows as
 `queued`. The job's log, exit code and the command's JSON result stay in
-`/var/lib/pbo/runs/<id>/` (the newest `JOB_KEEP`, default 200).
+`/var/lib/pbo/runs/<id>/` (the newest `JOB_KEEP`, default 200). `pbo job cancel`
+stops the job's whole unit (vzdump and restic included) and gives it
+10 minutes to finish (a stop-mode backup starts its guest again); a
+cancelled job is logged as cancelled, not alerted as a failure.
+
+A job records who started it and how (`started_by`, `via` in `pbo --json job
+show`, and in the audit log): `started_by` is `PBO_AUDIT_USER`, else the
+`SUDO_USER` of a `sudo pbo`, else the login; `via` is `PBO_AUDIT_VIA`, `cli`
+when nothing sets it. A wrapper that runs pbo for other people sets both (and
+`PBO_AUDIT_CLIENT`, their address). At most `JOB_MAX_ACTIVE` (20) jobs are
+active at once, and `JOB_MAX_PER_USER` (5) per `started_by`: on a host where
+everyone runs pbo as root that is one user, so the lower of the two applies.
+
+The per-run logs of vzdump and restic in `/var/lib/pbo/jobs/` older than
+`JOB_LOG_DAYS` (90, `0` keeps them all) are removed by `pbo prune` and
+`run-schedule`.
 
 ## Backing up the host itself
 
@@ -655,6 +793,12 @@ cron, apt sources — see `HOST_BACKUP_PATHS`) plus collected rebuild metadata
 (`pveversion -v`, the manual package list, storage and network layout). It is
 manual, not part of the nightly schedule, and appears in `list`/`status`/the menu
 like a guest under `host-<node>`.
+
+`pbo-host-backup.timer` runs it daily (`SCHEDULE_HOST_BACKUP`, 04:30; it waits for a
+running backup). Like the restore test it is strictly opt-in: `pbo init` asks (no by
+default on every run, the first setup included, so only an explicit yes turns it on),
+or `pbo timers enable host-backup`. Once it is enabled, `doctor` warns when there is
+no host snapshot yet or the newest one is older than `HOST_BACKUP_MAX_AGE` (3 days).
 
 SSH keys and the restic DR key are **deliberately excluded** (`HOST_BACKUP_EXCLUDES`):
 a secret never belongs in the repo it protects, and the host must keep its own
@@ -672,7 +816,7 @@ what you need back by hand.
 
 | Setting | Effect |
 |---|---|
-| `LOCAL_REPO=true`  | Keep a local repo too and copy each snapshot offsite. Restores, fetch and test-restore still read **offsite** while it is enabled (that is what they prove); `PBO_REPO=cache` reads the local repo instead. |
+| `LOCAL_REPO=true`  | Keep a local repo too and copy each snapshot offsite. Restores, fetch and test-restore read **offsite** first while it is enabled; restore, fetch and restore-host fall back to the local repo when offsite cannot be read or lacks the snapshot (see Disaster recovery). `--tier cache` reads the local repo first. |
 | `LOCAL_REPO=false` | Only the offsite repo. Each backup still writes the guest's full, uncompressed vzdump archive to `CACHE_DIR/<vmid>` first: size `CACHE_DIR` for the largest guest. |
 | `BACKUP_MODE=stream` | One guest at a time (default). Low disk. |
 | `BACKUP_MODE=batch`  | Dump everything to cache first, then upload, if it fits. |
@@ -687,10 +831,38 @@ and an `-F` ssh config, the backend credentials of `RESTIC_ENV_FILE` and the cre
 files it names. What lives elsewhere it only names, on stderr: a Host block of
 `~/.ssh/config`, rclone's own config, `~/.aws/credentials`; copy those yourself. With
 several default SSH keys and none named in the command it stops (78): name the login
-with `-i` in `RESTIC_SFTP_COMMAND` or `--ssh-key FILE`. Keep it off the host. It always
+with `-i` in `RESTIC_SFTP_COMMAND` or `--ssh-key FILE`. Keep it off the host. pbo
+records when and where it last exported (`/var/lib/pbo/key-export.json`: the time,
+the target and the DR key file's modification time, no secret), and doctor warns
+when the DR key was never exported, or when its file changed after the last export
+(`rotate-key`): the copy off the host then opens nothing. It always
 restores to a new VMID and won't overwrite a running guest. And since a backup you've
 never tested isn't really a backup, `test-restore` runs the whole loop for you: it
 restores a throwaway copy, boots it, and throws it away.
+
+Which tier a restore reads: `restore`, `fetch` and `restore-host` read the offsite
+repo first while it is enabled, or the tier `--tier cache|offsite` names. When that
+tier cannot be read (the target is down, a refused login, a lock, a damaged pack) or
+does not hold the snapshot (the cache retention, `KEEP_LOCAL`, dropped it), they
+read the other tier, when this host has both, and say so: a warning with restic's
+own error for the tier that failed, the tier used in the result (`"tier"` in the
+JSON). `--tier cache` restores from local disk instead of downloading the archive.
+`test-restore` reads one tier only, offsite while it is enabled or the one `--tier`
+names, and records which: it proves that tier, and a fallback would hide that it
+cannot be restored from. `test-restore --scheduled` picks its guests among those with
+a snapshot in that tier, so `--scheduled --tier cache` still runs while offsite is
+down. The restore in `pbo menu` lists the cache tier when the offsite tier cannot be
+read or holds nothing, says so, and restores from it (`--tier cache`). The environment switch `PBO_REPO=cache|offsite` reads that
+tier alone, for every command. A failed restore says why: exit 69 when no tier could
+be read at all, 65 when the snapshot is not there or its read failed, with restic's
+last error lines in the message.
+
+A restore extracts the archive to `CACHE_DIR/restore-<new vmid>` and removes it
+whatever ends the run (also a failure or SIGTERM). `fetch` leaves its archive in
+`CACHE_DIR/fetch-<vmid>` on purpose, for use by hand: it is as large as the guest
+and stays until you remove it (`rm -rf` that directory; the output names it, and
+the next fetch of the guest replaces it). `doctor` warns about any `fetch-*`,
+`restore-*` or `testrestore-*` directory in `CACHE_DIR` older than a day.
 
 ## Hardening
 
@@ -733,6 +905,24 @@ runuser -u restic -- pbo doctor
 pbo timers enable default                   # pbo-janitor.timer, daily: prune, verify, doctor; runs as JANITOR_USER
 ```
 
+From the package instead (`apt install pbo`, then the config from
+`/usr/share/doc/pbo/examples/config.janitor.example`, 0640 root:restic), run
+`pbo doctor --fix` once as root: it gives the janitor's directories to
+`JANITOR_USER` and rewrites `/etc/logrotate.d/pbo` to rotate as that user and
+create its new logs for it (the package writes the host's version, which
+creates them as root, and the janitor could not write its log after the first
+rotation). `pbo doctor` warns while the file is the host's. The file is not a
+conffile: the package ships a template (`/usr/share/pbo/logrotate`), its
+postinst writes `/etc/logrotate.d/pbo` from it only when there is none, and
+never replaces an existing one, so an upgrade never stops at a conffile
+prompt and keeps your edits. To take a newer template, delete the file and
+reinstall the package (or copy the template over it).
+
+`pbo-janitor.service` runs sandboxed (`NoNewPrivileges`, `ProtectSystem=full`,
+a private `/tmp`, no devices, the kernel tunables read-only). The repo can be
+anywhere, so `/home` and the rest of the file system stay writable for
+`JANITOR_USER` as its permissions allow.
+
 On the host, in `/etc/pbo/config`:
 
 ```bash
@@ -745,7 +935,10 @@ OFFSITE_APPEND_ONLY=true
 
 The setting is not decoration. restic exits 0 when an append-only server refuses a
 `forget`, so without it the host's prune would report success and remove nothing.
-With it, the host prunes its cache only and leaves offsite to the janitor.
+With it, the host prunes its cache only and leaves offsite to the janitor. That
+includes an incomplete snapshot of a guest dump (restic exit 3) in offsite-only
+mode: the host leaves it, the retry uploads a complete one, and the janitor's
+retention removes the older of the two.
 `rotate-key` adds the new key offsite but can't remove the old one, so it tells you
 to finish that on the janitor.
 
@@ -825,10 +1018,27 @@ CT's mapped root must pass). `pbo doctor` checks it, `pbo doctor --fix` applies 
 (`--dry-run` lists the changes first; `--fix-parents` also adds a traverse-only ACL
 entry to a directory above CACHE_DIR that blocks a CT). The table is in SECURITY.md.
 
+**Bandwidth and the backup window.** Both off by default.
+`RESTIC_LIMIT_UPLOAD` and `RESTIC_LIMIT_DOWNLOAD` (KiB/s, `0` = no limit) are
+passed to restic as `--limit-upload`/`--limit-download` for every remote repo
+(sftp, rest, s3 and the other backends; never a local path such as the cache), so a
+nightly upload leaves room on a shared uplink. `BACKUP_WINDOW_END=HH:MM` closes the
+window of `run-schedule`: once the first such time after the run started has
+passed, it starts no new guest (the one running finishes) and reports the guests it
+left as deferred, in its log, the JSON (`deferred_vmids`), its alert (a warning)
+and the metric `pbo_run_schedule_last_deferred`. The next run backs them up; `doctor`
+flags them once their newest snapshot is older than
+`DOCTOR_MAX_AGE`. On its own the window always runs to the next such time, so a
+run that starts after it (pbo.timer catching up after the host was down at the
+scheduled time, a manual `run-schedule` at noon) would back up through the day.
+`BACKUP_WINDOW_START=HH:MM` (empty by default) adds the start bound: a run that
+starts outside `START`-`END` (the range may wrap past midnight, e.g. 22:00-07:00)
+starts no guest and reports them all as deferred.
+
 **Nothing site-specific is fixed in the code.** Paths, names, times, limits and the
 backend are keys with a default, or derived at run time. Thresholds that suit one
 site but not another are advanced keys with the old fixed value as default:
-`PREFLIGHT_POOL_FREE_PCT`, `BATCH_FIT_PCT`, `INGEST_PENDING_MIN`,
+`PREFLIGHT_POOL_FREE_PCT`, `PREFLIGHT_CACHE_FREE_PCT`, `BATCH_FIT_PCT`, `INGEST_PENDING_MIN`,
 `PVE_SPOOL_MAX_AGE`, `PVE_JOB_WINDOW_MIN`, `CATALOG_STAGE_WAIT`,
 `CACHEMOVE_SPACE_FACTOR`, and the waits and TTLs. `tests/hardcode.sh` keeps paths,
 host names and clock times out of the code: each one is a schema default, derived,
@@ -896,12 +1106,34 @@ cache is moved only while it is empty.
 
 Patches welcome. It's plain bash with tests in `tests/`. If you change how something
 behaves, please add a test that covers it. `bash tests/all.sh` runs against mocks and
-local repos. `tests/integration/pve.sh` runs the real thing on a Proxmox host:
+local repos. The suites need bash 5, jq, restic, shellcheck and zstd (zstd only
+for the vzdump mock, which writes a compressed archive the way a PVE job set to zstd
+does; pbo itself never runs it). A suite that needs a test hook (the variables in
+`CS_TEST_HOOKS`, `lib/config_schema.sh`: a fake mount table, free space, runuser, ...) sets
+`PBO_TESTING=1`; without it pbo ignores them and says so.
+A suite that cannot run here (a tool missing, a filesystem without POSIX
+ACLs) prints why and exits 77: `tests/all.sh` lists it as skipped, never as
+passed, and counts the single checks skipped inside the suites that ran. With
+`PBO_TEST_STRICT=1` a skipped suite fails the run; CI and `packaging/release.sh`
+set it.
+`tests/integration/pve.sh` runs the real thing on a Proxmox host:
 throwaway CT and VM, backup, restore, boot, compare, prune, verify, and with
 `PBO_IT_JANITOR_CT`/`PBO_IT_JANITOR_URL` the whole append-only path. It cleans up
 after itself and only touches guests it created. `packaging/release.sh` runs it
-before tagging when it's on a Proxmox host. Security issues: see
-[SECURITY.md](SECURITY.md).
+before tagging when it's on a Proxmox host.
+
+CI (`.github/workflows/ci.yml`) runs on every pull request: ShellCheck on every
+shell script, the suites as a plain user and again as root in a Debian trixie
+container (`tests/container/root-suite.sh`), pbo against a real SFTP server and
+against a real rest-server `--append-only` with a janitor
+(`tests/integration/rest-server.sh`, restic 0.16.1 and 0.18.0), and the packages
+in a container: a fresh install, the upgrades from 0.6.0 and from the latest
+0.7 release with timers and the integration on, and the removal. Every restic
+and rest-server download is checked against a pinned sha256. Once a week
+`.github/workflows/pve-plugin.yml` loads the storage plugin with the current
+Proxmox VE storage library (`tests/integration/pve-storage.sh --load-only`),
+so a Proxmox release that changes the storage API is seen before a node
+upgrades. Security issues: see [SECURITY.md](SECURITY.md).
 
 ## License
 

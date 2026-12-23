@@ -75,12 +75,10 @@ CM_EMPTY_CHANGE=''
 CMJ=''
 
 # --- small helpers --------------------------------------------------------------------
-_cm_norm() { local p="$1"; while [[ "$p" == */ && "$p" != / ]]; do p="${p%/}"; done; printf '%s' "$p"; }
+_cm_norm() { _path_norm "$1"; }
 # _cm_under PATH DIR: PATH is DIR or below it
 _cm_under() { [[ "$1" == "$2" || "$1" == "$2"/* ]]; }
 _cm_final() { case "$1" in done|rolled-back|aborted) return 0 ;; esac; return 1; }
-# _cm_existing PATH → PATH or its nearest existing ancestor
-_cm_existing() { local p="$1"; while [[ -n "$p" && "$p" != / && ! -e "$p" ]]; do p="${p%/*}"; [[ -n "$p" ]] || p=/; done; printf '%s' "${p:-/}"; }
 _cm_human() { numfmt --to=iec-i --suffix=B "$1" 2>/dev/null || printf '%s bytes' "$1"; }
 # _cm_follow_keys → the schema keys that live below CACHE_DIR by default
 _cm_follow_keys() {
@@ -117,11 +115,6 @@ _cm_open_below() {
     done < <(find /proc -mindepth 3 -maxdepth 3 -path '/proc/[0-9]*/fd/*' \
                  \( -lname "$r" -o -lname "$r/*" -o -lname "$d" -o -lname "$d/*" \) -print 2>/dev/null)
     return 1
-}
-# _cm_mount_of PATH → the mount point PATH is on, from mountinfo (it tells bind
-# mounts of one filesystem apart, which share st_dev and stat's %m)
-_cm_mount_of() {
-    findmnt -n -o TARGET -T "$1" 2>/dev/null | head -n 1
 }
 # _cm_mounts_below DIR → each mount point strictly below DIR (or below its
 # resolved path), one per line, mountinfo's octal escapes decoded; not a
@@ -179,13 +172,7 @@ _cm_jv() { jq -r "$1 // empty" <<<"$CMJ" 2>/dev/null; }
 # _cm_jsave: CMJ to the journal, atomically and durably (a dry run writes nothing)
 _cm_jsave() {
     [[ "${DRY_RUN:-0}" == 1 ]] && return 0
-    local f d tmp; f="$(_cm_jfile)"; d="${f%/*}"
-    [[ -d "$d" ]] || mkdir -p -- "$d" 2>/dev/null || return 1
-    tmp="$(mktemp "$d/.cache-move.json.XXXXXX" 2>/dev/null)" || return 1
-    if ! printf '%s\n' "$CMJ" > "$tmp"; then rm -f -- "$tmp"; return 1; fi
-    sync -- "$tmp" 2>/dev/null || true
-    mv -f -- "$tmp" "$f" || { rm -f -- "$tmp"; return 1; }
-    sync -- "$d" 2>/dev/null || true
+    _atomic_write --mkdir 0755 "$(_cm_jfile)" 0600 < <(printf '%s\n' "$CMJ")
 }
 # _cm_jupd FILTER [jq args...]: change the journal (updated = now) and save it
 _cm_jupd() {
@@ -304,17 +291,13 @@ _cm_plan() {
         elif [[ "$nv" == "$ov" ]]; then CM_KHOW[$k]=stays
         else CM_KHOW[$k]=changes; fi
     done < <(_cm_follow_keys)
-    # a rename needs one filesystem AND one mount: two bind mounts of a
-    # filesystem (or a btrfs subvolume mounted twice) share st_dev, yet
-    # rename(2) between them gives EXDEV. Anything else is a checked copy.
+    # a rename needs one filesystem AND one mount (_same_mount, lib/common.sh:
+    # two bind mounts of a filesystem share st_dev, yet rename(2) between them
+    # gives EXDEV). Anything else is a checked copy.
     CM_METHOD=copy CM_METHOD_WHY='another filesystem'
-    local od nd om nm
-    od="$(stat -c %d -- "$CM_OLD" 2>/dev/null)"; nd="$(stat -c %d -- "$(_cm_existing "$CM_NEW")" 2>/dev/null)"
-    if [[ -n "$od" && "$od" == "$nd" && "${PBO_TEST_CM_COPY:-0}" != 1 ]]; then
-        om="$(_cm_mount_of "$CM_OLD")"
-        nm="${PBO_TEST_CM_NEW_MOUNT:-$(_cm_mount_of "$(_cm_existing "$CM_NEW")")}"
-        if [[ -n "$om" && "$om" == "$nm" ]]; then CM_METHOD=rename CM_METHOD_WHY=''
-        else CM_METHOD_WHY="the same filesystem through another mount (${om:-?}, ${nm:-?}: a bind mount?), where a rename fails"; fi
+    if [[ "${PBO_TEST_CM_COPY:-0}" != 1 ]]; then
+        if _same_mount "$CM_OLD" "$CM_NEW" "${PBO_TEST_CM_NEW_MOUNT:-}"; then CM_METHOD=rename CM_METHOD_WHY=''
+        else CM_METHOD_WHY="$_SM_WHY"; fi
     fi
     CM_INTEG=0; _integration_standalone || CM_INTEG=1
     CM_SID="${PVE_STORAGE_ID:-pbo}" CM_ST_PRESENT=0 CM_ST_DISABLED=0 CM_ST_PATH='' CM_ST_NODES='' CM_ST_TYPE='' CM_ST_NEWPATH=''
@@ -412,7 +395,7 @@ _cm_preflight() {
             esac
         done
         # the filesystem of the target
-        anc="$(_cm_existing "$new")"
+        anc="$(_existing_path "$new")"
         fst="${PBO_TEST_CM_FSTYPE:-$(stat -f -c %T -- "$anc" 2>/dev/null)}"
         if [[ "$CM_FS_REFUSED" == *" $fst "* ]]; then
             _cm_check fail69 "$anc is on $fst: the cache would be lost on a reboot or is not a disk; choose a directory on a local disk"
@@ -427,7 +410,7 @@ _cm_preflight() {
         # the directories above the target: whoever can write one can swap the cache
         local d top="${PBO_PERMS_PARENTS_TOP:-}" st u m pbad=0
         top="$(_cm_norm "$top")"
-        d="$(_cm_existing "${new%/*}")"; [[ -n "$d" ]] || d=/
+        d="$(_existing_path "${new%/*}")"; [[ -n "$d" ]] || d=/
         while :; do
             [[ -n "$top" && "$d" != "$top" && "$d" != "$top"/* ]] && break
             st="$(stat -L -c '%u %a' -- "$d" 2>/dev/null)" || st=''
@@ -480,9 +463,7 @@ _cm_preflight() {
             # materialize rename into it)
             for k in PVE_SPOOL_DIR PVE_STAGING_DIR; do
                 [[ "${CM_KHOW[$k]-}" == stays || "${CM_KHOW[$k]-}" == changes ]] || continue
-                local tdev kdev
-                tdev="$(stat -c %d -- "$anc" 2>/dev/null)"; kdev="$(stat -c %d -- "$(_cm_existing "${CM_KN[$k]}")" 2>/dev/null)"
-                [[ -n "$tdev" && "$tdev" == "$kdev" ]] || _cm_check fail69 "$k ${CM_KN[$k]} would not be on the filesystem of the new CACHE_DIR $new (ingest and staging rename into the cache): move $k along, or choose a CACHE_DIR on its filesystem"
+                _same_mount "${CM_KN[$k]}" "$anc" || _cm_check fail69 "$k ${CM_KN[$k]} would not be on the filesystem of the new CACHE_DIR $new ($_SM_WHY; ingest and staging rename into the cache): move $k along, or choose a CACHE_DIR on its filesystem"
             done
         fi
     fi
@@ -538,7 +519,7 @@ _cm_preflight_cts() {
     fi
     # every directory above the target that exists (those mkdir makes are 0755)
     local anclist=() bad=0
-    d="$(_cm_existing "${CM_NEW%/*}")"; [[ -n "$d" ]] || d=/
+    d="$(_existing_path "${CM_NEW%/*}")"; [[ -n "$d" ]] || d=/
     top="$(_cm_norm "$top")"
     while :; do
         [[ -n "$top" && "$d" != "$top" && "$d" != "$top"/* ]] && break

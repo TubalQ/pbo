@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export PBO_TESTING=1   # the test hooks count (lib/config_schema.sh CS_TEST_HOOKS)
 export PBO_NO_NOTIFY=1
 # tests/cachemove.sh: moving CACHE_DIR with its data, `pbo config set CACHE_DIR
 # <new>` (0.6 M7, lib/cachemove.sh, ADR 0009 "Cache move"). A real restic repo
@@ -35,8 +36,8 @@ pass=0; fail=0
 ok()   { printf '  \033[32mPASS\033[0m %s\n' "$1"; pass=$((pass+1)); }
 bad()  { printf '  \033[31mFAIL\033[0m %s\n' "$1"; fail=$((fail+1)); }
 skip() { printf '  SKIP %s\n' "$1"; }
-command -v restic >/dev/null 2>&1 || { echo "restic not installed, skipping cache move tests"; exit 0; }
-command -v jq >/dev/null 2>&1 || { echo "jq not installed, skipping cache move tests"; exit 0; }
+command -v restic >/dev/null 2>&1 || { echo "restic not installed, skipping cache move tests"; exit 77; }
+command -v jq >/dev/null 2>&1 || { echo "jq not installed, skipping cache move tests"; exit 77; }
 
 printf 'pbo: cache move tests (lib/cachemove.sh)\n'
 RUN="$ROOT/run-cachemove"; rm -rf "$RUN"
@@ -52,8 +53,8 @@ have_acl=0; command -v setfacl >/dev/null 2>&1 && setfacl -m u:65534:x "$RUN/vz"
 # would fail them all (the refusals themselves are tested with a faked type)
 fst="$(stat -f -c %T -- "$RUN" 2>/dev/null)"
 case "$fst" in tmpfs|ramfs) export PBO_TEST_CM_FSTYPE=ext2/ext3 ;; esac
-case "$fst" in fuse*|nfs*|cifs|smb*|v9fs) echo "  SKIP cache move tests (the run directory is on $fst)"; rm -rf "$RUN"; exit 0 ;; esac
-(( have_acl )) || { echo "  SKIP cache move tests (no setfacl, or the run directory's filesystem has no POSIX ACLs: every move with the unprivileged CT fixture is refused)"; rm -rf "$RUN"; exit 0; }
+case "$fst" in fuse*|nfs*|cifs|smb*|v9fs) echo "  SKIP cache move tests (the run directory is on $fst)"; rm -rf "$RUN"; exit 77 ;; esac
+(( have_acl )) || { echo "  SKIP cache move tests (no setfacl, or the run directory's filesystem has no POSIX ACLs: every move with the unprivileged CT fixture is refused)"; rm -rf "$RUN"; exit 77; }
 
 # the entry point with the guard (tests/fixtures/cachemove_hook.sh) sourced
 # right before main, and lib/ linked: its children (catalog refresh, the
@@ -130,7 +131,7 @@ A="$RUN/c/a" B="$RUN/c/b"
 # reset [mkcfg lines...]: the golden cache at A, nothing at B, a clean state
 reset() {
     rm -rf "$RUN/c" "$RUN/state/cache-move.json" "$RUN/state/ingest-deferred" "$RUN/sysd"/* "$RUN/vzdump.pids" "$RUN/storage.cfg" "$RUN/closed" "$RUN/far" \
-        "$RUN/start-states" "$RUN/pinned" "$RUN/lnk" "$RUN/mountinfo"
+        "$RUN/start-states" "$RUN/pinned" "$RUN/lnk" "$RUN/mountinfo" "$RUN/state/repo-id"
     ( umask 022; mkdir -p "$RUN/c" ); chmod 0755 "$RUN/c"
     cp -a "$gold" "$A"
     mkcfg "$A" "$@"

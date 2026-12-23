@@ -20,7 +20,7 @@ ROOT="$PWD"; BIN=./pbo
 pass=0; fail=0
 ok()  { printf '  \033[32mPASS\033[0m %s\n' "$1"; pass=$((pass+1)); }
 bad() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; fail=$((fail+1)); }
-command -v restic >/dev/null 2>&1 || { echo "restic not installed, skipping job tests"; exit 0; }
+command -v restic >/dev/null 2>&1 || { echo "restic not installed, skipping job tests"; exit 77; }
 
 printf 'pbo: job model tests\n'
 RUN="$ROOT/run-jobs"; rm -rf "$RUN"; mkdir -p "$RUN"/{cache,state,log,lock,conf,bin}
@@ -64,6 +64,16 @@ jq -e '.job.state == "ok" and .job.exit == 0 and .job.result.status == "uploaded
 jq -e "select(.command==\"backup\") | .user == \"alice@pve\" and .via == \"web\" and .job == $id" "$RUN/log/audit.jsonl" >/dev/null 2>&1 \
     && ok "audit: the backup is attributed to the user and the job" || bad "audit: $(grep backup "$RUN/log/audit.jsonl" | tail -1)"
 ! grep -q '"command":"_job-run"' "$RUN/log/audit.jsonl" && ok "audit: no extra line for the runner" || bad "runner audited"
+# started_by and via are part of the JSON contract: what sets them is
+# documented (the manual page's ENVIRONMENT, README), and JOB_MAX_PER_USER says
+# whom it counts
+out=""
+for v in PBO_AUDIT_USER PBO_AUDIT_VIA PBO_AUDIT_CLIENT; do
+    sed -n '/^\.SH ENVIRONMENT/,/^\.SH SEE/p' man/pbo.8 | grep -qx ".B $v" || out+="man:$v "
+    grep -q "\`$v\`" README.md || out+="README:$v "
+done
+grep -q '^#JOB_MAX_PER_USER=.*SUDO_USER' etc/config.example || out+="JOB_MAX_PER_USER "
+[[ -z "$out" ]] && ok "docs: PBO_AUDIT_USER/VIA/CLIENT (who and how a job started) and whom JOB_MAX_PER_USER counts" || bad "undocumented: $out"
 
 # --- log: offsets for polling ---
 l="$($BIN --json job log "$id" 2>/dev/null)"

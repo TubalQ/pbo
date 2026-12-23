@@ -341,11 +341,12 @@ _backdated_snapshots() {           # <snapshots-json> <repo>
         | [ .[] | select(($seen[.id] // false) | not) | select(((.time | epoch?) // -1) < $lim) | .short_id ] | join(" ")' 2>/dev/null || return 2
 }
 _janitor_seen_update() {           # <snapshots-json> <repo> [checked-at epoch]
-    local f; f="$(_janitor_seen_file "$2")"
-    if printf '%s' "$1" | jq -c --argjson now "${3:-$(date +%s)}" '{last_run:$now, ids:[.[].id]}' > "$f.tmp" 2>/dev/null && mv -f "$f.tmp" "$f"; then
+    local f j; f="$(_janitor_seen_file "$2")"
+    if j="$(printf '%s' "$1" | jq -c --argjson now "${3:-$(date +%s)}" '{last_run:$now, ids:[.[].id]}' 2>/dev/null)" && [[ -n "$j" ]] \
+       && _atomic_write "$f" 0644 < <(printf '%s\n' "$j"); then
         return 0
     fi
-    rm -f "$f.tmp"; log_error "retention: could not write the janitor baseline $f"; return 1
+    log_error "retention: could not write the janitor baseline $f"; return 1
 }
 
 # --- policy get/set ------------------------------------------------------

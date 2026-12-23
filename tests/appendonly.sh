@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export PBO_TESTING=1   # the test hooks count (lib/config_schema.sh CS_TEST_HOOKS)
 export PBO_NO_NOTIFY=1
 export PBO_JANITOR_ALLOW_ROOT=1   # the suite may run as root; one test below turns it off
 # tests/appendonly.sh: append-only offsite + janitor role (ADR 0004). Real local
@@ -24,7 +25,7 @@ pass=0; fail=0
 ok()  { printf '  \033[32mPASS\033[0m %s\n' "$1"; pass=$((pass+1)); }
 bad() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; fail=$((fail+1)); }
 
-command -v restic >/dev/null 2>&1 || { echo "restic not installed, skipping append-only tests"; exit 0; }
+command -v restic >/dev/null 2>&1 || { echo "restic not installed, skipping append-only tests"; exit 77; }
 
 printf 'pbo: append-only + janitor tests\n'
 RUN="$ROOT/run-ao"; rm -rf "$RUN"

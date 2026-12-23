@@ -1,9 +1,14 @@
 #!/usr/bin/env bash
+export PBO_TESTING=1   # the test hooks count (lib/config_schema.sh CS_TEST_HOOKS)
 # tests/notify.sh: notification backends. ntfy and PVE::Notify are
 # faked (curl, perl), nothing real is sent. The Proxmox path needs root (it
 # queues into PVE's notification system), so those checks skip as non-root.
 set -uo pipefail
 unset PBO_NO_NOTIFY   # all.sh exports it; this suite tests notifications itself
+# no terminal on stdin, also when the suite is started by hand from one: pbo
+# sends no alert for a command run on a terminal (lib/notify.sh
+# _notify_attended); the terminal case below makes its own with script(1)
+exec </dev/null
 cd "$(dirname "$0")/.." || exit 1
 # the schema defaults of RESTIC_ENV_FILE, NTFY_CREDS_FILE, PBO_SYSTEMD_DIR (the
 # timer drop-ins), PBO_PVE_CFS_DIR and PVE_STORAGE_CFG (pmxcfs: the derived
@@ -56,18 +61,95 @@ cfg "NTFY_URL=https://ntfy.invalid" "NTFY_TOPIC=t"; reset
 $BIN notify-test >/dev/null 2>&1
 [[ "$(sent_ntfy)" == 1 && "$(sent_pve)" == 0 ]] && ok "auto with ntfy configured: ntfy only" || bad "auto+ntfy: ntfy=$(sent_ntfy) pve=$(sent_pve)"
 
-# PBO_NO_NOTIFY silences a real failure
-reset; PBO_NO_NOTIFY=1 $BIN backup abc >/dev/null 2>&1
+# PBO_NO_NOTIFY silences a real failure (rotate-key on a file that is not
+# there: a config error, 78, which alerts)
+reset; PBO_NO_NOTIFY=1 $BIN rotate-key "$RUN/no-such-key" >/dev/null 2>&1
 [[ "$(sent_ntfy)" == 0 ]] && ok "PBO_NO_NOTIFY=1 silences failures" || bad "kill switch"
+reset; $BIN rotate-key "$RUN/no-such-key" >/dev/null 2>&1; rc=$?
+[[ $rc == 78 && "$(sent_ntfy)" == 1 ]] && grep -q 'Title: pbo: FAILURE' "$MOCK_CURL_LOG" \
+    && ok "a failure without a terminal alerts once" || bad "failure alert: rc=$rc ntfy=$(sent_ntfy) $(cat "$MOCK_CURL_LOG")"
+
+# --- usage errors and commands run on a terminal send nothing ---------------
+# A mistyped vmid, flag or argument is answered on the terminal and by exit
+# 64; an alert for it reached everyone on the alert channel.
+reset
+for args in "backup abc" "backup --bogus 8001" "restore 8001 2026_01_15-05_00_00" "prune --bogus" "run-schedule --bogus" "job cancel x" "verify --bogus"; do
+    # shellcheck disable=SC2086  # the words of one command line
+    $BIN $args >/dev/null 2>&1; rc=$?
+    [[ $rc == 64 ]] || bad "usage error: '$args' exit $rc, want 64"
+done
+[[ "$(sent_ntfy)" == 0 ]] && ok "usage errors (bad vmid, unknown flag, missing argument) send no alert" || bad "usage alerts: $(cat "$MOCK_CURL_LOG")"
+grep -q "\[ERROR\] invalid vmid: 'abc'" "$RUN/log/pbo.log" && ok "... and are still logged" || bad "usage error not logged"
+# a person on a terminal sees the failure where it happens: no alert
+if command -v script >/dev/null 2>&1; then
+    reset; script -qec "$BIN rotate-key $RUN/no-such-key" /dev/null >/dev/null 2>&1
+    [[ "$(sent_ntfy)" == 0 ]] && grep -q 'rotate-key: current password file\|rotate-key: new password file' "$RUN/log/pbo.log" \
+        && ok "a failure of a command run on a terminal is logged, not alerted" || bad "terminal alert: $(cat "$MOCK_CURL_LOG")"
+else
+    printf '  SKIP no script(1): the terminal case is not tested\n'
+fi
+
+# --- run-schedule: exactly one alert per run ---------------------------------
+# The per-guest backups are children (PBO_SELF_BIN, a fake here) started with
+# PBO_NO_NOTIFY=1: the fake alerts itself the way a real pbo would when that
+# is not set. The run's summary is the one alert.
+cat > "$RUN/fakebin" <<'F'
+#!/usr/bin/env bash
+printf '%s %s\n' "${PBO_NO_NOTIFY:-unset}" "$*" >> "$FAKE_LOG"
+[[ "${PBO_NO_NOTIFY:-0}" == 1 ]] || curl -fsS -H "Title: pbo: FAILURE" -d "child alert" https://ntfy.invalid/t
+case " $FAILV " in *" $3 "*) echo "[ERROR] vzdump failed for vmid $3 (mock)" >&2; exit 1 ;; esac
+[[ " $ERRV " != *" $3 "* ]] || echo "2026-01-15T05:00:00+00:00 [ERROR] backup $3: the guest was running before its stop-mode backup and is not running now: start it (pct start $3)" >&2
+exit 0
+F
+chmod 755 "$RUN/fakebin"
+export FAKE_LOG="$RUN/fake.log"
+rs() { : > "$FAKE_LOG"; reset; PBO_SELF_BIN="$RUN/fakebin" FAILV="${1:-}" ERRV="${2:-}" $BIN --json run-schedule > "$RUN/rs.json" 2>"$RUN/rs.err"; rc=$?; }
+cfg "NTFY_URL=https://ntfy.invalid" "NTFY_TOPIC=t" "BACKUP_ORDER=8001,8002,8003"
+rs "8001 8003"
+[[ $rc != 0 && "$(sent_ntfy)" == 1 ]] && grep -q 'run-schedule: 2/3 failed (8001 8003)' "$MOCK_CURL_LOG" \
+    && ok "run-schedule: two guests fail, one alert (the summary, with the first reason)" || bad "one alert: rc=$rc $(cat "$MOCK_CURL_LOG")"
+[[ "$(cut -d' ' -f1 "$FAKE_LOG" | sort -u)" == 1 ]] && ok "run-schedule: its backups run with PBO_NO_NOTIFY=1" || bad "children env: $(cat "$FAKE_LOG")"
+rs "" "8002"
+[[ $rc == 0 && "$(sent_ntfy)" == 1 ]] && grep -q 'run-schedule: 3 backups OK in [0-9]*s, but: backup 8002: the guest was running before its stop-mode backup' "$MOCK_CURL_LOG" \
+    && ok "run-schedule: an error in a backup that worked (a guest left down) is the run's one alert" || bad "ok-with-error alert: rc=$rc $(cat "$MOCK_CURL_LOG")"
+rs
+[[ $rc == 0 && "$(sent_ntfy)" == 0 ]] && ok "run-schedule: all OK at NOTIFY_LEVEL=fail sends nothing" || bad "quiet run: $(cat "$MOCK_CURL_LOG")"
+cfg "NTFY_URL=https://ntfy.invalid" "NTFY_TOPIC=t" "BACKUP_ORDER=8001,8002,8003" "NOTIFY_LEVEL=all"
+rs "8002"
+[[ "$(sent_ntfy)" == 1 ]] && grep -q 'Title: pbo: FAILURE' "$MOCK_CURL_LOG" && ok "run-schedule at NOTIFY_LEVEL=all: a failed run is one failure alert, no success alert besides" || bad "level all fail: $(cat "$MOCK_CURL_LOG")"
+rs
+[[ "$(sent_ntfy)" == 1 ]] && grep -q 'Title: pbo: OK' "$MOCK_CURL_LOG" && ok "run-schedule at NOTIFY_LEVEL=all: a good run is one OK alert" || bad "level all ok: $(cat "$MOCK_CURL_LOG")"
+
+# --- HEARTBEAT_URL: pinged after a run-schedule that worked, never on its command line
+cfg "NTFY_URL=https://ntfy.invalid" "NTFY_TOPIC=t" "BACKUP_ORDER=8001,8002" "HEARTBEAT_URL=https://hb.invalid/ping/hb-s3cr3t-uuid"
+: > "$RUN/curl.stdin"
+MOCK_CURL_STDIN="$RUN/curl.stdin" rs
+[[ $rc == 0 && "$(sent_ntfy)" == 1 ]] && grep -q 'url = "https://hb.invalid/ping/hb-s3cr3t-uuid"' "$RUN/curl.stdin" && ! grep -q hb-s3cr3t-uuid "$MOCK_CURL_LOG" \
+    && ok "HEARTBEAT_URL: one GET after a good run, the URL on curl's stdin only" || bad "heartbeat: rc=$rc $(cat "$MOCK_CURL_LOG") / $(cat "$RUN/curl.stdin")"
+! grep -rq hb-s3cr3t-uuid "$RUN/log" "$RUN/rs.err" "$RUN/rs.json" && ok "HEARTBEAT_URL: the URL is in no log line or output" || bad "heartbeat URL leaked: $(grep -r hb-s3cr3t-uuid "$RUN/log" "$RUN/rs.err" "$RUN/rs.json")"
+: > "$RUN/curl.stdin"
+MOCK_CURL_STDIN="$RUN/curl.stdin" rs "8002"
+[[ $rc != 0 ]] && ! grep -q 'hb.invalid' "$RUN/curl.stdin" && ok "HEARTBEAT_URL: no ping after a failed run (the monitor reports it)" || bad "heartbeat on failure: $(cat "$RUN/curl.stdin")"
+: > "$RUN/curl.stdin"
+MOCK_CURL_STDIN="$RUN/curl.stdin" PBO_NO_NOTIFY=1 rs
+[[ $rc == 0 && ! -s "$RUN/curl.stdin" ]] && ok "HEARTBEAT_URL: nothing under PBO_NO_NOTIFY" || bad "heartbeat under PBO_NO_NOTIFY: $(cat "$RUN/curl.stdin")"
+# per node: in the cluster-shared config every node would ping the same check,
+# and the check-ins of the nodes that run would hide the one that stopped
+printf 'HEARTBEAT_URL=https://hb.invalid/ping/shared\nKEEP_LOCAL=4\n' > "$RUN/shared.cfg"; printf 'KEEP_LOCAL=5\n' > "$RUN/local.cfg"
+out="$(S="$RUN/shared.cfg" L="$RUN/local.cfg" bash -c 'set -u; source lib/config_schema.sh; source lib/config_parse.sh
+    _cfg_config_files() { _CFG_FPATH=("$S" "$L"); _CFG_FORIGIN=(shared local); }
+    _cfg_parse_all; echo "hb=${CFG_VAL[HEARTBEAT_URL]-unset} keep=${CFG_VAL[KEEP_LOCAL]-}"; printf "ignored %s\n" "${CFG_IGNORED[@]}"' 2>&1)"
+[[ "$out" == *"hb=unset keep=5"* && "$out" == *"ignored $RUN/shared.cfg:1: HEARTBEAT_URL may not be set in the cluster-shared config"* ]] \
+    && ok "HEARTBEAT_URL in the cluster-shared config: ignored (one check per node), named" || bad "shared heartbeat: $out"
 
 if (( ROOTOK )); then
     # auto + no ntfy → Proxmox
     cfg; reset
-    $BIN backup abc >/dev/null 2>&1
+    $BIN rotate-key "$RUN/no-such-key" >/dev/null 2>&1
     [[ "$(sent_pve)" -ge 1 && "$(sent_ntfy)" == 0 ]] && ok "auto without ntfy: failure goes to Proxmox notifications" || bad "auto-pve: ntfy=$(sent_ntfy) pve=$(sent_pve)"
     [[ "$(sed -n 1p "$MOCK_PERL_ARGS")" == error && "$(sed -n 2p "$MOCK_PERL_ARGS")" == "pbo: FAILURE" ]] && ok "failure sent as severity error" || bad "pve args: $(cat "$MOCK_PERL_ARGS")"
     # hostile message reaches perl as data, not code
-    reset; $BIN backup 'x$(touch '"$RUN"'/pwned)"' >/dev/null 2>&1
+    reset; $BIN rotate-key 'x$(touch '"$RUN"'/pwned)"' >/dev/null 2>&1
     [[ ! -e "$RUN/pwned" ]] && grep -q 'x\$(touch' "$MOCK_PERL_ARGS" && ok "message passed to perl as an argument, not interpolated" || bad "injection: $(cat "$MOCK_PERL_ARGS" 2>/dev/null)"
     # true → both
     cfg "NOTIFY_PVE=true" "NTFY_URL=https://ntfy.invalid" "NTFY_TOPIC=t"; reset
@@ -101,6 +183,14 @@ lv() { printf '%s%s%s' "$(send "$1" "$2" notify_failure)" "$(send "$1" "$2" noti
 [[ "$(lv "" true)" == 111 ]] && ok "NTFY_ON_SUCCESS=true without NOTIFY_LEVEL still means all" || bad "compat: $(lv "" true)"
 [[ "$(lv fail true)" == 100 ]] && ok "NOTIFY_LEVEL wins over NTFY_ON_SUCCESS" || bad "precedence: $(lv fail true)"
 [[ "$(lv bogus false)" == 100 ]] && ok "unknown level falls back to failures only" || bad "bogus: $(lv bogus false)"
+# the deprecated NTFY_ON_SUCCESS has one compatibility point (_notify_level_of,
+# lib/notify.sh): the alerts, the guide and `config migrate` ask it, and no
+# other code reads the old key's value to decide a level
+out="$(grep -nE '\$\{NTFY_ON_SUCCESS' pbo lib/*.sh | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#' | grep -v '^lib/notify.sh:[0-9]*:_notify_level() ')"
+[[ -z "$out" ]] && grep -q '_notify_level_of' lib/config.sh && grep -q '_notify_level' lib/init_steps.sh \
+    && ok "NTFY_ON_SUCCESS: one place decides what it means (_notify_level_of); the guide and migrate ask it" || bad "NTFY_ON_SUCCESS read elsewhere: $out"
+out="$(bash -c 'source lib/notify.sh; for a in fail,true warn,true all,false ,true ,false bogus,true; do printf "%s " "$(_notify_level_of "${a%,*}" "${a#*,}")"; done')"
+[[ "$out" == "fail warn all all fail fail " ]] && ok "_notify_level_of: NOTIFY_LEVEL wins, an empty one is all with NTFY_ON_SUCCESS=true, else fail" || bad "_notify_level_of: $out"
 cfg "NTFY_URL=https://ntfy.invalid" "NTFY_TOPIC=t" "NOTIFY_LEVEL=warn"; reset
 out="$($BIN --json notify-test 2>/dev/null)"
 jq -e '.ok and .level == "warn"' >/dev/null 2>&1 <<<"$out" && ok "notify-test reports the level" || bad "notify-test level: $out"

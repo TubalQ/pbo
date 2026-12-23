@@ -1,15 +1,13 @@
 # shellcheck shell=bash
 # lib/config.sh: `pbo config`, the configuration seen through the schema
-# (lib/config_schema.sh, ADR 0009). Read-only so far: show, list, get, template
-# and check. load_config (lib/common.sh) reads the config with the strict reader
+# (lib/config_schema.sh, ADR 0009): show, list, get, template and check read it;
+# set, unset and migrate change it through the writer below (_cfg_change and
+# the steps it runs). load_config (lib/common.sh) reads the config with the strict reader
 # (lib/config_parse.sh, 0.6 M3); these commands show what it read (CFG_VAL,
 # CFG_SRC, CFG_ENV) through the schema.
 #
 # Secrets are never printed, only whether they are set; credentials inside URLs
 # are masked (here for the human output, in json_emit for --json).
-
-# _config_known_keys: every schema key, in table order.
-_config_known_keys() { _cs_load; printf '%s\n' "${CS_ORDER[@]}"; }
 
 # _config_is_secret KEY: the value must not be printed. Schema keys say so with
 # the secret flag (NTFY_URL/NTFY_TOPIC: on a public ntfy server the topic is the
@@ -19,14 +17,6 @@ _config_is_secret() {
     _cs_has "$1" || return 0
     _cs_flag "$1" secret >/dev/null
 }
-
-# _config_secret_name KEY: the old name rule for secrets. Not used to decide
-# anything at runtime any more (the schema flags them); tests/config.sh checks
-# that every schema key with such a name carries the secret flag.
-_config_secret_name() { [[ "$1" =~ (TOKEN|PASSWORD|SECRET|PASS|KEY|ACCESS|CREDENTIAL|CREDS|COMMAND|TOPIC)$ ]]; }
-
-# _config_mask_url <value>: drop credentials from anything URL-like.
-_config_mask_url() { _mask_url "$1"; }
 
 # _config_shared_file: the cluster-shared base config load_config read, when it
 # is not also the last file read (it is when no local config exists).
@@ -295,8 +285,8 @@ _config_compare_lines() {
 # another node's admin wrote); CDL_WARN, the reader's warnings that
 # _config_check does not give already (a key set twice, a CR or a BOM, an export
 # of a config key, a reference taken from the environment), at most 10, then a
-# count. Unknown keys and environment switches are _config_check's, test hooks
-# `pbo config check`'s.
+# count. Unknown keys, environment switches and test hooks (CS_TEST_HOOKS) set
+# as keys are _config_check's, internal schema keys `pbo config check`'s.
 _config_doctor_lines() {
     CDL_FAIL=(); CDL_WARN=()
     local e rest f more=0
@@ -306,7 +296,7 @@ _config_doctor_lines() {
         CDL_FAIL+=("config $f line ${rest%%:*}: $(_mask_url "${rest#*: }")")
     done
     for e in "${CFG_WARNINGS[@]}"; do
-        case "$e" in *": unknown key "*|*" is an environment switch, not a config key"*|*" is a test hook (internal)"*) continue ;; esac
+        case "$e" in *": unknown key "*|*" is an environment switch, not a config key"*|*" is a test hook, not a config key"*|*" is a test hook (internal)"*) continue ;; esac
         if (( ${#CDL_WARN[@]} >= 10 )); then more=$((more+1)); continue; fi
         f="${e%%:*}"; rest="${e#"$f:"}"
         CDL_WARN+=("config $f line ${rest%%:*}: $(_mask_url "${rest#*: }")")
@@ -1298,42 +1288,56 @@ _cfg_managed_hint() {
     esac
 }
 
-# _cfg_check_change OP KEY VALUE SHARED FORCE: may this change be written? Dies
-# with the reason (64 usage, 78 a value or key the config may not have).
+# _cfg_check_change OP KEY VALUE SHARED FORCE [MANAGER]: may this change be
+# written? The rules every front end of the writer shares (_cfg_change_check).
+# Returns 0, or the exit code with the reason in CFGC_ERR (64 usage, 78 a value
+# or key the config may not have); it never dies. A managed key is refused
+# unless MANAGER names the command that manages it (`pbo integrate` writes
+# PBO_INTEGRATION).
 _cfg_check_change() {
-    local op="$1" k="$2" v="$3" shared="$4" force="$5" role="${PBO_ROLE:-host}" m msg LC_ALL=C
-    [[ "$k" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "$EX_USAGE" "config $op: '$k' is not a key name"
+    local op="$1" k="$2" v="$3" shared="$4" force="$5" mgr="${6:-}" role="${PBO_ROLE:-host}" m msg LC_ALL=C
+    CFGC_ERR=''
+    [[ "$k" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || { CFGC_ERR="config $op: '$k' is not a key name"; return "$EX_USAGE"; }
     if ! _cs_has "$k"; then
-        _cs_env_switch "$k" && die "$EX_USAGE" "config $op: $k is an environment switch, not a config key: set it in pbo's environment"
+        if _cs_test_hook "$k"; then CFGC_ERR="config $op: $k is a test hook, not a config key (pbo ignores it without PBO_TESTING=1)"; return "$EX_USAGE"; fi
+        if _cs_env_switch "$k"; then CFGC_ERR="config $op: $k is an environment switch, not a config key: set it in pbo's environment"; return "$EX_USAGE"; fi
         [[ "$op" == unset ]] && return 0   # removing a typo is always fine
-        (( force )) || die "$EX_USAGE" "config set: '$k' is not a known config key ('pbo config list --all' shows them; --force writes it anyway, pbo ignores it)"
+        if (( ! force )); then
+            CFGC_ERR="config set: '$k' is not a known config key ('pbo config list --all' shows them; --force writes it anyway, pbo ignores it)"; return "$EX_USAGE"
+        fi
         if [[ "$CFG_FORBIDDEN_NAMES" == *" $k "* || "$k" == BASH* || "$k" == LD_* ]] || declare -p "$k" 2>/dev/null | grep -q '^declare -[a-zA-Z]*r'; then
-            die "$EX_USAGE" "config set: $k may not be set in a config, not even with --force: bash would apply it when pbo 0.5 reads the file"
+            CFGC_ERR="config set: $k may not be set in a config, not even with --force: bash would apply it when pbo 0.5 reads the file"; return "$EX_USAGE"
         fi
     fi
-    if m="$(_cs_flag "$k" managed)"; then
-        die "$EX_USAGE" "config $op: $k is managed by $(_cfg_managed_hint "$m"), not by config $op"
+    if m="$(_cs_flag "$k" managed)" && [[ "$m" != "$mgr" ]]; then
+        CFGC_ERR="config $op: $k is managed by $(_cfg_managed_hint "$m"), not by config $op"; return "$EX_USAGE"
     fi
     # where each node keeps its cache, unset too: the move-cache check sees only
     # this node's cache, and pmxcfs copies the cluster-shared file to every
     # node, where no check runs (their repo and spool would be left behind)
     if (( shared )) && _cs_has "$k" \
        && [[ "$(_cs_flag "$k" on_change 2>/dev/null)" == move-cache || "$(_cs_flag "$k" follows 2>/dev/null)" == CACHE_DIR ]]; then
-        die "$EX_CONFIG" "config $op --shared: $k decides where each node keeps its cache, and pmxcfs copies the cluster-shared file to every node, where no move-cache check runs: set it in the local config of each node (pbo config $op $k ...)"
+        CFGC_ERR="config $op --shared: $k decides where each node keeps its cache, and pmxcfs copies the cluster-shared file to every node, where no move-cache check runs: set it in the local config of each node (pbo config $op $k ...)"
+        return "$EX_CONFIG"
     fi
     [[ "$op" == unset ]] && return 0
-    [[ "${v//$'\t'/}" != *[[:cntrl:]]* ]] \
-        || die "$EX_CONFIG" "config set: the value of $k holds a control character (a newline?): a value is one line of text"
+    if [[ "${v//$'\t'/}" == *[[:cntrl:]]* ]]; then
+        CFGC_ERR="config set: the value of $k holds a control character (a newline?): a value is one line of text"; return "$EX_CONFIG"
+    fi
     _cs_has "$k" || return 0
     if (( shared )); then
         local fl=",${CS_FLAGS[$k]},"
-        [[ "$fl" != *,secret,* ]] || die "$EX_CONFIG" "config set --shared: $k is a secret, and pmxcfs copies the cluster-shared file to every node: set it in the local config of each node"
-        [[ "$fl" != *,exec,* && "$fl" != *,local-only,* ]] || die "$EX_CONFIG" "config set --shared: $k runs a program or is per node, so pbo ignores it in the cluster-shared file: set it in the local config of each node"
+        if [[ "$fl" == *,secret,* ]]; then
+            CFGC_ERR="config set --shared: $k is a secret, and pmxcfs copies the cluster-shared file to every node: set it in the local config of each node"; return "$EX_CONFIG"
+        fi
+        if [[ "$fl" == *,exec,* || "$fl" == *,local-only,* ]]; then
+            CFGC_ERR="config set --shared: $k runs a program or is per node, so pbo ignores it in the cluster-shared file: set it in the local config of each node"; return "$EX_CONFIG"
+        fi
     fi
-    _cs_has_role "$k" "$role" || die "$EX_CONFIG" "config set: $k is not used on a $role (it is a ${CS_ROLES[$k]//,/ and } key)"
-    msg="$(_cs_validate "$k" "$v")" || die "$EX_CONFIG" "config set: $msg"
+    if ! _cs_has_role "$k" "$role"; then CFGC_ERR="config set: $k is not used on a $role (it is a ${CS_ROLES[$k]//,/ and } key)"; return "$EX_CONFIG"; fi
+    if ! msg="$(_cs_validate "$k" "$v")"; then CFGC_ERR="config set: $msg"; return "$EX_CONFIG"; fi
     if [[ -n "$v" && ( "${CS_TYPE[$k]}" == path || "${CS_TYPE[$k]}" == dir ) && "$v" != /* ]]; then
-        die "$EX_CONFIG" "config set: $k must be an absolute path"
+        CFGC_ERR="config set: $k must be an absolute path"; return "$EX_CONFIG"
     fi
     return 0
 }
@@ -1414,6 +1418,207 @@ _cfg_follows() {
     return 0
 }
 
+# --- the one front end of the writer -----------------------------------------------------
+# Every config change pbo makes goes through these, in this order, with one set
+# of rules: `pbo config set|unset` (_config_change_cmd: its arguments, the
+# cache move, confirm-repo and the report around them), the guide and the menu
+# (_cfg_change_local) and `pbo integrate` for the keys it writes
+# (_integ_set_mode, _integ_chain_set). The ops are in _CC_KEYS/_CC_OPS/_CC_VALS
+# (_cfg_change_ops fills them). None of them dies: a refusal or a failure is a
+# return code with the reason in CFGC_ERR.
+
+# _cfg_change_ops OP...: _CC_KEYS/_CC_OPS/_CC_VALS (and the notes _cfg_follows
+# adds) from `set KEY VALUE` and `unset KEY` ops.
+_cfg_change_ops() {
+    declare -ga _CC_KEYS=() _CC_OPS=() _CC_VALS=(); declare -gA _CC_NOTES=() _CC_IMPLICIT=()
+    CFGC_ERR=''
+    while (( $# )); do
+        case "$1" in
+            set)   (( $# >= 3 )) || { CFGC_ERR='internal: set KEY VALUE'; return "$EX_SOFTWARE"; }
+                   _CC_KEYS+=("$2"); _CC_OPS+=(set); _CC_VALS+=("$3"); shift 3 ;;
+            unset) (( $# >= 2 )) || { CFGC_ERR='internal: unset KEY'; return "$EX_SOFTWARE"; }
+                   _CC_KEYS+=("$2"); _CC_OPS+=(unset); _CC_VALS+=(''); shift 2 ;;
+            *)     CFGC_ERR="internal: config change op '$1'"; return "$EX_SOFTWARE" ;;
+        esac
+    done
+    return 0
+}
+
+# _cfg_change_check SHARED FORCE [MANAGER]: each op may be written
+# (_cfg_check_change); a key given twice is refused. A test hook or a
+# deprecated key is warned about.
+_cfg_change_check() {
+    local shared="$1" force="$2" mgr="${3:-}" i n k op
+    CFGC_ERR=''
+    _cs_load
+    for i in "${!_CC_KEYS[@]}"; do
+        k="${_CC_KEYS[i]}" op="${_CC_OPS[i]}"
+        for (( n = 0; n < i; n++ )); do
+            [[ "${_CC_KEYS[n]}" != "$k" ]] || { CFGC_ERR="config $op: $k is given twice"; return "$EX_USAGE"; }
+        done
+        _cfg_check_change "$op" "$k" "${_CC_VALS[i]}" "$shared" "$force" "$mgr" || return
+        _cs_flag "$k" internal >/dev/null && log_warn "config: $k is a test hook (internal): it does not belong in a production config"
+        if [[ "$op" == set && ",${CS_FLAGS[$k]-}" == *,deprecated=* ]]; then log_warn "config: $k is replaced by $(_cs_flag "$k" deprecated)"; fi
+    done
+    return 0
+}
+
+# _cfg_change_plan SHARED: the file the change goes to (CFGC_TARGET, as
+# _cfg_write picks it; the cluster-shared one must be the mounted pmxcfs),
+# then the keys that follow another one (_cfg_follows).
+_cfg_change_plan() {
+    local shared="$1" i
+    CFGC_ERR='' CFGC_TARGET=''
+    _cfg_config_files
+    for i in "${!_CFG_FPATH[@]}"; do
+        if (( shared )); then [[ "${_CFG_FORIGIN[i]}" != shared ]] || CFGC_TARGET="${_CFG_FPATH[i]}"
+        else [[ "${_CFG_FORIGIN[i]}" != local ]] || CFGC_TARGET="${_CFG_FPATH[i]}"; fi
+    done
+    if [[ -z "$CFGC_TARGET" ]]; then
+        if (( shared )); then CFGC_ERR="there is no cluster-shared config: with PBO_CONFIG set pbo reads that file alone"; return "$EX_USAGE"; fi
+        CFGC_ERR='internal: no local config file'; return "$EX_SOFTWARE"
+    fi
+    # before anything is asked or written (_cfg_write checks it again)
+    if (( shared )); then _cfg_shared_check "$CFGC_TARGET" || { CFGC_ERR="$_CFG_SHERR"; return "$_CFG_SHRC"; }; fi
+    _cfg_follows "$CFGC_TARGET"
+}
+
+# _cfg_change_commit SUB SHARED [VIA]: the ops written in one transaction
+# (_cfg_write, with the move-cache hook), a cache move it started finished or
+# undone, the audit record (`config SUB file=... KEY=VALUE...`, a secret
+# masked; with VIA the record names it, "(menu)", and goes to the audit files
+# only: the caller says what changed in its own words), then the follow-up
+# steps (_cfg_hooks_post). Returns 0; _cfg_write's own code when nothing was
+# written (75: another change holds the lock; 73, 78); 69 (EX_UNAVAILABLE,
+# CFGC_HOOKRC=1) when the file was written but a follow-up step failed.
+_cfg_change_commit() {
+    local sub="$1" shared="$2" via="${3:-}" i k rc=0 what=''
+    local -a ops=() wflags=(--hooks)
+    CFGC_ERR='' CFGC_HOOKRC=0
+    for i in "${!_CC_KEYS[@]}"; do
+        if [[ "${_CC_OPS[i]}" == set ]]; then ops+=(set "${_CC_KEYS[i]}" "${_CC_VALS[i]}"); else ops+=(unset "${_CC_KEYS[i]}"); fi
+    done
+    (( shared == 0 )) || wflags+=(--shared)
+    CM_PENDING=0 CM_EMPTY_CHANGE=''
+    _cfg_write "${wflags[@]}" "${ops[@]}" || rc=$?
+    if (( CM_PENDING )); then
+        # the move's data is in place: the config write finishes the pre-write
+        # half; a failed write undoes the move
+        if (( rc == 0 && CFGW_WRITTEN )); then
+            _cm_after_write || CFGC_HOOKRC=1
+        else
+            _cm_rollback "the config could not be written: ${CFGW_ERR:-exit $rc}" || CFGW_ERR+="; $CM_ERR"
+            (( rc != 0 )) || rc="$EX_SOFTWARE"
+        fi
+        CM_PENDING=0
+    fi
+    if [[ -n "$CM_EMPTY_CHANGE" ]] && (( rc == 0 && CFGW_WRITTEN )); then
+        _cm_journal_empty_change "${CM_EMPTY_CHANGE%%$'\t'*}" "${CM_EMPTY_CHANGE#*$'\t'}"
+    fi
+    CM_EMPTY_CHANGE=''
+    if (( rc )); then CFGC_ERR="$CFGW_ERR"; return "$rc"; fi
+    if (( CFGW_CHANGED )); then
+        if (( CFGW_WRITTEN )); then
+            for i in "${!CFGW_KEYS[@]}"; do
+                k="${CFGW_KEYS[i]}"
+                if [[ "${CFGW_OPS[i]}" == unset ]]; then what+=" unset=$k"
+                elif _config_is_secret "$k"; then what+=" $k=<secret>"
+                else what+=" $k=$(printf '%q' "$(_mask_url "${CFGW_VALS[i]}")")"; fi
+            done
+            if [[ -n "$via" ]]; then audit_log "config $sub file=$CFGW_FILE$what ($via)" >/dev/null 2>&1 || true
+            else audit_log "config $sub file=$CFGW_FILE$what"; fi
+        fi
+        _cfg_hooks_post || CFGC_HOOKRC=1
+    fi
+    if (( CFGC_HOOKRC )); then
+        CFGC_ERR="$CFGW_FILE was written, but a follow-up step failed (see above)"; return "$EX_UNAVAILABLE"
+    fi
+    return 0
+}
+
+# _cfg_change [--managed CMD] [--via NAME] OP...: a change of the local config
+# with every step above, for a caller with nothing to do between them
+# (`pbo integrate`). Returns as _cfg_change_commit, or the check's code.
+_cfg_change() {
+    local mgr='' via=''
+    while [[ "${1:-}" == --* ]]; do
+        case "$1" in
+            --managed) mgr="$2"; shift 2 ;;
+            --via) via="$2"; shift 2 ;;
+            *) CFGC_ERR="internal: _cfg_change $1"; return "$EX_SOFTWARE" ;;
+        esac
+    done
+    declare -ga CFGH=()
+    _cfg_change_ops "$@" || return
+    _cfg_change_check 0 0 "$mgr" || return
+    _cfg_change_plan 0 || return
+    _cfg_change_commit set 0 "$via"
+}
+
+# _cfg_set KEY VALUE [KEY VALUE...]: the pairs in the local config, as one
+# transaction (_cfg_change_local). Always the local file (PBO_CONFIG_LOCAL):
+# never the cluster-shared /etc/pve/pbo/config.
+_cfg_set() {
+    local -a ops=()
+    if (( $# < 2 || $# % 2 )); then printf 'pbo: internal: _cfg_set KEY VALUE [KEY VALUE...]\n' >&2; return 1; fi
+    while (( $# )); do ops+=(set "$1" "$2"); shift 2; done
+    _cfg_change_local "${ops[@]}"
+}
+
+# _cfg_change_local OP...: the guide's (lib/init_steps.sh) and the menu's way
+# to change the config: the front end above with the rules of `pbo config
+# set` (the key's role, a managed key, a control character, an absolute path,
+# the value's type, the follows rule), the audit record and the follow-up
+# steps (apply-schedule writes the timer drop-ins, restart-mount), on the local
+# file. OP is `set KEY VALUE` or `unset KEY`. A CACHE_DIR that changes is not
+# written here: the cache move needs a pbo of its own (its journal, its
+# locks), so the guide runs `pbo config set CACHE_DIR` (_setup_cache_dir).
+# confirm-repo is the caller's question: the guide asks before it replaces a
+# repo. In a plan (`pbo init --plan`, lib/init.sh) the change is listed and
+# nothing is written; the values this shell holds follow it, so the steps
+# after it plan with them. After a write the effective values that change are
+# updated in this shell and the follow-up steps' results printed. Returns the
+# same codes as `pbo config set`: 0; 1 when the change is refused (said on
+# stderr, nothing written); the writer's own code when nothing could be
+# written (75: another change holds the config lock; 73, 78); 69 when the file
+# was written but a follow-up step failed (said on stderr).
+_cfg_change_local() {
+    local i k cur new hk st m rc=0
+    local -a ops=()
+    _cfg_write_ensure
+    declare -ga CFGH=()
+    if ! _cfg_change_ops "$@"; then printf 'pbo: %s\n' "$CFGC_ERR" >&2; return 1; fi
+    _cs_load
+    for i in "${!_CC_KEYS[@]}"; do
+        k="${_CC_KEYS[i]}"
+        if ! _cs_has "$k"; then printf 'pbo: %s is not a known config key, not written\n' "$k" >&2; return 1; fi
+        [[ "$(_cs_flag "$k" on_change 2>/dev/null)" == move-cache ]] || continue
+        cur="${!k-}" new="${_CC_VALS[i]}"
+        if [[ "${_CC_OPS[i]}" == unset || -z "$new" ]]; then _cs_default_r "$k"; new="$_CS_R"; fi
+        if [[ "$(_path_norm "$cur")" != "$(_path_norm "$new")" ]]; then
+            printf "pbo: %s changes through 'pbo config set %s' (the cache move), not written\n" "$k" "$k" >&2; return 1
+        fi
+    done
+    if ! _cfg_change_check 0 0; then printf 'pbo: %s, not written\n' "$CFGC_ERR" >&2; return 1; fi
+    if ! _cfg_change_plan 0; then printf 'pbo: config: %s, not written\n' "$CFGC_ERR" >&2; return 1; fi
+    if declare -F _init_planning >/dev/null && _init_planning; then
+        for i in "${!_CC_KEYS[@]}"; do
+            if [[ "${_CC_OPS[i]}" == set ]]; then ops+=(set "${_CC_KEYS[i]}" "${_CC_VALS[i]}"); else ops+=(unset "${_CC_KEYS[i]}"); fi
+        done
+        _init_plan_cfg "${ops[@]}"
+        return 0
+    fi
+    _cfg_change_commit set 0 "${PBO_COMMAND:-menu}" || rc=$?
+    if (( rc && ! CFGC_HOOKRC )); then printf 'pbo: config: %s\n' "$CFGC_ERR" >&2; return "$rc"; fi
+    for k in "${!CFGW_EA[@]}"; do printf -v "$k" '%s' "${CFGW_EA[$k]}"; done
+    for hk in "${CFGH[@]+"${CFGH[@]}"}"; do
+        IFS=$'\x1f' read -r hk st m <<<"$hk"
+        [[ "$st" == skipped ]] || printf '  %s: %s\n' "$hk" "$m"
+    done
+    (( rc == 0 )) || printf 'pbo: config: %s\n' "$CFGC_ERR" >&2
+    return "$rc"
+}
+
 # _cfg_show KEY VALUE: a value as config set reports it (a secret or an unknown
 # key: <set> or <unset>).
 _cfg_show() {
@@ -1483,14 +1688,7 @@ _config_change_cmd() {
     else
         (( ${#_CC_KEYS[@]} )) || die "$EX_USAGE" "config unset KEY... [--shared] [--yes]"
     fi
-    _cs_load
-    for i in "${!_CC_KEYS[@]}"; do
-        k="${_CC_KEYS[i]}"
-        for (( n = 0; n < i; n++ )); do [[ "${_CC_KEYS[n]}" != "$k" ]] || die "$EX_USAGE" "config $sub: $k is given twice"; done
-        _cfg_check_change "$sub" "$k" "${_CC_VALS[i]}" "$shared" "$force"
-        _cs_flag "$k" internal >/dev/null && log_warn "config: $k is a test hook (internal): it does not belong in a production config"
-        if [[ "$sub" == set && ",${CS_FLAGS[$k]-}" == *,deprecated=* ]]; then log_warn "config: $k is replaced by $(_cs_flag "$k" deprecated)"; fi
-    done
+    _cfg_change_check "$shared" "$force" || die "$?" "$CFGC_ERR"
     # CACHE_DIR: a move with data (lib/cachemove.sh). An unfinished one is
     # finished (--resume) or undone (--abort) here when that needs no config
     # write; everything else goes through the writer and its move-cache hook.
@@ -1507,61 +1705,16 @@ _config_change_cmd() {
             return "$CM_RC"
         fi
     fi
-    # the file the change goes to, as _cfg_write picks it
-    local target=''
-    _cfg_config_files
-    for i in "${!_CFG_FPATH[@]}"; do
-        if (( shared )); then [[ "${_CFG_FORIGIN[i]}" != shared ]] || target="${_CFG_FPATH[i]}"
-        else [[ "${_CFG_FORIGIN[i]}" != local ]] || target="${_CFG_FPATH[i]}"; fi
-    done
-    [[ -n "$target" ]] || die "$EX_USAGE" "config $sub --shared: there is no cluster-shared config: with PBO_CONFIG set pbo reads that file alone"
-    # before anything is asked or written (_cfg_write checks it again)
-    if (( shared )); then _cfg_shared_check "$target" || die "$_CFG_SHRC" "config $sub --shared: $_CFG_SHERR"; fi
-    _cfg_follows "$target"
-    (( cmi < 0 )) || _cm_follow_ops "$target"
-    _cfg_confirm_repo
-    local -a ops=() wflags=(--hooks)
-    for i in "${!_CC_KEYS[@]}"; do
-        if [[ "${_CC_OPS[i]}" == set ]]; then ops+=(set "${_CC_KEYS[i]}" "${_CC_VALS[i]}"); else ops+=(unset "${_CC_KEYS[i]}"); fi
-    done
     local rc=0
-    (( shared == 0 )) || wflags+=(--shared)
-    CM_PENDING=0 CM_EMPTY_CHANGE=''
-    _cfg_write "${wflags[@]}" "${ops[@]}" || rc=$?
-    local hookrc=0
-    if (( CM_PENDING )); then
-        # the move's data is in place: the config write finishes the pre-write
-        # half; a failed write undoes the move
-        if (( rc == 0 && CFGW_WRITTEN )); then
-            _cm_after_write || hookrc=1
-        else
-            _cm_rollback "the config could not be written: ${CFGW_ERR:-exit $rc}" || CFGW_ERR+="; $CM_ERR"
-            (( rc != 0 )) || rc="$EX_SOFTWARE"
-        fi
-        CM_PENDING=0
-    fi
-    if [[ -n "$CM_EMPTY_CHANGE" ]] && (( rc == 0 && CFGW_WRITTEN )); then
-        _cm_journal_empty_change "${CM_EMPTY_CHANGE%%$'\t'*}" "${CM_EMPTY_CHANGE#*$'\t'}"
-    fi
-    CM_EMPTY_CHANGE=''
-    (( rc == 0 )) || die "$rc" "config $sub: $CFGW_ERR"
-    if (( CFGW_CHANGED )); then
-        if (( CFGW_WRITTEN )); then
-            local what=''
-            for i in "${!CFGW_KEYS[@]}"; do
-                k="${CFGW_KEYS[i]}"
-                if [[ "${CFGW_OPS[i]}" == unset ]]; then what+=" unset=$k"
-                elif _config_is_secret "$k"; then what+=" $k=<secret>"
-                else what+=" $k=$(printf '%q' "$(_mask_url "${CFGW_VALS[i]}")")"; fi
-            done
-            audit_log "config $sub file=$CFGW_FILE$what"
-        fi
-        _cfg_hooks_post || hookrc=1
-    fi
-    _config_change_report "$sub" "$shared" "$hookrc"
-    if (( hookrc )); then
+    _cfg_change_plan "$shared" || { rc=$?; (( shared )) && die "$rc" "config $sub --shared: $CFGC_ERR"; die "$rc" "config $sub: $CFGC_ERR"; }
+    (( cmi < 0 )) || _cm_follow_ops "$CFGC_TARGET"
+    _cfg_confirm_repo
+    _cfg_change_commit "$sub" "$shared" || rc=$?
+    (( rc == 0 || CFGC_HOOKRC )) || die "$rc" "config $sub: $CFGC_ERR"
+    _config_change_report "$sub" "$shared" "$CFGC_HOOKRC"
+    if (( CFGC_HOOKRC )); then
         PBO_ERROR_LOGGED=1
-        log_error "config $sub: $CFGW_FILE was written, but a follow-up step failed (see above)"
+        log_error "config $sub: $CFGC_ERR"
         return "$EX_UNAVAILABLE"
     fi
     return "$EX_OK"
@@ -1661,10 +1814,6 @@ _config_change_report() {
 # compares CFG_MIGRATE_KEYS with the schema).
 readonly CFG_MIGRATE_KEYS="NTFY_ON_SUCCESS"
 
-# _cfg_notify_level NOTIFY_LEVEL NTFY_ON_SUCCESS: the level pbo uses for them
-# (lib/notify.sh: an empty NOTIFY_LEVEL is fail, or all with the 0.5 key true).
-_cfg_notify_level() { if [[ -n "$1" ]]; then printf '%s' "$1"; elif [[ "$2" == true ]]; then printf all; else printf fail; fi; }
-
 # _cfg_file_has FILE KEY: FILE alone sets KEY (the strict reader's reading). A
 # subshell: the reader's results of load_config stay as they are.
 _cfg_file_has() {
@@ -1676,15 +1825,15 @@ _cfg_file_has() {
 # LOCAL; _CMG_DONE: what each does, a line each; _CMG_MANUAL: what is left to
 # do by hand, "what<US>command" each.
 _cfg_migrate_plan() {
-    local f="$1" sf="$2" v sv cur after
+    local f="$1" sf="$2" v sv cur after slv
     _CMG_OPS=() _CMG_DONE=() _CMG_MANUAL=()
     # NTFY_ON_SUCCESS (0.5) -> NOTIFY_LEVEL (0.6.0). LOCAL wins over the shared
     # file: the level this node uses now stays the level it uses after.
     if _cfg_target_value NTFY_ON_SUCCESS "$f"; then
         v="$_CFG_TV" sv=false
         _cfg_file_has "$sf" NTFY_ON_SUCCESS && sv="$(_cfg_file_value "$sf" NTFY_ON_SUCCESS)"
-        cur="$(_cfg_notify_level "${NOTIFY_LEVEL-}" "$v")"
-        after="$(_cfg_notify_level "${NOTIFY_LEVEL-}" "$sv")"
+        cur="$(_notify_level_of "${NOTIFY_LEVEL-}" "$v")"
+        after="$(_notify_level_of "${NOTIFY_LEVEL-}" "$sv")"
         if [[ "$after" == "$cur" ]]; then
             _CMG_OPS+=(unset NTFY_ON_SUCCESS)
             _CMG_DONE+=("NTFY_ON_SUCCESS=$v removed (pbo 0.5's key; the notification level stays $cur)")
@@ -1695,8 +1844,11 @@ _cfg_migrate_plan() {
     fi
     if [[ -n "$sf" && "$sf" != "$f" ]] && _cfg_file_has "$sf" NTFY_ON_SUCCESS; then
         sv="$(_cfg_file_value "$sf" NTFY_ON_SUCCESS)"
-        if [[ "$sv" == true ]] && [[ -z "$(_cfg_file_value "$sf" NOTIFY_LEVEL)" ]]; then
-            _CMG_MANUAL+=("NTFY_ON_SUCCESS=true in the cluster-shared $sf (pbo 0.5's key; each node's own config decides what it means there)"$'\x1f'"pbo config set --shared NOTIFY_LEVEL all, then pbo config unset --shared NTFY_ON_SUCCESS")
+        # the old key changes the level that file sets: its NOTIFY_LEVEL first
+        slv="$(_cfg_file_value "$sf" NOTIFY_LEVEL)"
+        after="$(_notify_level_of "$slv" "$sv")"
+        if [[ "$after" != "$(_notify_level_of "$slv" false)" ]]; then
+            _CMG_MANUAL+=("NTFY_ON_SUCCESS=$sv in the cluster-shared $sf (pbo 0.5's key; each node's own config decides what it means there)"$'\x1f'"pbo config set --shared NOTIFY_LEVEL $after, then pbo config unset --shared NTFY_ON_SUCCESS")
         else
             _CMG_MANUAL+=("NTFY_ON_SUCCESS=$sv in the cluster-shared $sf (pbo 0.5's key; each node's own config decides what it means there)"$'\x1f'"pbo config unset --shared NTFY_ON_SUCCESS")
         fi

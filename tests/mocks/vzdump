@@ -18,9 +18,12 @@
 # `local %ENV`), plus PATH and the test plumbing named in MOCK_VZDUMP_HOOK_ENV.
 # A guest in $MOCK_VZDUMP_STOPPED (not running) gets mode stop. A failed guest
 # makes vzdump exit 1; the other guests still run.
+# --script S (vzdump's own option, which pbo passes for its runs when
+# VZDUMP_CHAIN_HOOK is set) runs S as the hook script, in the same hook mode.
 vmids=(); dumpdir=""; storage=""; compress="zstd"; mode="snapshot"
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --script)   MOCK_VZDUMP_HOOK=1; MOCK_VZDUMP_SCRIPT="$2"; echo "vzdump --script $2" >> "${MOCK_LOG:-/dev/null}"; shift 2 ;;
         --dumpdir)  dumpdir="$2"; shift 2 ;;
         --storage)  storage="$2"; shift 2 ;;
         --compress) compress="$2"; shift 2 ;;
@@ -54,9 +57,31 @@ make_archive() {
     echo "INFO: Finished Backup of VM $vmid"
 }
 
+# MOCK_VZDUMP_FAIL="<vmids>": vzdump fails for these (a partial archive
+# left behind, as a dump cut off by a full disk leaves one), exit 1.
+# MOCK_VZDUMP_NOARCHIVE="<vmids>": vzdump exits 0 but writes no archive.
+# MOCK_VZDUMP_QEMU="<vmids>": the archive is named as a VM's (.vma).
+# MOCK_VZDUMP_LEAVE_STOPPED="<vmids>": in stop mode the guest is not started
+# again ($MOCK_STATUS_DIR/<vmid> says stopped afterwards, the pct mock reads it).
+in_list() { case " $2 " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 if [[ "${MOCK_VZDUMP_HOOK:-0}" != 1 ]]; then
-    for v in "${vmids[@]}"; do make_archive "$v"; done
-    exit 0
+    rc=0
+    for v in "${vmids[@]}"; do
+        if [[ "$mode" == stop && -n "${MOCK_STATUS_DIR:-}" ]] && in_list "$v" "${MOCK_VZDUMP_LEAVE_STOPPED:-}"; then
+            echo stopped > "$MOCK_STATUS_DIR/$v"
+        fi
+        if in_list "$v" "${MOCK_VZDUMP_FAIL:-}"; then
+            echo "partial" > "$dumpdir/vzdump-lxc-${v}-$(date +%Y_%m_%d-%H_%M_%S).tar.dat"
+            echo "ERROR: Backup of VM $v failed - mock failure" >&2; rc=1; continue
+        fi
+        in_list "$v" "${MOCK_VZDUMP_NOARCHIVE:-}" && { echo "INFO: Finished Backup of VM $v"; continue; }
+        if in_list "$v" "${MOCK_VZDUMP_QEMU:-}" && [[ "$compress" == 0 || "$compress" == none ]]; then
+            make_archive "$v" "$dumpdir/vzdump-qemu-${v}-$(date +%Y_%m_%d-%H_%M_%S).vma"
+        else
+            make_archive "$v"
+        fi
+    done
+    exit "$rc"
 fi
 
 # --- hook mode ---

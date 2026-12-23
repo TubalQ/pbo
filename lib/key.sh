@@ -52,8 +52,9 @@
 #    <path> is where the file belongs on the new host (the config and the
 #    command name it there). No line inside a block starts with "# ".
 #
-# --to FILE: written atomically with mode 0600 through the wizard's writer
-# (_setup_write_file: a temp file next to it, renamed over it), never through
+# --to FILE: written atomically with mode 0600 through the one atomic writer
+# (_atomic_write, lib/common.sh: a temp file next to it, flushed, renamed over
+# it), never through
 # a symlink (the file, or the directory --to names), an existing file only
 # with --force, and only in a directory whose real path, and every directory
 # above it, belongs to root (or the user pbo runs as) and is not writable by
@@ -639,15 +640,39 @@ _key_export_cmd() {
     fi
     if [[ "$KX_PATH" == - ]]; then
         printf '%s' "$KX_TEXT"
-    elif ! _setup_write_file "$KX_PATH" 600 < <(printf '%s' "$KX_TEXT"); then
+    elif ! _atomic_write --no-symlink "$KX_PATH" 600 < <(printf '%s' "$KX_TEXT"); then
         KX_TEXT=''
-        die "$EX_CANTCREAT" "key export: $KX_PATH could not be written (above); no export and no temp file were left there"
+        die "$EX_CANTCREAT" "key export: $KX_PATH could not be written ($_AW_ERR); no export and no temp file were left there"
     fi
     KX_TEXT=''
     # the audit line names the target and what went in, never a value; its
     # copy on the terminal goes to stderr (stdout may be the export)
     audit_log "key export to=$( [[ "$KX_PATH" == - ]] && echo stdout || echo "$KX_PATH") contents=$ids" >&2
+    _key_export_stamp
     _key_report true
+}
+
+# _key_export_stamp_file → STATE_DIR/key-export.json
+_key_export_stamp_file() { printf '%s/key-export.json' "${STATE_DIR%/}"; }
+
+# _key_export_stamp: after an export, record when and where it went and the
+# DR key file's mtime then (no part of any secret: a hash of a short
+# password could be guessed). doctor warns when there is no record, or when
+# the DR key file changed after it (rotate-key installs a new one): the copy
+# off the host would then open nothing (lib/restic.sh _doctor_key_export).
+# A record that cannot be written is a warning: the export itself is done.
+_key_export_stamp() {
+    local f mt
+    f="$(_key_export_stamp_file)"
+    mt="$(stat -c %Y -- "${RESTIC_PASSWORD_FILE:-}" 2>/dev/null || true)"
+    local j
+    if j="$(jq -cn --arg t "$(date --iso-8601=seconds)" --argjson e "$(date +%s)" \
+            --arg to "$( [[ "$KX_PATH" == - ]] && echo stdout || echo "$KX_PATH")" --arg kf "${RESTIC_PASSWORD_FILE:-}" --arg mt "$mt" \
+            '{time:$t, epoch:$e, to:$to, key_file:$kf, key_mtime:$mt}' 2>/dev/null)" && _atomic_write "$f" 0600 < <(printf '%s\n' "$j"); then
+        return 0
+    fi
+    log_warn "key export: could not record the export in $f: doctor keeps warning that the DR key was never exported" >&2
+    return 0
 }
 
 # rdo_key export ...: the `pbo key` dispatcher.

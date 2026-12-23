@@ -33,6 +33,7 @@
 #                      checked with `systemd-analyze calendar`, else a conservative
 #                      syntax check; never unit-file syntax (%, \, =, [, newlines)
 #   timespan           a systemd time span (RandomizedDelaySec=): 15m, 1h, 90, 0
+#   clock              a time of day, HH:MM on the 24-hour clock (00:00-23:59)
 # DEFAULT: a literal, ${KEY} references to keys EARLIER in the table (expanded
 #   with the current value of that key), or @fn: the function _cfgdef_<KEY>
 #   computes it into _CS_R (with --template: what the example shows). No
@@ -74,9 +75,13 @@ CACHEMOVE_SPACE_FACTOR|decimal:1:|1.1|paths|host|advanced|moving CACHE_DIR to an
 VZDUMP_MODE|enum:snapshot,suspend,stop|snapshot|vzdump|host||vzdump --mode for every guest not forced to stop
 VZDUMP_STOP_VMIDS|vmids-csv||vzdump|host||these vmids are also backed up with --mode stop (comma-separated)
 PREFLIGHT_POOL_FREE_PCT|int:0:|150|vzdump|host|advanced|preflight: the ZFS pool of a guest needs this much free space, in percent of what its backed-up volumes use
+PREFLIGHT_CACHE_FREE_PCT|int:0:|110|vzdump|host|advanced|preflight: CACHE_DIR needs this much free space, in percent of the estimated uncompressed dump of the guest (from ZFS; a guess from disk sizes, or a CACHE_DIR on a compressing filesystem, only warns); 0 = no check
+VZDUMP_CHAIN_HOOK|path||vzdump|host|exec,local-only,advanced|your own vzdump hook script, run by the vzdump hook of pbo in every phase of every backup on this node (the runs of pbo, PVE jobs, any storage), with the arguments and environment vzdump gives a hookscript; a path, never a command line; a regular file owned by root, not writable by group or others, in directories that are not either; empty = none
 BACKUP_ORDER|vmids|auto|schedule|host||auto | a comma-separated vmid list (critical first)
 BACKUP_MODE|enum:stream,batch|stream|schedule|host||stream (one-by-one, low disk) | batch (dump all→upload)
 BATCH_FIT_PCT|int:1:100|85|schedule|host|advanced|batch mode runs only when the estimated dumps fit in this percentage of the free space of CACHE_DIR (else stream)
+BACKUP_WINDOW_END|clock||schedule|host|advanced|HH:MM: run-schedule starts no guest after this time (the first HH:MM after the run started) and reports the guests it left as deferred; empty = no window
+BACKUP_WINDOW_START|clock||schedule|host|advanced|HH:MM, with BACKUP_WINDOW_END: a run-schedule that starts outside START to END (the range may wrap past midnight) starts no guest and reports them all as deferred (a catch-up run after the host was down, a manual run in the day); empty = any start time
 GLOBAL_LOCK_TIMEOUT|int:0:|7200|schedule|host,janitor||seconds a scheduled run waits in the queue
 SCHEDULE_LOCK_TIMEOUT|int:0:|${GLOBAL_LOCK_TIMEOUT}|schedule|host,janitor|advanced|seconds the prune timer waits for a running run-schedule (and vice versa)
 PRUNE_OWNER|string||schedule|host||cluster: the node that prunes; empty = any node
@@ -89,6 +94,8 @@ SCHEDULE_TEST_RESTORE|calendar|Sat *-*-* 10:00:00|schedule|host|advanced,on_chan
 SCHEDULE_TEST_RESTORE_DELAY|timespan|30m|schedule|host|advanced,on_change=apply-schedule|RandomizedDelaySec= of pbo-test-restore.timer
 SCHEDULE_CATALOG|calendar|*:0/15|schedule|host|advanced,on_change=apply-schedule|when pbo-catalog.timer refreshes the catalogue (Proxmox integration)
 SCHEDULE_CATALOG_DELAY|timespan|60|schedule|host|advanced,on_change=apply-schedule|RandomizedDelaySec= of pbo-catalog.timer
+SCHEDULE_HOST_BACKUP|calendar|*-*-* 04:30:00|schedule|host|advanced,on_change=apply-schedule|when pbo-host-backup.timer runs `pbo backup-host` (the host config; the timer is on only after `pbo timers enable host-backup` or pbo init)
+SCHEDULE_HOST_BACKUP_DELAY|timespan|15m|schedule|host|advanced,on_change=apply-schedule|RandomizedDelaySec= of pbo-host-backup.timer
 SCHEDULE_JANITOR|calendar|*-*-* 12:30:00|schedule|janitor|advanced,on_change=apply-schedule|janitor: when pbo-janitor.timer runs retention, verify and the freshness check
 SCHEDULE_JANITOR_DELAY|timespan|15m|schedule|janitor|advanced,on_change=apply-schedule|RandomizedDelaySec= of pbo-janitor.timer
 KEEP_LOCAL|int:1:|2|retention|host||local cache repo: snapshots kept per guest
@@ -108,18 +115,21 @@ NTFY_CREDS_TOPIC_KEY|name|NTFY_TOPIC|notifications|host,janitor|advanced|the key
 NTFY_ON_SUCCESS|bool|false|notifications|host,janitor|deprecated=NOTIFY_LEVEL|true still means NOTIFY_LEVEL=all when NOTIFY_LEVEL is empty
 NOTIFY_LEVEL|enum:,fail,warn,all||notifications|host,janitor|template=fail|fail: failures only | warn: + warnings | all: + every successful run
 NOTIFY_PVE|enum:auto,true,false|auto|notifications|host,janitor||Proxmox notifications: auto | true | false
+HEARTBEAT_URL|url||notifications|host|secret,local-only,advanced|pinged (HTTP GET) after each run-schedule of this node that succeeded, for a monitor outside this host that reports a missed check-in (a healthchecks.io check, an Uptime Kuma push monitor); one check URL per node, set in the local config of each node; empty = none
 METRICS_ENABLED|bool|true|metrics|host,janitor|advanced|write the Prometheus textfile
 METRICS_FILE|path|${STATE_DIR}/pbo.prom|metrics|host,janitor|advanced|node_exporter textfile; its directory must be owned by root
 AUDIT_JSON|path|${LOG_DIR}/audit.jsonl|metrics|host,janitor|advanced|one JSON line per command (who/what/exit) plus restore events
-DOCTOR_MAX_AGE|int:1:|172800|health|host,janitor||48h, `pbo doctor` flags a guest whose newest snapshot is older (a problem on a janitor)
+DOCTOR_MAX_AGE|int:1:|172800|health|host,janitor||48h, `pbo doctor` flags a guest whose newest snapshot is older (a problem on a janitor); the freshness alert uses it too
+FRESHNESS_ALERT|bool|true|health|host|advanced|verify --scheduled and catalog refresh --alert-stale alert when a guest has no backup newer than DOCTOR_MAX_AGE, on each run of their timer: the catalogue timer (every 15 min) with the Proxmox integration, only pbo-verify.timer (weekly by default, SCHEDULE_VERIFY) standalone; repeats at most once a day for the same guests
 STORAGE_BOX_SNAPSHOTS_CONFIRMED|bool|false|health|host|advanced|true once the provider keeps snapshots of the box (ransomware backstop)
 VERIFY_ROTATE|int:0:|12|integrity|host,janitor|advanced|verify --scheduled reads 1/N of the data per run (0 = structure only)
 VERIFY_MAX_AGE|int:1:|3456000|integrity|host,janitor|advanced|doctor warns when the last verify is older (40 days)
 VERIFY_READ_DATA|enum:0,1|0|integrity|host,janitor|advanced|1 = every verify reads all data (restic check --read-data, expensive over SFTP)
 VERIFY_SUBSET|string||integrity|host,janitor|advanced|a manual verify reads this sample (restic --read-data-subset, e.g. 5%)
-JOB_KEEP|int:0:|200|jobs|host|advanced|finished jobs kept in STATE_DIR/jobs
+JOB_KEEP|int:0:|200|jobs|host|advanced|finished background jobs (pbo job start) kept in STATE_DIR/runs
+JOB_LOG_DAYS|int:0:|90|jobs|host,janitor|advanced|the per-run logs in STATE_DIR/jobs (backup, restore, ingest, prune...) are removed after this many days; 0 = kept
 JOB_MAX_ACTIVE|int:1:|20|jobs|host|advanced|active jobs in all
-JOB_MAX_PER_USER|int:1:|5|jobs|host|advanced|active jobs per user
+JOB_MAX_PER_USER|int:1:|5|jobs|host|advanced|active jobs per person who started them (started_by: PBO_AUDIT_USER, else SUDO_USER, else the login; everyone logged in as root counts as one)
 JOB_RUNNER|enum:auto,systemd,direct|auto|jobs|host|advanced|auto (systemd-run when available) | systemd | direct
 RESTIC_BIN|command|restic|restic|host,janitor|exec,advanced|the restic binary (tests point it at a scratch binary)
 LOCAL_REPO|bool|true|restic|host,janitor|advanced,template_janitor=false|true = cached (local repo + copy), false = offsite only
@@ -134,6 +144,8 @@ RESTIC_ENV_FILE|path|/etc/pbo/restic.env|restic|host,janitor|local-only,advanced
 RESTIC_MIN|version|0.14.0|restic|host,janitor|advanced|the oldest restic pbo runs with (doctor FAIL, install.sh refuses); a rest-server user (RESTIC_REST_USERNAME) needs 0.16.1
 RESTIC_CACHE_DIR|dir|${STATE_DIR}/restic-cache|restic|host,janitor|advanced|the restic metadata cache
 PBO_KNOWN_HOSTS|path|/etc/pbo/known_hosts|restic|host|advanced|where `pbo init` pins the host key of the SFTP server
+RESTIC_LIMIT_UPLOAD|int:0:|0|restic|host|advanced|KiB/s restic may upload to a repo that is not a local directory (restic --limit-upload: backups, the offsite copy, prune); 0 = no limit
+RESTIC_LIMIT_DOWNLOAD|int:0:|0|restic|host|advanced|KiB/s restic may download from a repo that is not a local directory (restic --limit-download: restores, verify, the reads of a copy or prune); 0 = no limit
 OFFSITE_APPEND_ONLY|bool|false|appendonly|host|advanced|host never forgets/prunes/removes keys offsite (the janitor does)
 RESTIC_REST_USERNAME|string||appendonly|host|advanced|basic auth user (= first path segment with --private-repos)
 RESTIC_REST_PASSWORD_FILE|path||appendonly|host|advanced|the HTTP password of that user, 0600
@@ -147,9 +159,11 @@ TR_HISTORY|path|${STATE_DIR}/restore-tests.jsonl|testrestore|host|advanced|evide
 TR_WAIT_TRIES|int:1:|30|testrestore|host|advanced|how often to check that the copy answers
 TR_WAIT_SLEEP|int:0:|2|testrestore|host|advanced|seconds between those checks
 TR_STORAGE|string||testrestore|host|advanced|storage for the throwaway copy; empty = the first one that can hold the guest
+TR_CHECK|list||testrestore|host|advanced|checks run in the booted copy after it answered, <vmid>=<check> separated by spaces: port:<n> (a TCP port listens), unit:<name> (a systemd unit is active), exec:<path> (a program in the guest exits 0); retried like the wait (TR_WAIT_TRIES); empty = none
+TR_CHECK_TIMEOUT|int:1:|60|testrestore|host|advanced|seconds one try of a TR_CHECK command may run in the copy before it counts as failed (timed out)
 PBO_INTEGRATION|enum:standalone,both,integrated|standalone|integration|host|advanced,managed=integrate|standalone | both | integrated
 PVE_STORAGE_ID|string|@fn|integration|host|advanced,local-only|the pbo storage in PVE: pbo on a single node, pbo-<node> in a cluster (an entry pbo made for this node keeps its id)
-PVE_SPOOL_DIR|dir|${CACHE_DIR}/spool|integration|host|advanced,follows=CACHE_DIR,samefs=CACHE_DIR|PVE jobs write here (same filesystem as CACHE_DIR)
+PVE_SPOOL_DIR|dir|${CACHE_DIR}/spool|integration|host|advanced,follows=CACHE_DIR,samefs=CACHE_DIR|PVE jobs write here (same filesystem and mount as CACHE_DIR: ingest renames into it)
 PVE_STAGING_DIR|dir|${CACHE_DIR}/staging|integration|host|advanced,follows=CACHE_DIR|archives staged for a restore from the PVE GUI
 PVE_STAGING_TTL|int:0:|21600|integration|host|advanced|seconds a staged archive is kept (6 h)
 PVE_STAGING_LINK_TTL|int:0:|900|integration|host|advanced|seconds a staged symlink into the mount is kept while nothing reads through it (15 min)
@@ -162,7 +176,7 @@ CATALOG_MOUNT_BUSY_WAIT|int:0:|900|integration|host|advanced|prune/verify wait t
 CATALOG_MAX_AGE|int:1:|7200|integration|host|advanced|doctor warns when the catalogue is older (2 h)
 CATALOG_STAGE_WAIT|int:0:|10|integration|host|advanced|seconds a GUI request waits while another process stages the same archive, then asks to retry
 INGEST_PENDING_MIN|int:1:|10|integration|host|advanced|ingest --pending leaves spool archives younger than this many minutes alone (a PVE job may still write them)
-PVE_SPOOL_MAX_AGE|int:1:|86400|integration|host|advanced|doctor FAIL: spool archives, or ingested snapshots not yet offsite, older than this (s) are stuck (24 h)
+PVE_SPOOL_MAX_AGE|int:1:|86400|integration|host|advanced|doctor FAIL: spool archives, or snapshots still waiting for their offsite copy (in any mode), older than this (s) are stuck (24 h)
 PVE_JOB_WINDOW_MIN|int:0:|60|integration|host|advanced|doctor warns about a PVE backup job to pbo that starts within this many minutes of a pbo timer
 VZDUMP_CONF|path|/etc/vzdump.conf|integration|host|advanced|its storage: line is the default for jobs without one
 PVE_STORAGE_CFG|path|/etc/pve/storage.cfg|integration|host|advanced|read when `pvesh get /storage` fails
@@ -173,6 +187,7 @@ PBO_CATALOG|path|/var/lib/pbo/catalog/index.json|integration|host|internal|fixed
 PBO_PVE_PLUGIN_CHECK|command||integration|host|exec,internal|empty: perl -MPVE::Storage load test of the plugin; else this shell command (tests)
 HOST_BACKUP_PATHS|list|/etc/pve /etc/network/interfaces /etc/network/interfaces.d /etc/hosts /etc/hostname /etc/resolv.conf /etc/fstab /etc/vzdump.conf /etc/pbo /etc/systemd/system /etc/cron.d /etc/apt/sources.list /etc/apt/sources.list.d|hostbackup|host|advanced|what `pbo backup-host` saves
 HOST_BACKUP_EXCLUDES|list|@fn|hostbackup|host|advanced|never backed up: the DR key, the rest password, private keys (RESTIC_PASSWORD_FILE and RESTIC_REST_PASSWORD_FILE are excluded in any case)
+HOST_BACKUP_MAX_AGE|int:1:|259200|hostbackup|host|advanced|with pbo-host-backup.timer enabled, doctor warns when the newest host backup of this node is older (3 days; raise it for a weekly SCHEDULE_HOST_BACKUP)
 PBO_PVE_LXC_DIR|dir|/etc/pve/lxc|internal|host|internal|test hook: where CT configs are read
 PBO_PVE_QEMU_DIR|dir|/etc/pve/qemu-server|internal|host|internal|test hook: where VM configs are read
 PBO_PERMS_PARENTS_TOP|dir||internal|host|internal|test hook: the CACHE_DIR parents check (doctor) skips the directories above this one (the test checkout sits below a 0700 home)
@@ -184,14 +199,44 @@ PBO_SYSTEMD_DIR|dir|/etc/systemd/system|internal|host,janitor|internal|test hook
 '
 }
 
-# Environment switches pbo reads that are not config keys (README, test hooks).
+# Environment switches pbo reads that are not config keys: the operational ones
+# (README, the manual page) and the internal ones pbo passes to a pbo it starts.
 # pbo 0.5 sourced the config, so one set there was honoured; pbo 0.6 reads only
 # schema keys from it and ignores these (the reader and doctor name them as
 # switches, not as typos). tests/config.sh uses this list for its own allowlists.
-CS_ENV_SWITCHES='PBO_REPO PBO_NO_NOTIFY PBO_ASCII_LOG TMPDIR PBO_JANITOR_ALLOW_ROOT PBO_INTEGRATE_ALLOW_NONROOT PBO_INGEST_NO_REFRESH PBO_BACKUP_NO_REFRESH PBO_SELF_BIN PBO_HOOK_BIN PBO_PERL_BIN PBO_RUNUSER_BIN PBO_TEST_CONFIG_LOG PBO_REEXEC_N PBO_CM_LOCK_WAIT PBO_TEST_CM_FAIL PBO_TEST_CM_KILL PBO_TEST_CM_COPY PBO_TEST_CM_FREE PBO_TEST_CM_FSTYPE PBO_TEST_CM_NEW_MOUNT PBO_TEST_CM_MOUNTINFO PBO_TEST_CM_VZDUMP_PIDS'
+CS_ENV_SWITCHES='PBO_REPO PBO_NO_NOTIFY PBO_ASCII_LOG PBO_AUDIT_USER PBO_AUDIT_VIA PBO_AUDIT_CLIENT TMPDIR PBO_INGEST_NO_REFRESH PBO_BACKUP_NO_REFRESH PBO_HOOK_BIN PBO_REEXEC_N PBO_CM_LOCK_WAIT PBO_HOOK_FOREIGN PBO_TESTING'
 
-# _cs_env_switch NAME: NAME is one of those switches.
+# The test hooks: variables the test suites set to replace what pbo would find
+# on a host (a tool, a mount table, free space, a running vzdump), to make a
+# step fail on purpose, or to let a check pass that only holds on a real host
+# (a janitor run as root, integrate as another user). pbo honours them only
+# when PBO_TESTING=1 is set too (the suites set it); otherwise _test_hooks_gate
+# removes them from the environment at start and pbo says so on stderr, so one
+# left over in a shell or a drop-in never changes what pbo does on a host.
+CS_TEST_HOOKS='PBO_JANITOR_ALLOW_ROOT PBO_TEST_LOGROTATE_CONF PBO_TEST_LOGROTATE_TEMPLATE PBO_INTEGRATE_ALLOW_NONROOT PBO_RUNUSER_BIN PBO_SELF_BIN PBO_PERL_BIN PBO_TEST_CONFIG_LOG PBO_TEST_CM_FAIL PBO_TEST_CM_KILL PBO_TEST_CM_COPY PBO_TEST_CM_FREE PBO_TEST_CM_FSTYPE PBO_TEST_CM_NEW_MOUNT PBO_TEST_CM_MOUNTINFO PBO_TEST_CM_VZDUMP_PIDS PBO_TEST_FSTAB PBO_TEST_MOUNTINFO PBO_TEST_MOUNT_OF PBO_STOPMODE_WAIT PBO_TEST_WINDOW_START'
+
+# _cs_env_switch NAME: NAME is one of the operational switches above.
 _cs_env_switch() { [[ " $CS_ENV_SWITCHES " == *" $1 "* ]]; }
+# _cs_test_hook NAME: NAME is a test hook. Kept apart from _cs_env_switch so the
+# reader, doctor and config set never tell an operator to set a hook in pbo's
+# environment (where the gate drops it without PBO_TESTING=1).
+_cs_test_hook() { [[ " $CS_TEST_HOOKS " == *" $1 "* ]]; }
+
+# _test_hooks_gate: without PBO_TESTING=1, unset every test hook that is set
+# (exported ones leave the environment of what pbo starts, too) and list them
+# in PBO_TEST_HOOKS_IGNORED for main() to report. pbo (the entry point) runs it
+# once, before any library reads a hook.
+_test_hooks_gate() {
+    local k
+    PBO_TEST_HOOKS_IGNORED=''
+    [[ "${PBO_TESTING:-0}" == 1 ]] && return 0
+    for k in $CS_TEST_HOOKS; do
+        [[ -n "${!k+x}" ]] || continue
+        PBO_TEST_HOOKS_IGNORED+="${PBO_TEST_HOOKS_IGNORED:+ }$k"
+        unset "$k"
+    done
+    return 0
+}
 
 # --- derived defaults (@fn) ----------------------------------------------------
 # Each sets _CS_R to the default from the current values of earlier keys; with
@@ -389,6 +434,7 @@ In a cluster: put the SAME config on every node, each node backs up only its
 own guests into the shared repo (an explicit list is filtered to local guests).
 PRUNE_OWNER, cluster only: restrict `prune` to one node (prune needs an exclusive
 repo lock). Empty = any node may prune (restic's lock keeps concurrent attempts safe).
+A name that is no node of the cluster fails the prune timer (78) and doctor warns.
 SCHEDULE_*: when each timer runs, in systemd's OnCalendar= syntax (man systemd.time),
 e.g. "Mon..Fri *-*-* 22:30:00"; the *_DELAY keys are its RandomizedDelaySec=.
 `pbo config set` writes them to a drop-in (<timer>.d/schedule.conf next to the
@@ -406,6 +452,11 @@ EOF
 NOTIFY_PVE is Proxmox's own notification system (Datacenter → Notifications): auto =
 use it when no ntfy is configured, true = in addition to ntfy, false = never. Events
 carry the fields type=pbo and hostname=<node> for matchers. `pbo notify-test` sends a test.
+HEARTBEAT_URL: a monitor outside this host that expects a check-in after every
+nightly run, and reports when one does not come (a node that is down sends no
+alert of its own). Per node: one check URL per node, set in the node's local
+config (pbo ignores it in the cluster-shared file, where one node's check-in
+would hide another node that stopped).
 EOF
             ;;
         metrics) cat <<'EOF'
@@ -424,8 +475,10 @@ login's home; a Storage Box is chrooted, so its path is relative), e.g.
 restic runs `ssh <user>@<host> -s sftp`. Another port, a key ssh does not try
 by itself or a pinned host key need the whole ssh command; `pbo init` writes
 it then, pins the host key into /etc/pbo/known_hosts and uses
-StrictHostKeyChecking=yes (accept-new is the trust-on-first-use fallback):
-  RESTIC_SFTP_COMMAND="ssh pbo@backup.example -p 2222 -i /root/.ssh/id_ed25519 -o UserKnownHostsFile=/etc/pbo/known_hosts -o StrictHostKeyChecking=yes -s sftp"
+StrictHostKeyChecking=yes (accept-new is the trust-on-first-use fallback), with
+keepalives (a dead connection ends the upload instead of hanging it for hours)
+and BatchMode (never a password prompt):
+  RESTIC_SFTP_COMMAND="ssh pbo@backup.example -p 2222 -i /root/.ssh/id_ed25519 -o UserKnownHostsFile=/etc/pbo/known_hosts -o StrictHostKeyChecking=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=4 -o BatchMode=yes -s sftp"
 Other restic backends (s3:, b2:, azure:, gs:, swift:, rclone:) read their credentials
 from the environment: put them in RESTIC_ENV_FILE (KEY=VALUE, chmod 600), e.g.
   AWS_ACCESS_KEY_ID=...
@@ -448,8 +501,9 @@ EOF
 Each run restores the next guest (latest test failed first, then never tested, then
 the oldest test) to a throwaway vmid (9000-9099, isolated), boots it, waits for it to
 answer, destroys it, and records the result in STATE_DIR/restore-tests.jsonl +
-restore-report.{json,txt}. Restores and tests read the offsite repo when it is
-enabled; PBO_REPO=cache (environment) reads the local one instead.
+restore-report.{json,txt}. A test reads one tier: offsite when it is enabled, or
+the one `pbo test-restore --tier cache|offsite` names (no fallback; the record
+says which).
 EOF
             ;;
         integration) cat <<'EOF'
@@ -564,7 +618,9 @@ _cs_default_r() {
     _CS_R="$out$spec"
 }
 
-# _cs_default KEY: print the default of KEY (derived ones expanded).
+# _cs_default KEY: print the default of KEY (derived ones expanded). Kept for
+# the tests, which read the schema with it; pbo itself calls _cs_default_r,
+# which forks nothing.
 _cs_default() { _cs_default_r "$1"; printf '%s' "$_CS_R"; }
 
 # _cs_template_value KEY [ROLE]: what the generated example for ROLE (default
@@ -659,6 +715,9 @@ _cs_validate() {
             _cs_default_r "$k"; [[ "$v" == "$_CS_R" ]] && return 0
             _cs_timespan_check "$v" \
                 || { printf "%s='%s' is not a systemd time span (%s; e.g. 15m, 1h, 90s, 0)" "$k" "$v_shown" "$_CS_WHY"; return 1; } ;;
+        clock)
+            [[ "$v" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] \
+                || { printf "%s='%s' is not a time of day (HH:MM, 00:00-23:59)" "$k" "$v_shown"; return 1; } ;;
         path|dir|string|list|command) : ;;
         *) printf "%s has an unknown schema type '%s'" "$k" "$t"; return 1 ;;
     esac

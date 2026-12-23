@@ -20,7 +20,7 @@ ROOT="$PWD"; BIN=./pbo
 pass=0; fail=0
 ok()  { printf '  \033[32mPASS\033[0m %s\n' "$1"; pass=$((pass+1)); }
 bad() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; fail=$((fail+1)); }
-command -v restic >/dev/null 2>&1 || { echo "restic not installed, skipping restore-test tests"; exit 0; }
+command -v restic >/dev/null 2>&1 || { echo "restic not installed, skipping restore-test tests"; exit 77; }
 
 printf 'pbo: restore-test evidence tests\n'
 RUN="$ROOT/run-restoretest"; rm -rf "$RUN"; mkdir -p "$RUN"/{cache,state,log,lock,conf,bin}

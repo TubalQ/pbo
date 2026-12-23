@@ -2,9 +2,9 @@
 # lib/integrate.sh: the one switch for the Proxmox integration (ADR 0006/0007).
 #
 #   pbo integrate status [--json]
-#   pbo integrate prepare [both|integrated] [--catalog-only] [--yes]
+#   pbo integrate prepare [both|integrated] [--catalog-only] [--chain-hook] [--yes]
 #   pbo integrate register [--gui] [--yes]
-#   pbo integrate enable <both|integrated> [--catalog-only] [--yes]
+#   pbo integrate enable <both|integrated> [--catalog-only] [--chain-hook] [--yes]
 #   pbo integrate disable [--yes]
 #
 # install.sh puts the plugin, the hook and the units in place; it never creates
@@ -71,6 +71,10 @@
 # tests/integrate.sh)
 # shellcheck source=lib/pve_versions.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/pve_versions.sh"
+# what pbo reads of the PVE side (versions, the plugin load test, storage.cfg,
+# vzdump.conf, its hook): lib/pve_state.sh, the copy install.sh reads too
+# shellcheck source=lib/pve_state.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/pve_state.sh"
 readonly INTEG_MIN_PVE_MANAGER="$PVE_MIN_MANAGER"
 readonly INTEG_MIN_LIBPVE_STORAGE="$PVE_MIN_STORAGE"
 readonly INTEG_TESTED="$PVE_TESTED"
@@ -79,8 +83,8 @@ readonly INTEG_HOOK_MARKER="# pbo: added by 'pbo integrate enable' (remove with 
 readonly PBO_CATALOG_TIMER=pbo-catalog.timer
 # doctor's spool age limit (PVE_SPOOL_MAX_AGE) and job window (PVE_JOB_WINDOW_MIN)
 # are config keys since 0.6. The pbo timers a PVE job is compared with for the
-# window warning: their schedules are config keys too (SCHEDULE_*, lib/timers.sh).
-readonly INTEG_NEAR_TIMERS="pbo.timer pbo-prune.timer pbo-verify.timer"
+# window warning are the host's default set (lib/timers.sh, the catalogue);
+# their schedules are config keys too (SCHEDULE_*).
 declare -gA _INTEG_TM=()   # timer -> the minutes of the day it runs (once per process)
 
 INTEG_STEPS=()     # what enable/disable changed (with --dry-run: would change)
@@ -90,17 +94,10 @@ INTEG_LOCK_FD=""
 
 # --- small helpers ------------------------------------------------------------
 # _integ_pkg_version <package> → the installed version, empty when not installed.
-_integ_pkg_version() {
-    local v
-    v="$(dpkg-query -W -f='${Version}' "$1" 2>/dev/null)" || v=""
-    printf '%s' "$v"
-}
+_integ_pkg_version() { _pve_pkg_version "$1"; }
 
 # _integ_ver_ge <a> <b>: a >= b in Debian version order.
-_integ_ver_ge() {
-    if command -v dpkg >/dev/null 2>&1; then dpkg --compare-versions "$1" ge "$2"
-    else [[ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -1)" == "$2" ]]; fi
-}
+_integ_ver_ge() { _pve_ver_ge "$1" "$2"; }
 
 # _integ_tested_version <package> → the version in INTEG_TESTED, or empty.
 _integ_tested_version() {
@@ -148,14 +145,8 @@ _integ_versions_refusal() {
 _integ_plugin_path() { printf '%s' "${PBO_PVE_PLUGIN_PATH:-/usr/share/perl5/PVE/Storage/Custom/PboPlugin.pm}"; }
 
 # _integ_plugin_loads: PVE::Storage knows the storage type pbo (the plugin loaded).
-_integ_plugin_loads() {
-    if [[ -n "${PBO_PVE_PLUGIN_CHECK:-}" ]]; then
-        bash -c "$PBO_PVE_PLUGIN_CHECK" >/dev/null 2>&1; return
-    fi
-    command -v perl >/dev/null 2>&1 || return 1
-    local t=(); command -v timeout >/dev/null 2>&1 && t=(timeout 120)
-    "${t[@]}" perl -MPVE::Storage -e 'PVE::Storage::Plugin->lookup("pbo") or die' >/dev/null 2>&1
-}
+# PBO_PVE_PLUGIN_CHECK (a test hook) replaces the perl load test.
+_integ_plugin_loads() { _pve_plugin_loads "${PBO_PVE_PLUGIN_CHECK:-}"; }
 
 # _plugin_check [--quiet] (hidden `pbo _plugin-check`): pbo-pve-storage's
 # postinst runs it after an install or upgrade of the package (configure) and
@@ -226,13 +217,7 @@ _integ_hook_path() {
 }
 
 # _integ_is_our_hook <path>: one of pbo's hook paths.
-_integ_is_our_hook() {
-    local p
-    for p in "$(_integ_hook_path)" /usr/lib/pbo/vzdump-hook /usr/local/lib/pbo/vzdump-hook; do
-        [[ "$1" == "$p" ]] && return 0
-    done
-    return 1
-}
+_integ_is_our_hook() { _pve_is_our_hook "$1" "$(_integ_hook_path)"; }
 
 # _integ_is_our_line <line>: the marker, or a `script:` line naming one of our hooks.
 _integ_is_our_line() {
@@ -248,11 +233,7 @@ _integ_conf_get() {
 }
 
 # _integ_conf_scripts → every `script:` value in vzdump.conf, in file order.
-_integ_conf_scripts() {
-    local f="${VZDUMP_CONF:-/etc/vzdump.conf}"
-    [[ -r "$f" ]] || return 0
-    sed -nE 's/^script:[[:space:]]*(.*[^[:space:]])[[:space:]]*$/\1/p' "$f"
-}
+_integ_conf_scripts() { _pve_conf_scripts "${VZDUMP_CONF:-/etc/vzdump.conf}"; }
 
 # _integ_conf_strip <file>: print <file> without our lines, byte for byte
 # otherwise (a last line without a newline stays without one).
@@ -263,6 +244,22 @@ _integ_conf_strip() {
         if IFS= read -r line; then nl=$'\n'
         else [[ -n "$line" ]] || break; nl=""; fi
         if ! _integ_is_our_line "$line"; then printf '%s%s' "$line" "$nl"; fi
+        [[ -n "$nl" ]] || break
+    done < "$f"
+}
+
+# _integ_conf_drop_script <file> <path>: print <file> without its `script:`
+# lines that name <path> (the hook that went into VZDUMP_CHAIN_HOOK), byte
+# for byte otherwise, as _integ_conf_strip
+_integ_conf_drop_script() {
+    local f="$1" p="$2" line nl
+    [[ -f "$f" ]] || return 0
+    while true; do
+        if IFS= read -r line; then nl=$'\n'
+        else [[ -n "$line" ]] || break; nl=""; fi
+        if ! [[ "$line" =~ ^script:[[:space:]]*(.*[^[:space:]])[[:space:]]*$ && "${BASH_REMATCH[1]}" == "$p" ]]; then
+            printf '%s%s' "$line" "$nl"
+        fi
         [[ -n "$nl" ]] || break
     done < "$f"
 }
@@ -282,24 +279,12 @@ _integ_conf_with_hook() {
     rm -f "$tmp"
 }
 
-# _integ_fs_dev <path> → the device of <path>, or of its nearest existing parent.
-_integ_existing() {
-    local p="$1"
-    while [[ -n "$p" && ! -e "$p" ]]; do p="$(dirname -- "$p")"; done
-    printf '%s' "${p:-/}"
-}
-_integ_fs_dev() { stat -c %d -- "$(_integ_existing "$1")" 2>/dev/null; }
-_integ_same_fs() { local a b; a="$(_integ_fs_dev "$1")"; b="$(_integ_fs_dev "$2")"; [[ -n "$a" && "$a" == "$b" ]]; }
-
 # _integ_storage_json <id> → {id, present, type, nodes, path, content, disabled, stanza}
 # straight from storage.cfg (no pvesh: it is also read in standalone mode, and it
 # still shows the stanza when the plugin does not load).
 _integ_storage_json() {
-    local id="$1" cfg="${PVE_STORAGE_CFG:-/etc/pve/storage.cfg}" st=""
-    [[ -r "$cfg" ]] && st="$(awk -v id="$id" '
-        /^[A-Za-z][A-Za-z0-9_-]*:[ \t]+[^ \t]+[ \t]*$/ { on = ($2 == id); if (on) print; next }
-        on && /^[ \t]+[^ \t]/ { print; next }
-        { on = 0 }' "$cfg" 2>/dev/null)"
+    local id="$1" st
+    st="$(_pve_cfg_stanza "${PVE_STORAGE_CFG:-/etc/pve/storage.cfg}" "$id")"
     jq -cn --arg id "$id" --arg st "$st" '
         ($st | split("\n") | map(select(test("\\S")))) as $l
         | if ($l | length) == 0 then
@@ -312,11 +297,7 @@ _integ_storage_json() {
 }
 
 # _integ_cfg_pbo_ids → ids of the pbo storages in storage.cfg (no pvesh).
-_integ_cfg_pbo_ids() {
-    local cfg="${PVE_STORAGE_CFG:-/etc/pve/storage.cfg}"
-    [[ -r "$cfg" ]] || return 0
-    sed -nE 's/^pbo:[[:space:]]+([A-Za-z0-9][A-Za-z0-9._-]*)[[:space:]]*$/\1/p' "$cfg"
-}
+_integ_cfg_pbo_ids() { _pve_cfg_pbo_ids "${PVE_STORAGE_CFG:-/etc/pve/storage.cfg}"; }
 
 # _integ_hook_json → {configured, path, expected, ours, current, foreign_script, executable}
 _integ_hook_json() {
@@ -341,8 +322,10 @@ _integ_hook_json() {
 _integ_spool_json() {
     local dir="${PVE_SPOOL_DIR%/}" dump now files=0 oldest="" t free same=false ssame=false ex=false
     dump="$dir/dump"; now="$(date +%s)"
-    _integ_same_fs "$dir" "$CACHE_DIR" && same=true
-    _integ_same_fs "$PVE_STAGING_DIR" "$CACHE_DIR" && ssame=true
+    # ingest and the staging rename into the cache: one filesystem and one
+    # mount (_same_mount, lib/common.sh: a bind mount of it is not enough)
+    _same_mount "$dir" "$CACHE_DIR" && same=true
+    _same_mount "$PVE_STAGING_DIR" "$CACHE_DIR" && ssame=true
     if [[ -d "$dump" ]]; then
         ex=true
         while read -r t; do
@@ -351,7 +334,7 @@ _integ_spool_json() {
             [[ -z "$oldest" ]] || (( t < oldest )) && oldest="$t"
         done < <(find "$dump" -maxdepth 1 -type f -name 'vzdump-*' ! -name '*.log' ! -name '*.notes' -printf '%T@\n' 2>/dev/null)
     fi
-    free="$(df -B1 --output=avail -- "$(_integ_existing "$dir")" 2>/dev/null | tail -1 | tr -dc '0-9')"
+    free="$(df -B1 --output=avail -- "$(_existing_path "$dir")" 2>/dev/null | tail -1 | tr -dc '0-9')"
     jq -cn --arg d "$dir" --arg dd "$dump" --arg sd "$PVE_STAGING_DIR" --argjson ex "$ex" --argjson same "$same" --argjson ssame "$ssame" \
         --argjson files "$files" --arg oldest "$oldest" --arg free "$free" --argjson now "$now" '
         {dir:$d, dump_dir:$dd, exists:$ex, same_fs_as_cache:$same, staging_dir:$sd, staging_same_fs_as_cache:$ssame,
@@ -385,7 +368,8 @@ _integ_minute_of_day() {
 }
 
 # _integ_near_timers <minute> → "pbo.timer (HH:MM)" etc. for every pbo timer
-# (INTEG_NEAR_TIMERS) that runs within PVE_JOB_WINDOW_MIN minutes of <minute>
+# of the host's default set (_timers_default_units host: the backup, prune and
+# verify) that runs within PVE_JOB_WINDOW_MIN minutes of <minute>
 # (around midnight too), at the run closest to it. The times come from the
 # configured schedule (SCHEDULE_BACKUP, ...: lib/timers.sh _sched_minutes_r);
 # a schedule whose times cannot be worked out is left out. Minutes of the local
@@ -395,7 +379,7 @@ _integ_near_timers() {
     local m="$1" u row ck v tm d best bd out=() win e all rest
     _cfg_int_r PVE_JOB_WINDOW_MIN; win="$_CI_R"
     _sched_ensure
-    for u in $INTEG_NEAR_TIMERS; do
+    for u in $(_timers_default_units host); do
         if [[ -z "${_INTEG_TM[$u]+x}" ]]; then
             # what systemd runs, when it says (an override.conf, a pending
             # reload can make it differ from the config), else the config
@@ -472,7 +456,7 @@ _integ_jobs_json() {
             | {id, enabled, storage, schedule, next_run, mode:$mode, compress:$comp, notification_mode:$nm,
                guests, owns:[.guests[] | select($own[.] == $j.id)],
                problems:[
-                 (if (.script // "") != "" then "its own hook script (script: \(.script)) replaces pbo'"'"'s vzdump hook: nothing it writes is ingested" else empty end),
+                 (if (.script // "") != "" then "its own hook script (script: \(.script)) replaces pbo'"'"'s vzdump hook: nothing it writes is ingested; to keep that hook, set VZDUMP_CHAIN_HOOK=\(.script) (pbo'"'"'s hook runs it in every phase) and remove the script from the job (pbo never edits jobs.cfg)" else empty end),
                  (if ($comp | IN("0", "none")) | not then "compression \($comp): pbo needs compression none (the hook refuses every guest)" else empty end),
                  (if $pb != "" and $pb != "keep-all=1" then "prune-backups \($pb): retention belongs to pbo (remove it from the job)" else empty end),
                  (if .protected | truthy then "protected: the pbo storage cannot protect a backup (pbo-keep-* tags do)" else empty end),
@@ -639,11 +623,14 @@ _integ_run() {
     "$@"
 }
 
-# _integ_write_file <file> <new-content-file>: replace <file> atomically (temp
-# file in the same directory, mode and owner kept; a new file is 0644), or with
-# --dry-run print the diff. No-op when the content is the same.
+# _integ_write_file <file> <new-content-file>: replace <file> atomically
+# (_atomic_write: a temp file in the same directory, flushed to disk before and
+# after the rename, mode and owner kept; a new file is 0644), or with
+# --dry-run print the diff. No-op when the content is the same. A symlink at
+# <file> is replaced by the file, as before (the rename never writes through
+# it).
 _integ_write_file() {
-    local f="$1" new="$2" dir tmp old d
+    local f="$1" new="$2" old d
     if [[ -f "$f" ]] && cmp -s "$f" "$new"; then return 0; fi
     old="$f"; [[ -f "$f" ]] || old=/dev/null
     d="$(diff -u --label "$f" --label "$f (pbo)" "$old" "$new" 2>/dev/null || true)"
@@ -653,23 +640,15 @@ _integ_write_file() {
         [[ "${JSON_OUTPUT:-0}" == 1 ]] || printf '%s\n' "$d"
         return 0
     fi
-    dir="$(dirname -- "$f")"
-    tmp="$(mktemp "$dir/.$(basename -- "$f").pbo.XXXXXX")" || die "$EX_CANTCREAT" "integrate: cannot write in $dir"
-    cat "$new" > "$tmp" || { rm -f "$tmp"; die "$EX_CANTCREAT" "integrate: cannot write $tmp"; }
-    if [[ -e "$f" ]]; then
-        chmod --reference="$f" "$tmp" 2>/dev/null || chmod 0644 "$tmp"
-        chown --reference="$f" "$tmp" 2>/dev/null || true
-    else
-        chmod 0644 "$tmp"
-    fi
-    mv -f -- "$tmp" "$f" || { rm -f "$tmp"; die "$EX_CANTCREAT" "integrate: cannot replace $f"; }
+    _atomic_write --keep "$f" 0644 < "$new" || die "$EX_CANTCREAT" "integrate: $_AW_ERR"
     log_info "integrate: $f changed"
 }
 
 # _integ_set_mode <mode> [<storage id>]: PBO_INTEGRATION in the local config
-# file (and in memory), through the config writer (_cfg_write, lib/config.sh):
-# the key is managed by this command, so it is written here and `pbo config
-# set` refuses it. The local file (PBO_CONFIG_LOCAL): the mode is per node, and
+# file (and in memory), through the config writer's front end (_cfg_change,
+# lib/config.sh: the checks of `pbo config set`, the audit record): the key is
+# managed by this command, so it is written here (--managed integrate) and
+# `pbo config set` refuses it. The local file (PBO_CONFIG_LOCAL): the mode is per node, and
 # the cluster-shared file is never written. With a storage id,
 # PVE_STORAGE_ID=<id> goes into the same transaction (_integ_pin_id).
 _integ_set_mode() {
@@ -687,8 +666,8 @@ _integ_set_mode() {
     for (( i = 0; i < ${#ops[@]}; i += 3 )); do what+="${what:+, }${ops[i+1]}=${ops[i+2]}"; done
     INTEG_STEPS+=("config: $what in $cfg")
     if [[ "${DRY_RUN:-0}" == 1 ]]; then log_info "[dry-run] would set $what in $cfg"; return 0; fi
-    _cfg_write "${ops[@]}" || rc=$?
-    (( rc == 0 )) || die "$rc" "integrate: cannot write $what to $cfg: $CFGW_ERR"
+    _cfg_change --managed integrate --via integrate "${ops[@]}" || rc=$?
+    (( rc == 0 )) || die "$rc" "integrate: cannot write $what to $cfg: $CFGC_ERR"
     PBO_INTEGRATION="$m"; [[ -z "$pin" ]] || PVE_STORAGE_ID="$pin"
     log_info "integrate: $what written to $cfg"
 }
@@ -866,14 +845,13 @@ _integ_stamp_check() {
     (( ${#INTEG_SP[@]} == 0 ))
 }
 
-# _integ_stamp_write FILE CONTENT: the stamp replaced atomically (a temp file
-# next to it, 0600, renamed over it), or with --dry-run only said. Nothing is
+# _integ_stamp_write FILE CONTENT: the stamp replaced atomically
+# (_atomic_write, 0600), or with --dry-run only said. Nothing is
 # written when FILE holds CONTENT already. A symlink at FILE is refused: root
 # writes here. STATE_DIR is followed, as the catalogue below it already is (a
 # state directory moved to another disk and linked back works as in 0.6).
 _integ_stamp_write() {
-    local f="$1" want="$2"$'\n' d cur='' tmp
-    d="${f%/*}"
+    local f="$1" want="$2"$'\n' cur=''
     if [[ -f "$f" && ! -L "$f" ]]; then { IFS= read -r -d '' cur < "$f"; } 2>/dev/null || true; fi
     # the same content, root's only: nothing to do (another mode is rewritten)
     [[ "$cur" != "$want" || "$(stat -c %a -- "$f" 2>/dev/null)" != 600 ]] || return 0
@@ -881,13 +859,11 @@ _integ_stamp_write() {
     if [[ "${DRY_RUN:-0}" == 1 ]]; then log_info "[dry-run] would write the readiness stamp $f"; return 0; fi
     [[ ! -L "$f" ]] || die "$EX_CANTCREAT" "integrate: $f is a symlink: the readiness stamp is not written through one"
     [[ ! -e "$f" || -f "$f" ]] || die "$EX_CANTCREAT" "integrate: $f exists and is not a regular file"
-    tmp="$(mktemp "$d/.pve-ready.XXXXXX" 2>/dev/null)" || die "$EX_CANTCREAT" "integrate: cannot write the readiness stamp in $d"
-    if printf '%s' "$want" > "$tmp" && chmod 0600 -- "$tmp" && mv -f -- "$tmp" "$f"; then
+    if _atomic_write "$f" 0600 < <(printf '%s' "$want"); then
         log_info "integrate: readiness stamp $f written"
         return 0
     fi
-    rm -f -- "$tmp"
-    die "$EX_CANTCREAT" "integrate: cannot write the readiness stamp $f"
+    die "$EX_CANTCREAT" "integrate: cannot write the readiness stamp $f ($_AW_ERR)"
 }
 
 # _integ_stamp_remove FILE: the stamp goes (disable), or with --dry-run only said.
@@ -991,17 +967,19 @@ _integ_changing() { [[ "${DRY_RUN:-0}" == 1 ]] || PBO_DIE_NOTE=_integ_die_note; 
 _integ_changed() { PBO_DIE_NOTE=''; }
 
 # _integ_args WHAT ARGS...: the arguments of prepare and enable → INTEG_MODE
-# (empty when none is given), INTEG_CO, INTEG_YES
+# (empty when none is given), INTEG_CO, INTEG_YES, INTEG_CHAIN (--chain-hook:
+# move a foreign `script:` of vzdump.conf into VZDUMP_CHAIN_HOOK, _integ_chain_r)
 _integ_args() {
     local what="$1" syn
     shift
-    syn="integrate $what <both|integrated> [--catalog-only] [--yes]"
-    [[ "$what" == prepare ]] && syn="integrate prepare [both|integrated] [--catalog-only] [--yes]"
-    INTEG_MODE='' INTEG_CO=0 INTEG_YES=0 INTEG_MODE_GIVEN=0
+    syn="integrate $what <both|integrated> [--catalog-only] [--chain-hook] [--yes]"
+    [[ "$what" == prepare ]] && syn="integrate prepare [both|integrated] [--catalog-only] [--chain-hook] [--yes]"
+    INTEG_MODE='' INTEG_CO=0 INTEG_YES=0 INTEG_MODE_GIVEN=0 INTEG_CHAIN=0 INTEG_CHAIN_PATH=''
     while [[ $# -gt 0 ]]; do
         case "$1" in
             both|integrated) [[ -z "$INTEG_MODE" ]] || die "$EX_USAGE" "integrate $what takes one mode"; INTEG_MODE="$1" INTEG_MODE_GIVEN=1; shift ;;
             --catalog-only) INTEG_CO=1; shift ;;
+            --chain-hook) INTEG_CHAIN=1; shift ;;
             --yes|-y) INTEG_YES=1; shift ;;
             standalone) die "$EX_USAGE" "integrate $what standalone: use 'pbo integrate disable'" ;;
             *) die "$EX_USAGE" "$syn (got '$1')" ;;
@@ -1063,10 +1041,10 @@ _integ_preflight() {
                 fails+=("the offsite repo $(_mask_url "$RESTIC_OFFSITE_REPO") is not readable")
             fi
         fi
-        if (( ! co )) && ! _integ_same_fs "$spool" "$CACHE_DIR"; then
-            fails+=("PVE_SPOOL_DIR $spool is not on the filesystem of CACHE_DIR $CACHE_DIR (ingest renames archives into the cache)")
+        if (( ! co )) && ! _same_mount "$spool" "$CACHE_DIR"; then
+            fails+=("PVE_SPOOL_DIR $spool is not on the filesystem of CACHE_DIR $CACHE_DIR: $_SM_WHY (ingest renames archives into the cache)")
         fi
-        _integ_same_fs "$PVE_STAGING_DIR" "$CACHE_DIR" || fails+=("PVE_STAGING_DIR $PVE_STAGING_DIR is not on the filesystem of CACHE_DIR $CACHE_DIR")
+        _same_mount "$PVE_STAGING_DIR" "$CACHE_DIR" || fails+=("PVE_STAGING_DIR $PVE_STAGING_DIR is not on the filesystem of CACHE_DIR $CACHE_DIR: $_SM_WHY")
     fi
     sj="$(_integ_storage_json "$id")"
     if [[ "$(jq -r '.present and .type != "pbo"' <<<"$sj")" == true ]]; then
@@ -1081,12 +1059,78 @@ _integ_preflight() {
         [[ -x "$(_integ_hook_path)" ]] || fails+=("the vzdump hook $(_integ_hook_path) is missing or not executable ($(_integ_install_hint "$mode"))")
         hj="$(_integ_hook_json)"
         foreign="$(jq -r '.foreign_script // empty' <<<"$hj")"
-        [[ -z "$foreign" ]] || fails+=("$conf already runs a hook script (script: $foreign). vzdump runs only one, so pbo's hook would replace it; merge them by hand, or use --catalog-only (no backup target)")
+        if [[ -n "$foreign" ]]; then
+            _integ_chain_r "$foreign" || fails+=("$INTEG_CHAIN_WHY")
+        fi
     fi
     if (( ${#fails[@]} )); then
         for f in "${fails[@]}"; do log_warn "integrate $what: $f"; done
         die "$EX_UNAVAILABLE" "integrate $what $mode refused, nothing was changed: $(_integ_join '; ' "${fails[@]}")"
     fi
+}
+
+# _integ_chain_r <foreign script> → 0 when prepare may put pbo's hook line in
+# its place because it goes into the chain (INTEG_CHAIN_PATH set), else 1
+# with INTEG_CHAIN_WHY. vzdump runs one hook script, so pbo's would replace
+# the operator's: it stays refused, as before, unless the operator agrees to
+# chain it (VZDUMP_CHAIN_HOOK, lib/backup.sh): --chain-hook, or a yes on a
+# terminal (never without one, and never in a dry run, which only says what
+# --chain-hook would do). The script must pass the checks pbo's hook makes
+# before it runs it (a path, root's, not writable by others), and only one
+# can be chained: another VZDUMP_CHAIN_HOOK already set, or several foreign
+# `script:` lines, stay refused.
+_integ_chain_r() {
+    local f="$1" conf="${VZDUMP_CONF:-/etc/vzdump.conf}" s n=0 a
+    INTEG_CHAIN_WHY='' INTEG_CHAIN_PATH=''
+    while IFS= read -r s; do
+        [[ -n "$s" ]] && ! _integ_is_our_hook "$s" && [[ "$s" != "$f" ]] && n=$((n+1))
+    done < <(_integ_conf_scripts)
+    local hint="move it into the chain with --chain-hook (pbo's hook then runs it in every phase: VZDUMP_CHAIN_HOOK), or use --catalog-only (no backup target)"
+    if (( n )); then
+        INTEG_CHAIN_WHY="$conf has more than one foreign script: line; vzdump runs only one, and pbo chains one: leave one ($f), then run this again"; return 1
+    fi
+    if [[ -n "${VZDUMP_CHAIN_HOOK:-}" && "$VZDUMP_CHAIN_HOOK" != "$f" ]]; then
+        INTEG_CHAIN_WHY="$conf runs the hook script $f, and VZDUMP_CHAIN_HOOK already names another one ($VZDUMP_CHAIN_HOOK): pbo chains one hook; merge the two, then set VZDUMP_CHAIN_HOOK to it"; return 1
+    fi
+    if (( ! INTEG_CHAIN )); then
+        if [[ -t 0 && "${DRY_RUN:-0}" != 1 && "$INTEG_YES" != 1 ]]; then
+            printf '%s runs its own hook script (script: %s). vzdump runs only one: pbo can run it as the next link of its own hook,\n' "$conf" "$f" >&2
+            printf 'in every phase of every backup on this node, with the arguments and environment vzdump gives it (VZDUMP_CHAIN_HOOK=%s).\n' "$f" >&2
+            read -r -p "Move it into the chain? [y/N] " a
+            [[ "$a" == [yYjJ]* ]] && INTEG_CHAIN=1
+        fi
+        if (( ! INTEG_CHAIN )); then
+            INTEG_CHAIN_WHY="$conf already runs a hook script (script: $f). vzdump runs only one, so pbo's hook would replace it; $hint"; return 1
+        fi
+    fi
+    if ! _chain_hook_check "$f"; then
+        INTEG_CHAIN_WHY="$conf runs the hook script $f, which pbo will not chain: $CHK_WHY"; return 1
+    fi
+    INTEG_CHAIN_PATH="$f"
+    return 0
+}
+
+# _integ_chain_marker: the state file that records the foreign script: line
+# prepare moved into VZDUMP_CHAIN_HOOK (its path). disable restores that line
+# only when this file names the hook: a key the operator set by hand never
+# becomes a script: of vzdump.conf, which every PVE job on the node would run.
+_integ_chain_marker() { printf '%s/integrate.chained-hook' "${STATE_DIR%/}"; }
+
+# _integ_chain_set: VZDUMP_CHAIN_HOOK=<the foreign script> in the local config
+# (the key is local-only), through the config writer's front end (_cfg_change),
+# before pbo's hook line
+# replaces the script in vzdump.conf: a failure leaves vzdump.conf as it was
+_integ_chain_set() {
+    local f="$INTEG_CHAIN_PATH" cfg="${PBO_CONFIG_LOCAL:-${PBO_CONFIG:-/etc/pbo/config}}" rc=0
+    [[ -n "$f" && "${VZDUMP_CHAIN_HOOK:-}" != "$f" ]] || return 0
+    _cfg_write_ensure
+    INTEG_STEPS+=("config: VZDUMP_CHAIN_HOOK=$f in $cfg")
+    if [[ "${DRY_RUN:-0}" == 1 ]]; then log_info "[dry-run] would set VZDUMP_CHAIN_HOOK=$f in $cfg (the script: of ${VZDUMP_CONF:-/etc/vzdump.conf} goes into the chain)"; return 0; fi
+    _cfg_change --via integrate set VZDUMP_CHAIN_HOOK "$f" || rc=$?
+    (( rc == 0 )) || die "$rc" "integrate: cannot write VZDUMP_CHAIN_HOOK=$f to $cfg: $CFGC_ERR"
+    VZDUMP_CHAIN_HOOK="$f"
+    audit_log "integrate: VZDUMP_CHAIN_HOOK=$f (the hook script of ${VZDUMP_CONF:-/etc/vzdump.conf}, chained through pbo's hook)"
+    log_info "integrate: VZDUMP_CHAIN_HOOK=$f written to $cfg: pbo's hook runs it in every phase"
 }
 
 # _integ_prepare_steps: prepare's changes, in their order (the top of this
@@ -1117,12 +1161,25 @@ _integ_prepare_steps() {
         _integ_run install -d -m 0700 "$PVE_STAGING_DIR" || die "$EX_CANTCREAT" "integrate: cannot create $PVE_STAGING_DIR"
     fi
     _integ_done dirs
-    # 3. the hook line (--catalog-only: ours goes, a foreign one stays)
+    # 3. the hook line (--catalog-only: ours goes, a foreign one stays); a
+    # foreign one the operator agreed to chain goes into VZDUMP_CHAIN_HOOK
+    # first and its line is replaced by ours
     new="$(mktemp)"
     if (( co )); then _integ_conf_strip "$conf" > "$new"
-    else _integ_conf_with_hook "$conf" "$(_integ_hook_path)" > "$new"; fi
+    else
+        _integ_chain_set
+        if [[ -n "$INTEG_CHAIN_PATH" ]]; then
+            _integ_conf_drop_script "$conf" "$INTEG_CHAIN_PATH" > "$new.base"
+            _integ_conf_with_hook "$new.base" "$(_integ_hook_path)" > "$new"; rm -f "$new.base"
+        else _integ_conf_with_hook "$conf" "$(_integ_hook_path)" > "$new"; fi
+    fi
     if [[ -f "$conf" || -s "$new" ]]; then _integ_write_file "$conf" "$new"; fi
     rm -f "$new"
+    # what disable may put back: only a script: line prepare moved itself
+    if [[ -n "$INTEG_CHAIN_PATH" && "${DRY_RUN:-0}" != 1 ]]; then
+        printf '%s\n' "$INTEG_CHAIN_PATH" > "$(_integ_chain_marker)" \
+            || log_warn "integrate: cannot record the moved hook script in $(_integ_chain_marker): 'integrate disable' will not put its script: line back"
+    fi
     _integ_done hook
     # 4. the catalogue timer
     _integ_catalog_timer enable
@@ -1351,7 +1408,7 @@ _integ_confirm_text() {
     esac
 }
 
-# integrate prepare [both|integrated] [--catalog-only] [--yes]
+# integrate prepare [both|integrated] [--catalog-only] [--chain-hook] [--yes]
 integrate_prepare() {
     _integ_args prepare "$@"
     _integ_begin prepare
@@ -1410,7 +1467,7 @@ integrate_register() {
     _integ_result register "$INTEG_MODE"
 }
 
-# integrate enable <both|integrated> [--catalog-only] [--yes]: prepare, then
+# integrate enable <both|integrated> [--catalog-only] [--chain-hook] [--yes]: prepare, then
 # register, after one preflight and one question
 integrate_enable() {
     _integ_args enable "$@"
@@ -1495,13 +1552,41 @@ integrate_disable() {
         fi
     fi
 
-    # 5. our hook line(s) only
-    if [[ -f "$conf" ]]; then
-        local new; new="$(mktemp)"
-        _integ_conf_strip "$conf" > "$new"
-        _integ_write_file "$conf" "$new"
-        rm -f "$new"
+    # 5. our hook line(s) only. The script: line prepare moved into the chain
+    # (VZDUMP_CHAIN_HOOK, recorded in the marker) comes back when vzdump.conf
+    # is left without one, so PVE jobs keep running it (pbo's own runs reach
+    # it through --script, lib/backup.sh). Never a hook prepare did not move,
+    # and never one pbo's own checks refuse: it would run as root in every job.
+    local new marker mk='' restore=0 why=''
+    marker="$(_integ_chain_marker)"
+    [[ -f "$marker" ]] && mk="$(head -n 1 -- "$marker" 2>/dev/null)"
+    new="$(mktemp)"
+    _integ_conf_strip "$conf" > "$new"
+    if [[ -n "$mk" ]]; then
+        if [[ "${VZDUMP_CHAIN_HOOK:-}" != "$mk" ]]; then
+            why="prepare moved the hook script $mk into the chain, but VZDUMP_CHAIN_HOOK is now '${VZDUMP_CHAIN_HOOK:-}'"
+        elif grep -qE '^script:' "$new"; then
+            why="$conf already runs another hook script"
+        elif ! _chain_hook_check "$mk"; then
+            why="pbo refuses the hook $mk: $CHK_WHY"
+        else
+            restore=1
+        fi
+    elif [[ -n "${VZDUMP_CHAIN_HOOK:-}" ]]; then
+        why="VZDUMP_CHAIN_HOOK=$VZDUMP_CHAIN_HOOK was not moved there by 'pbo integrate prepare --chain-hook'"
     fi
+    if (( restore )); then
+        if [[ ! -s "$new" || -z "$(tail -c1 "$new")" ]]; then printf 'script: %s\n' "$mk" >> "$new"
+        else printf '\nscript: %s\n' "$mk" >> "$new"; fi
+        log_info "integrate disable: $conf runs the chained hook $mk again (script:), as before 'pbo integrate prepare --chain-hook'"
+    elif [[ -n "$why" ]]; then
+        INTEG_WARNINGS+=("$conf gets no script: line for the chained hook ($why): PVE jobs no longer run it; pbo's own backups still do")
+        log_warn "integrate disable: ${INTEG_WARNINGS[-1]}"
+    fi
+    # no vzdump.conf is created unless a line is put back
+    if [[ -f "$conf" ]] || (( restore )); then _integ_write_file "$conf" "$new"; fi
+    rm -f "$new"
+    [[ "${DRY_RUN:-0}" == 1 ]] || rm -f -- "$marker"
 
     # 6. the restore side: mount off, staging empty
     if _catalog_mount_active; then
@@ -1588,6 +1673,42 @@ _doctor_integ_unregistered() {
         "$id" "${PVE_STORAGE_CFG:-/etc/pve/storage.cfg}" "$mode" "$how"
 }
 
+# _doctor_chain_hook: doctor's lines for VZDUMP_CHAIN_HOOK (lib/backup.sh), in
+# any mode (it runs for pbo's own backups in standalone too); uses the
+# _di_bad/_di_warn of _doctor_integration_setup and its ok/bad/warn
+#   FAIL  the hook is refused (not a path, missing, not root's, writable by
+#         others, pbo's own): every backup it is chained into fails
+#   WARN  the integration is on but vzdump.conf does not run pbo's hook, so
+#         PVE jobs do not reach the chained hook through it
+#   OK    the hook, and which backups run it
+_doctor_chain_hook() {
+    local h="${VZDUMP_CHAIN_HOOK:-}" hj
+    [[ -n "$h" ]] || return 0
+    if ! _chain_hook_check "$h"; then
+        _di_bad "VZDUMP_CHAIN_HOOK refused: $CHK_WHY; every backup it is chained into fails until it is fixed (pbo's own backups$( [[ "$mode" == standalone ]] || printf ', and every PVE backup job on this node'))"
+        return 0
+    fi
+    if [[ "$mode" == standalone ]]; then
+        # pbo's own vzdump gets --script <pbo's hook>, which replaces the
+        # script: of vzdump.conf for those runs: a different hook there no
+        # longer runs for pbo's backups (it did before the key was set)
+        local f
+        f="$(jq -r '.foreign_script // empty' <<<"$(_integ_hook_json)")"
+        if [[ -n "$f" && "$f" != "$h" && "$(readlink -f -- "$f" 2>/dev/null)" != "$(readlink -f -- "$h" 2>/dev/null)" ]]; then
+            _di_warn "${VZDUMP_CONF:-/etc/vzdump.conf} runs the hook script $f, but pbo's own backups run VZDUMP_CHAIN_HOOK=$h instead (vzdump --script replaces it): set VZDUMP_CHAIN_HOOK to a hook that runs both"
+            return 0
+        fi
+        DI_LINES+=("$ok  chained vzdump hook $h: pbo's own backups run it (vzdump --script pbo's hook); PVE jobs run ${VZDUMP_CONF:-/etc/vzdump.conf}'s script: as before")
+        return 0
+    fi
+    hj="$(_integ_hook_json)"
+    if [[ "$(jq -r '.configured and .ours' <<<"$hj")" == true ]]; then
+        DI_LINES+=("$ok  chained vzdump hook $h: pbo's hook runs it in every phase of every backup on this node")
+    else
+        _di_warn "VZDUMP_CHAIN_HOOK=$h, but ${VZDUMP_CONF:-/etc/vzdump.conf} does not run pbo's hook: PVE jobs do not run it through pbo ('pbo integrate prepare $mode')"
+    fi
+}
+
 # _doctor_integration_setup <ok> <bad> <warn>: the setup half of doctor's
 # integration section (lib/ownership.sh _doctor_integration calls it). Appends to
 # DI_LINES / DI_PROBLEMS / DI_WARNS.
@@ -1624,6 +1745,7 @@ _doctor_integration_setup() {
         [[ -n "$sf" ]] || continue
         _di_warn "the readiness stamp $sf is for storage '${sf##*/pve-ready.}', this node's storage id is '$id' (PVE_STORAGE_ID): left from an earlier id, remove it: rm $sf"
     done < <(_integ_stale_stamps "$id")
+    _doctor_chain_hook
     if [[ "$mode" == standalone ]]; then
         # the pbo storages that serve this node (no `nodes`, or a list with
         # it): storage.cfg is the cluster's, another node's entry says nothing
@@ -1704,7 +1826,7 @@ _doctor_integration_setup() {
         if [[ "$(jq -r .configured <<<"$hj")" != true ]]; then
             _di_bad "no hook in ${VZDUMP_CONF:-/etc/vzdump.conf}: PVE jobs to '$id' are never ingested ('pbo integrate enable $mode')"
         elif [[ "$(jq -r .ours <<<"$hj")" != true ]]; then
-            _di_bad "${VZDUMP_CONF:-/etc/vzdump.conf} runs a foreign hook (script: $(jq -r .path <<<"$hj")): PVE jobs to '$id' are never ingested"
+            _di_bad "${VZDUMP_CONF:-/etc/vzdump.conf} runs a foreign hook (script: $(jq -r .path <<<"$hj")): PVE jobs to '$id' are never ingested; 'pbo integrate prepare $mode --chain-hook' moves it into VZDUMP_CHAIN_HOOK and puts pbo's hook line in its place"
         elif [[ "$(jq -r .executable <<<"$hj")" != true ]]; then
             _di_bad "the hook $(jq -r .path <<<"$hj") is missing or not executable: every vzdump on this node fails"
         else
@@ -1713,7 +1835,7 @@ _doctor_integration_setup() {
         [[ "$path" == "${PVE_SPOOL_DIR%/}" ]] || _di_bad "storage '$id' has path $path, PVE_SPOOL_DIR is ${PVE_SPOOL_DIR%/}: ingest refuses its archives ('pbo integrate enable $mode' converges it)"
     fi
     if [[ -n "$path" || "$(jq -r .files <<<"$spj")" != 0 ]]; then
-        [[ "$(jq -r .same_fs_as_cache <<<"$spj")" == true ]] || _di_bad "the spool ${PVE_SPOOL_DIR%/} is not on CACHE_DIR's filesystem: ingest cannot rename archives into the cache"
+        [[ "$(jq -r .same_fs_as_cache <<<"$spj")" == true ]] || _di_bad "the spool ${PVE_SPOOL_DIR%/} is not on CACHE_DIR's filesystem (or reaches it through another mount): ingest cannot rename archives into the cache (another disk: it refuses them; another mount: it copies each one)"
         local age n maxage; n="$(jq -r .files <<<"$spj")"; age="$(jq -r '.oldest_age // 0' <<<"$spj")"
         _cfg_int_r PVE_SPOOL_MAX_AGE; maxage="$_CI_R"
         if (( n > 0 && age > maxage )); then
@@ -1722,18 +1844,7 @@ _doctor_integration_setup() {
             _di_warn "$n archive(s) waiting in the spool (ingest --pending takes them)"
         fi
     fi
-    # ingested snapshots whose offsite copy failed (recorded for ingest --pending)
-    local nc oldc smax
-    nc="$(_ingest_copy_list | wc -l)"
-    _cfg_int_r PVE_SPOOL_MAX_AGE; smax="$_CI_R"
-    if (( nc > 0 )); then
-        oldc="$(find "$(_ingest_copy_dir)" -maxdepth 1 -type f -name '*_*' -mmin +$(( smax / 60 )) 2>/dev/null | wc -l)"
-        if (( oldc > 0 )); then
-            _di_bad "$nc ingested snapshot(s) are in the cache repo but not offsite, $oldc for more than $(( smax / 3600 ))h: run 'pbo ingest --pending' (records in $(_ingest_copy_dir))"
-        else
-            _di_warn "$nc ingested snapshot(s) wait for their offsite copy (ingest --pending takes them)"
-        fi
-    fi
+    # snapshots whose offsite copy failed: in every mode (rdo_doctor, _doctor_copies)
 
     # the catalogue
     local cj; cj="$(_integ_catalog_json)"
@@ -1787,6 +1898,6 @@ rdo_integrate() {
         register) integrate_register "$@" ;;
         enable)  integrate_enable "$@" ;;
         disable) integrate_disable "$@" ;;
-        *) die "$EX_USAGE" "integrate status | prepare [both|integrated] [--catalog-only] [--yes] | register [--gui] [--yes] | enable <both|integrated> [--catalog-only] [--yes] | disable [--yes]" ;;
+        *) die "$EX_USAGE" "integrate status | prepare [both|integrated] [--catalog-only] [--chain-hook] [--yes] | register [--gui] [--yes] | enable <both|integrated> [--catalog-only] [--chain-hook] [--yes] | disable [--yes]" ;;
     esac
 }

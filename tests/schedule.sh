@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export PBO_TESTING=1   # the test hooks count (lib/config_schema.sh CS_TEST_HOOKS)
 export PBO_NO_NOTIFY=1   # tests must never reach a real ntfy server
 # tests/schedule.sh: step 9 (run-schedule + status), fake backup binary.
 set -uo pipefail

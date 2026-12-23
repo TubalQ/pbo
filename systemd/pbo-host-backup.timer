@@ -1,0 +1,18 @@
+[Unit]
+Description=Daily pbo backup of this host's configuration
+Documentation=man:pbo(8) https://github.com/TubalQ/pbo
+
+[Timer]
+# The defaults of SCHEDULE_HOST_BACKUP (OnCalendar=) and
+# SCHEDULE_HOST_BACKUP_DELAY (RandomizedDelaySec=) in lib/config_schema.sh;
+# tests check they agree. `pbo config set SCHEDULE_HOST_BACKUP ...` changes it
+# with a drop-in (pbo-host-backup.timer.d/schedule.conf): an edit here is
+# undone by a reinstall. Daily 04:30, before the nightly guest backup (it
+# queues on the same lock when one runs). Enabled only by `pbo init` or
+# `pbo timers enable host-backup`, never by an installation.
+OnCalendar=*-*-* 04:30:00
+Persistent=true
+RandomizedDelaySec=15m
+
+[Install]
+WantedBy=timers.target

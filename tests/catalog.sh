@@ -19,7 +19,7 @@ ROOT="$PWD"; BIN=./pbo
 pass=0; fail=0
 ok()  { printf '  \033[32mPASS\033[0m %s\n' "$1"; pass=$((pass+1)); }
 bad() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; fail=$((fail+1)); }
-command -v restic >/dev/null 2>&1 || { echo "restic not installed, skipping catalog tests"; exit 0; }
+command -v restic >/dev/null 2>&1 || { echo "restic not installed, skipping catalog tests"; exit 77; }
 
 printf 'pbo: catalogue tests\n'
 RUN="$ROOT/run/catalog"; rm -rf "$RUN"
@@ -309,8 +309,8 @@ jq -e '.mount_stopped == false' >/dev/null 2>&1 <<<"$out" && [[ -e "$MOCK_SYSTEM
     && ok "release: no staged symlink, but a process reads through the mount: pbo-mount keeps running" || bad "busy mount stopped: $out"
 $BIN catalog release --bogus >/dev/null 2>&1; [[ $? == 64 ]] && ok "unknown release flag → EX_USAGE" || bad "release flag"
 grep -nE '^ExecStart=' systemd/pbo-catalog.service > "$RUN/unit.exec"
-[[ "$(sed -n 1p "$RUN/unit.exec")" == *'ExecStart=-/usr/local/lib/pbo/pbo catalog release' && "$(sed -n 2p "$RUN/unit.exec")" == *'ExecStart=/usr/local/lib/pbo/pbo catalog refresh' ]] \
-    && ok "pbo-catalog.service runs 'catalog release' (failure ignored), then 'catalog refresh'" || bad "unit: $(cat "$RUN/unit.exec")"
+[[ "$(sed -n 1p "$RUN/unit.exec")" == *'ExecStart=-/usr/local/lib/pbo/pbo catalog release' && "$(sed -n 2p "$RUN/unit.exec")" == *'ExecStart=/usr/local/lib/pbo/pbo catalog refresh --alert-stale' ]] \
+    && ok "pbo-catalog.service runs 'catalog release' (failure ignored), then 'catalog refresh --alert-stale'" || bad "unit: $(cat "$RUN/unit.exec")"
 
 # --- prune and verify stop an active mount first (integration on); never under a reader ---
 mkcfg "$RUN/config-both" "PBO_INTEGRATION=both"

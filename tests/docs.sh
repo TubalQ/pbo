@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export PBO_TESTING=1   # the test hooks count (lib/config_schema.sh CS_TEST_HOOKS)
 export PBO_NO_NOTIFY=1   # tests must never reach a real ntfy server
 # tests/docs.sh: the documentation against the code.
 #  - every schema key (lib/config_schema.sh) but the internal and deprecated
@@ -45,8 +46,8 @@ ROOT="$PWD"
 pass=0; fail=0
 ok()   { printf '  \033[32mPASS\033[0m %s\n' "$1"; pass=$((pass+1)); }
 bad()  { printf '  \033[31mFAIL\033[0m %s\n' "$1"; fail=$((fail+1)); }
-command -v jq >/dev/null 2>&1 || { echo "jq not installed, skipping docs tests"; exit 0; }
-command -v perl >/dev/null 2>&1 || { echo "perl not installed, skipping docs tests"; exit 0; }
+command -v jq >/dev/null 2>&1 || { echo "jq not installed, skipping docs tests"; exit 77; }
+command -v perl >/dev/null 2>&1 || { echo "perl not installed, skipping docs tests"; exit 77; }
 
 printf 'pbo: docs against the code\n'
 RUN="$ROOT/run-docs"; rm -rf "$RUN"
@@ -209,10 +210,8 @@ job start\t*\tthe words after the command are that command\'s (its own form is c
 policy get\t\ttakes the vmid alone
 version\t\ttakes no arguments
 usage\t\ttakes no arguments
-fetch\t\ttakes the vmid and timestamp alone
 unlock\t\ttakes no arguments
 rotate-key\t\ttakes the file alone
-backup-host\t\ttakes no arguments
 help\t\ttakes no arguments'
 # subcommand groups: their prefix is the first two words
 groups=" config job policy timers catalog integrate key "
@@ -428,6 +427,16 @@ readme_src="$(awk '/^cat > \/etc\/apt\/sources.list.d\/pbo.sources <<.EOF.$/ { s
 deb_src="$(awk '/^cat > "\$KROOT\/etc\/apt\/sources.list.d\/pbo.sources" <<.SRC.$/ { s = 1; next } s && /^SRC$/ { exit } s' packaging/build-deb.sh)"
 [[ -n "$readme_src" && "$readme_src" == "$deb_src" ]] && ok "README's apt source is pbo-archive-keyring's pbo.sources, line for line" \
     || bad "README's pbo.sources differs from the one build-deb.sh packages: $(diff <(printf '%s\n' "$readme_src") <(printf '%s\n' "$deb_src") | tr '\n' ' ')"
+
+# pbo no longer pulls in zstd, but the vzdump mock compresses with it: the
+# README's Contributing section and tests/all.sh's early check name it, so a
+# contributor without it is told before tests/features.sh fails
+miss=''
+if grep -q -- '--zstd' tests/mocks/vzdump; then
+    sed -n '/^## Contributing/,/^## /p' README.md | tr '\n' ' ' | grep -q 'The suites need bash 5, jq, restic, shellcheck and zstd' || miss+="README "
+    grep -q 'command -v zstd' tests/all.sh || miss+="tests/all.sh "
+fi
+[[ -z "$miss" ]] && ok "the test dependency on zstd (the vzdump mock) is documented and checked up front" || bad "zstd test dependency not named in: $miss"
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 (( fail == 0 ))

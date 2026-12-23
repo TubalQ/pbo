@@ -20,7 +20,7 @@ ROOT="$PWD"; BIN=./pbo
 pass=0; fail=0
 ok()  { printf '  \033[32mPASS\033[0m %s\n' "$1"; pass=$((pass+1)); }
 bad() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; fail=$((fail+1)); }
-command -v restic >/dev/null 2>&1 || { echo "restic not installed, skipping"; exit 0; }
+command -v restic >/dev/null 2>&1 || { echo "restic not installed, skipping"; exit 77; }
 
 printf 'pbo: regression tests (0.4.0 audit fixes)\n'
 RUN="$ROOT/run-regressions"; rm -rf "$RUN"; mkdir -p "$RUN"/{cache,state,log,lock,conf,bin}
@@ -106,7 +106,7 @@ printf '%s\n' "$*" > "$MOCK_CURL_ARGS"; cat > "$MOCK_CURL_STDIN"
 C
 chmod 755 "$RUN/bin/curl"
 MOCK_CURL_ARGS="$RUN/curl.args" MOCK_CURL_STDIN="$RUN/curl.stdin" NTFY_URL=https://n.invalid NTFY_TOPIC=t NTFY_TOKEN=tk_secret_123 NOTIFY_PVE=false \
-    bash -c 'unset PBO_NO_NOTIFY; source lib/common.sh; source lib/notify.sh; notify_failure "x"' 2>/dev/null
+    bash -c 'unset PBO_NO_NOTIFY; source lib/common.sh; source lib/notify.sh; notify_failure "x"' 2>/dev/null </dev/null   # no terminal: it alerts
 ! grep -q tk_secret_123 "$RUN/curl.args" && grep -q tk_secret_123 "$RUN/curl.stdin" && ok "ntfy token passed on stdin, not on the command line" || bad "ntfy token: args=$(cat "$RUN/curl.args" 2>/dev/null)"
 rm -f "$RUN/bin/curl"
 
@@ -187,6 +187,12 @@ ts="$($BIN --json list 8002 2>/dev/null | jq -r '[.archives[].ts] | sort | last'
 out="$($BIN --json restore 8002 "$ts" --to 9401 --yes --restricted 2>/dev/null)"; rc=$?
 [[ $rc == 64 && ! -e "$MOCK_CONF_DIR/9401.conf" ]] && jq -e '.error | test("privileged")' >/dev/null 2>&1 <<<"$out" \
     && ok "restore --restricted refuses a privileged container (needs Sys.Modify)" || bad "restricted privileged: rc=$rc $out"
+# the flags a wrapper uses (ADR 0008 keeps them) are in pbo help, so in the
+# manual page and the completion; no comment names the removed web helper
+h="$($BIN help 2>&1)"
+grep -qE '^  restore <vmid> <ts> .*\[--isolate\] \[--restricted\]' <<<"$h" && grep -qE '^  test-restore <vmid> .*\[--restricted\]' <<<"$h" \
+    && grep -q -- '--restricted refuses a privileged container' <<<"$h" && ! grep -qi 'web helper' pbo lib/*.sh \
+    && ok "help: restore --isolate/--restricted and test-restore --restricted are described" || bad "restore flags undocumented: $(grep -E '^  (test-)?restore ' <<<"$h")"
 
 # --- a privileged CT as Proxmox writes it: no "unprivileged:" line at all ---
 printf 'arch: amd64\nhostname: priv2\nrootfs: teststore:8004/vm-8004-disk-0.raw,size=1G\n' > "$MOCK_CONF_DIR/8004.conf"
@@ -216,7 +222,7 @@ $BIN restore 8002 "$ts" --to 9403 --yes >/dev/null 2>&1; rc=$?; mv -f "$RUN/pves
 # (0.5 wrote A=p&q|r unquoted: bash runs that as commands; the file list is
 # this run's, the cluster-shared entry a file that does not exist)
 env -u PBO_CONFIG LOCAL="$RUN/new/config" CACHE_DIR="$RUN/cache" LOG_DIR="$RUN/log" STATE_DIR="$RUN/state" LOCK_DIR="$RUN/lock" bash -c 'SELF_DIR="$PWD"
-    source lib/common.sh; source lib/config_parse.sh; source lib/menu.sh 2>/dev/null
+    source lib/common.sh; source lib/config_parse.sh; source lib/menu.sh 2>/dev/null; source lib/config.sh
     _cfg_config_files() { _CFG_FPATH=("$LOCAL.absent-shared" "$LOCAL"); _CFG_FORIGIN=(shared local); }
     load_config; _cfg_set PRUNE_OWNER "x&y|z" && _cfg_set PRUNE_OWNER "p&q|r"' >/dev/null 2>&1
 [[ "$(stat -c '%a' "$RUN/new/config" 2>/dev/null)" == 600 ]] && grep -qx 'PRUNE_OWNER="p&q|r"' "$RUN/new/config" \

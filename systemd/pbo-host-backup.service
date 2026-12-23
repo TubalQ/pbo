@@ -1,0 +1,18 @@
+[Unit]
+Description=pbo: backup of this host's configuration (backup-host)
+Documentation=man:pbo(8) https://github.com/TubalQ/pbo
+After=network-online.target pve-cluster.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# /etc/pve, the network configuration, /etc/pbo and the rest of
+# HOST_BACKUP_PATHS, plus the rebuild metadata, as a snapshot tagged
+# vmid=host-<node> (the DR key and private keys are never in it). --queue
+# waits for a running backup (GLOBAL_LOCK_TIMEOUT) instead of failing.
+# A failure alerts like any pbo command; doctor warns when the newest host
+# snapshot is older than HOST_BACKUP_MAX_AGE while this timer is enabled.
+ExecStart=/usr/local/lib/pbo/pbo backup-host --queue
+TimeoutStartSec=6h
+Nice=10
+IOSchedulingClass=idle

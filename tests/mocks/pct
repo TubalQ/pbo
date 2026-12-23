@@ -2,6 +2,8 @@
 # mock pct: config/restore/set/start/exec/stop/destroy. Logs to $MOCK_LOG.
 # restore writes $MOCK_CONF_DIR/<id>.conf (from $MOCK_RESTORE_CONF if set, like the
 # config PVE takes from the archive), set edits it, destroy removes it.
+# status prints "status: <state>" from $MOCK_STATUS_DIR/<id> (running,
+# stopped) when that file exists, else nothing (no known state).
 [ -n "${MOCK_LOG:-}" ] && echo "pct $*" >> "$MOCK_LOG"
 case "${1:-}" in
   config)  f="$MOCK_CONF_DIR/${2}.conf"; [ -f "$f" ] && cat "$f" || exit 1 ;;
@@ -21,8 +23,23 @@ case "${1:-}" in
            done ;;
   unlock)  [ "${MOCK_UNLOCK_OK:-1}" = 1 ] || exit 1; sed -i '/^lock:/d' "$MOCK_CONF_DIR/${2}.conf"; exit 0 ;;
   start)   [ "${MOCK_START_OK:-1}" = 1 ] && exit 0 || exit 1 ;;
-  exec)    [ "${MOCK_EXEC_OK:-1}" = 1 ] && exit 0 || exit 1 ;;
+  exec)    [ "${MOCK_EXEC_OK:-1}" = 1 ] || exit 1
+           # a command in the guest (the restore test's checks, TR_CHECK):
+           #   cat /proc/net/tcp...      prints $MOCK_GUEST_TCP (a file) when set
+           #   systemctl is-active ...   0 for a unit named in $MOCK_GUEST_UNITS
+           #   any other program         0 when named in $MOCK_GUEST_EXEC_OK; one
+           #                             named in $MOCK_GUEST_EXEC_HANG never ends
+           # `true` (the respond check) and no command at all: 0
+           shift 2; [ "${1:-}" = -- ] && shift
+           case "${1:-true}" in
+             true) exit 0 ;;
+             cat) [ -n "${MOCK_GUEST_TCP:-}" ] && cat "$MOCK_GUEST_TCP"; exit 0 ;;
+             systemctl) for u in ${MOCK_GUEST_UNITS:-}; do [ "$u" = "$4" ] && exit 0; done; exit 3 ;;
+             *) for p in ${MOCK_GUEST_EXEC_HANG:-}; do [ "$p" = "$1" ] && sleep 300; done
+                for p in ${MOCK_GUEST_EXEC_OK:-}; do [ "$p" = "$1" ] && exit 0; done; exit 1 ;;
+           esac ;;
   stop)    exit 0 ;;
+  status)  f="${MOCK_STATUS_DIR:-/nonexistent}/${2:-}"; [ -f "$f" ] && echo "status: $(cat "$f")"; exit 0 ;;
   destroy) [ "${MOCK_DESTROY_FAIL:-0}" = 1 ] && exit 1
            [ "${2:-}" -ge 9000 ] 2>/dev/null && [ "${2:-}" -le 9399 ] && rm -f "$MOCK_CONF_DIR/${2}.conf"; exit 0 ;;
   *) exit 0 ;;

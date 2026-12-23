@@ -1,13 +1,19 @@
 [Unit]
 Description=pbo: scheduled integrity check (rotating deep read)
 Documentation=man:pbo(8) https://github.com/TubalQ/pbo
-After=network-online.target
+# pve-cluster: the config can live in /etc/pve/pbo/config (pmxcfs), which pbo
+# skips when it is not mounted yet: after a long power-off Persistent= starts
+# this right after boot, and without the ordering it would run on the local
+# config alone (no offsite repo from the shared file, say)
+After=network-online.target pve-cluster.service
 Wants=network-online.target
 
 [Service]
 Type=oneshot
 # Reads the next 1/VERIFY_ROTATE of the data in each repo tier; over
-# VERIFY_ROTATE runs every pack has been read and checked once.
+# VERIFY_ROTATE runs every pack has been read and checked once. Then the dead
+# man's switch: a guest of this node with no backup newer than DOCTOR_MAX_AGE
+# alerts (a timer that stopped, a node that was off, a PVE job disabled).
 ExecStart=/usr/local/lib/pbo/pbo verify --scheduled
 TimeoutStartSec=infinity
 Nice=10

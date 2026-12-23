@@ -13,7 +13,6 @@ LOCK_DIR=./run/lock
 BACKUP_ORDER=9001,9002,9003
 GLOBAL_LOCK_TIMEOUT=5
 NTFY_URL=
-NTFY_ON_SUCCESS=false
 
 # restic engine: an isolated local repo under ./run so nothing hits a real host.
 LOCAL_REPO=true

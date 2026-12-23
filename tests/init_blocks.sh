@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export PBO_TESTING=1   # the test hooks count (lib/config_schema.sh CS_TEST_HOOKS)
 export PBO_NO_NOTIFY=1   # tests must never reach a real ntfy server
 # tests/init_blocks.sh: the pieces `pbo init` (0.7) is built from.
 #  - CACHE_DIR is no longer made on every start (ensure_dirs): a command that
@@ -43,7 +44,7 @@ pass=0; fail=0
 ok()   { printf '  \033[32mPASS\033[0m %s\n' "$1"; pass=$((pass+1)); }
 bad()  { printf '  \033[31mFAIL\033[0m %s\n' "$1"; fail=$((fail+1)); }
 skip() { printf '  SKIP %s\n' "$1"; }
-command -v jq >/dev/null 2>&1 || { echo "jq not installed, skipping init blocks tests"; exit 0; }
+command -v jq >/dev/null 2>&1 || { echo "jq not installed, skipping init blocks tests"; exit 77; }
 
 printf 'pbo: init building blocks tests\n'
 RUN="$ROOT/run-init-blocks"; rm -rf "$RUN"
@@ -390,6 +391,34 @@ out="$(pienv env TEST_GUARD_SHARED="$PI/shared.config" "$BIN" _post-install --qu
 [[ $rc == 0 && "$(tail -1 "$PI/units/pbo-prune.timer.d/schedule.conf" 2>/dev/null)" == 'OnCalendar=Sat *-*-* 03:00:00' ]] \
     && grep -qx "Not configured on this node (the cluster-shared config $PI/shared.config exists). Timers: none active (pbo init enables them)." <<<"$out" \
     && ok "only the cluster-shared config: timers apply writes its schedule's drop-in; the node is not configured ('Next: pbo init')" || bad "post-install shared: rc=$rc $out $(cat "$RUN/err")"
+# the package's logrotate file (layout deb): written from the template the
+# .deb ships when there is none, never over an existing one (no conffile any
+# more: dpkg would stop an upgrade at its prompt once a janitor's doctor --fix
+# changed it); the source layout and --dry-run write nothing
+pireset
+lrt="$PI/share/logrotate" lrc="$PI/logrotate.d/pbo"; mkdir -p "$PI/share"; cp etc/logrotate.d/pbo "$lrt"
+PIL() { out="$(pienv env PBO_TEST_LOGROTATE_CONF="$lrc" PBO_TEST_LOGROTATE_TEMPLATE="$lrt" "$BIN" "$@" 2>"$RUN/err")"; rc=$?; }
+PIL _post-install --layout source
+[[ $rc == 0 && ! -e "$lrc" ]] && ok "logrotate: the source layout does not write the file (install.sh writes its own)" || bad "post-install source logrotate: rc=$rc $(ls -la "$PI/logrotate.d" 2>&1)"
+PIL --dry-run _post-install --layout deb
+[[ $rc == 0 && ! -e "$lrc" ]] && grep -A1 '^==> Logrotate$' <<<"$out" | grep -qx "    $lrc: would be written from $lrt" \
+    && ok "logrotate: --dry-run says it would write the file, and writes nothing" || bad "post-install dry logrotate: rc=$rc $out"
+PIL _post-install --layout deb
+[[ $rc == 0 ]] && cmp -s "$lrc" etc/logrotate.d/pbo && [[ "$(stat -c %a "$lrc")" == 644 && -z "$(find "$PI/logrotate.d" -name '.pbo-logrotate.*')" ]] \
+    && grep -A1 '^==> Logrotate$' <<<"$out" | grep -qx "    $lrc: written from $lrt" \
+    && ok "logrotate: the deb layout writes the template when there is no file (0644, no temporary file left), and says so" || bad "post-install deb logrotate: rc=$rc $out $(cat "$RUN/err")"
+printf '# the admin was here\n' >> "$lrc"; cp "$lrc" "$PI/lr-before"; printf '# a newer template\n' >> "$lrt"
+PIL _post-install --layout deb
+[[ $rc == 0 ]] && cmp -s "$lrc" "$PI/lr-before" && ! grep -q '^==> Logrotate$' <<<"$out" \
+    && ok "logrotate: an existing file is never replaced (an admin's edit survives an upgrade that ships a new template)" || bad "post-install logrotate kept: $(diff "$PI/lr-before" "$lrc")"
+rm -f "$lrc"; PIL --json _post-install --layout deb --quiet
+[[ $rc == 0 ]] && cmp -s "$lrc" "$lrt" && jq -e '[.steps[].step] == ["config check","permissions","timers apply","templates"]' >/dev/null 2>&1 <<<"$out" \
+    && ok "logrotate: written with --json too, and the JSON steps stay the same" || bad "post-install json logrotate: $out"
+rm -f "$lrc" "$lrt"; PIL _post-install --layout deb --quiet
+[[ $rc == 0 && ! -e "$lrc" ]] && grep -q "could not write $lrc from $lrt (no-template)" "$RUN/err" \
+    && ok "logrotate: no template: said on stderr, nothing written, exit 0" || bad "post-install no template: rc=$rc $(cat "$RUN/err")"
+out="$(pienv "$BIN" _post-install --layout deb 2>&1)"
+! grep -q '^==> Logrotate$' <<<"$out" && ok "logrotate: under the test suite without PBO_TEST_LOGROTATE_CONF nothing is written (the machine's file is never touched)" || bad "post-install logrotate hook: $out"
 # install.sh runs it, with the layout source, and never fails on it
 printf '#!/usr/bin/env bash\nprintf "%%s|%%s\\n" "$*" "${PBO_SYSTEMD_DIR:-}" >> "%s"\nexit "${STUB_RC:-0}"\n' "$RUN/stub.calls" > "$RUN/bin/pbo-stub"; chmod 755 "$RUN/bin/pbo-stub"
 SI() { PBO_INSTALL_TEST=1 PBO_INSTALL_CFGDIR="$RUN/inst" PBO_INSTALL_UNITDIR="$RUN/inst/units" PBO_INSTALL_PBO="$RUN/bin/pbo-stub" bash -c 'set -Eeuo pipefail; source ./install.sh; inst_post_install; echo "end rc=$?"' 2>&1; }

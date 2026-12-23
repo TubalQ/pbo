@@ -90,10 +90,11 @@ flock -u "$V"; exec {V}>&-
 
 # --- fetch/restore do NOT take the global lock (they run during an ongoing backup) ---
 exec {H}>"$GLOBAL_LOCK"; flock -n "$H"
-# fetch does not take the global lock → it runs past the lock and fails on archive
-# lookup (the dev mock remote has no archive) with EX_DATAERR, not EX_TEMPFAIL(lock).
+# fetch does not take the global lock → it runs past the lock and fails on the
+# snapshot lookup (this suite has no repo: EX_UNAVAILABLE, the repo does not
+# open), not with EX_TEMPFAIL (lock).
 $BIN fetch 9005 2026_01_04-00_00_00 >/dev/null 2>&1; got=$?
-[[ "$got" == 65 ]] && ok "fetch ignores the global lock (runs on, fails on lookup)" || bad "fetch global lock ($got)"
+[[ "$got" == 69 ]] && ok "fetch ignores the global lock (runs on, fails on the repo lookup)" || bad "fetch global lock ($got)"
 flock -u "$H"; exec {H}>&-
 
 # --- schedule lock: prune and run-schedule never overlap ---

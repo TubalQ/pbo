@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # lib/notify.sh: notifications. Replaces the stubs in common.sh (defined later →
 # wins). What is sent follows NOTIFY_LEVEL (fail | warn | all; the old
-# NTFY_ON_SUCCESS=true still means all).
+# NTFY_ON_SUCCESS=true still means all: _notify_level_of).
 #
 # Two backends:
 #  - ntfy: NTFY_URL/NTFY_TOKEN/NTFY_TOPIC from config, falling back to
@@ -12,7 +12,9 @@
 #    installed into /etc/pve/notification-templates/default/.
 # NOTIFY_PVE=auto (default) uses Proxmox's system when no ntfy is configured, so an
 # existing ntfy setup keeps working unchanged. true = both, false = ntfy only.
-# PBO_NO_NOTIFY=1 silences everything (tests/CI).
+# PBO_NO_NOTIFY=1 silences everything (tests/CI). A usage error, and a command
+# run on a terminal, send nothing (_notify_attended, lib/common.sh
+# _alert_error); run-schedule sends one alert per run (_notify_flush).
 
 PVE_TEMPLATE_DIR="${PBO_PVE_TEMPLATE_DIR:-/etc/pve/notification-templates/default}"
 
@@ -312,26 +314,99 @@ _notify() {
 }
 
 # NOTIFY_LEVEL: fail = failures only (default), warn = + warnings,
-# all = + successes. The older NTFY_ON_SUCCESS=true still means "all" when
-# NOTIFY_LEVEL is not set. An unknown value falls back to "fail" (doctor warns).
-_notify_level() {
-    case "${NOTIFY_LEVEL:-}" in
-        fail|warn|all) printf '%s' "$NOTIFY_LEVEL" ;;
-        "") [[ "${NTFY_ON_SUCCESS:-false}" == "true" ]] && printf all || printf fail ;;
+# all = + successes. An unknown value falls back to "fail" (doctor warns).
+_notify_level() { _notify_level_of "${NOTIFY_LEVEL:-}" "${NTFY_ON_SUCCESS:-false}"; }
+
+# _notify_level_of NOTIFY_LEVEL NTFY_ON_SUCCESS: the level those two values
+# mean. The one place that knows the deprecated NTFY_ON_SUCCESS (pbo 0.5):
+# true means "all" while NOTIFY_LEVEL is empty, and NOTIFY_LEVEL wins once it
+# is set. The alerts, the guide (lib/init_steps.sh) and `pbo config migrate`
+# (lib/config.sh), which must keep the level a node uses, all ask here.
+_notify_level_of() {
+    case "$1" in
+        fail|warn|all) printf '%s' "$1" ;;
+        "") [[ "$2" == true ]] && printf all || printf fail ;;
         *) printf fail ;;
     esac
 }
-notify_failure() { _notify high    error "pbo: FAILURE" "$1"; }
+
+# _notify_attended: a person runs this pbo and reads its output as it runs: an
+# interactive command (menu, init, setup), or any command whose stdin is a
+# terminal (its output may go to a pipe or a file: `pbo ... | tee`). A
+# failure they see there needs no alert, and one would reach everyone else on
+# the alert channel. A timer, a job (`pbo job start`: a systemd unit or a
+# session of its own, stdin /dev/null), a PVE backup job's hook, cron and a
+# script started without a terminal alert as before.
+_notify_attended() {
+    case "${PBO_COMMAND:-}" in menu|init|setup) return 0 ;; esac
+    [[ -t 0 ]]
+}
+
+# One alert per run (PBO_ALERT_ONCE, set by run-schedule): every notify_*
+# call and the first error line (lib/common.sh _alert_error) are held, and
+# _notify_flush sends one alert when the command ends (pbo's exit handler),
+# the most severe: the run's own failure summary, else the first error, else
+# a failed exit, else a warning, else the success summary (NOTIFY_LEVEL still
+# decides whether the last two go out). Its backups run as children that send
+# nothing (PBO_NO_NOTIFY); their reasons travel in its summary.
+_NH_FAIL='' _NH_WARN='' _NH_OK=''
+_notify_flush() {
+    local rc="${1:-0}" err="${PBO_ALERT_FIRST_ERROR:-}" msg
+    [[ "${PBO_ALERT_ONCE:-0}" == 1 ]] || return 0
+    PBO_ALERT_ONCE=0
+    if [[ -n "$_NH_FAIL" ]]; then
+        msg="$_NH_FAIL"; [[ -z "$err" || "$msg" == *"$err"* ]] || msg+=" First error: $err"
+        notify_failure "$msg"
+    elif [[ -n "$err" || "$rc" != 0 ]]; then
+        notify_failure "${PBO_COMMAND:-pbo}: ${_NH_OK:+$_NH_OK, but }${err:-stopped with exit $rc (see the log)}"
+    elif [[ -n "$_NH_WARN" ]]; then
+        notify_warning "$_NH_WARN"
+    elif [[ -n "$_NH_OK" ]]; then
+        notify_success "$_NH_OK"
+    fi
+    return 0
+}
+
+notify_failure() {
+    if [[ "${PBO_ALERT_ONCE:-0}" == 1 ]]; then [[ -n "$_NH_FAIL" ]] || _NH_FAIL="$1"; return 0; fi
+    _notify_attended && return 0
+    _notify high error "pbo: FAILURE" "$1"
+}
 notify_warning() {
+    if [[ "${PBO_ALERT_ONCE:-0}" == 1 ]]; then [[ -n "$_NH_WARN" ]] || _NH_WARN="$1"; return 0; fi
     [[ "$(_notify_level)" == warn || "$(_notify_level)" == all ]] || return 0
+    _notify_attended && return 0
     _notify default warning "pbo: warning" "$1"
 }
 notify_success() {
+    if [[ "${PBO_ALERT_ONCE:-0}" == 1 ]]; then _NH_OK="$1"; return 0; fi
     [[ "$(_notify_level)" == all ]] || return 0
+    _notify_attended && return 0
     _notify default info "pbo: OK" "$1"
 }
 
+# _heartbeat_ping <what>: after a successful run-schedule, an HTTP GET of
+# HEARTBEAT_URL (empty: none), the check-in of a dead man's switch outside
+# this host (healthchecks.io, Uptime Kuma's push monitor and the like): a
+# timer that stopped, a node that is down or a run that hangs sends no ping,
+# and the monitor reports the missing check-in, which no alert from this
+# host can do. The URL is a secret (it lets anyone check in): it reaches curl
+# on stdin (-K -), never its command line or a log line. A failed ping is a
+# warning: the monitor reports it as a missed run. Off under PBO_NO_NOTIFY
+# and in a dry run.
+_heartbeat_ping() {
+    [[ -n "${HEARTBEAT_URL:-}" && "${PBO_NO_NOTIFY:-0}" != 1 && "${DRY_RUN:-0}" != 1 ]] || return 0
+    local u="${HEARTBEAT_URL//\\/\\\\}"; u="${u//\"/\\\"}"
+    if printf 'url = "%s"\n' "$u" | curl -fsS -m 10 --retry 2 -o /dev/null -K - >/dev/null 2>&1; then
+        log_info "$1: heartbeat sent (HEARTBEAT_URL)"
+    else
+        log_warn "$1: the heartbeat to HEARTBEAT_URL failed: the monitor will report a missed run"
+    fi
+    return 0
+}
+
 # notify-test: send one warning through every active backend, report which.
+# It calls _notify itself: a person runs it on a terminal to see the alert.
 rdo_notify_test() {
     local used=()
     _ntfy_configured && used+=("ntfy")

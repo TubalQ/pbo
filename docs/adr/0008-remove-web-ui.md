@@ -48,3 +48,21 @@ scripts can use them too.
 - No Go in the build; CI checks that no `pbo-web` package is built.
 - ADR 0006 named pbo-web as the isolated restore path; that is `pbo restore` now
   (ADR 0006 amendment 20, ADR 0007 amendment).
+
+## Amendment: what the CLI kept, described
+
+- **`restore --isolate/--restricted` and `test-restore --restricted` stay**, and
+  `pbo help` (so the manual page and the completion) and the README describe
+  them. `--isolate` names the default. `--restricted` refuses a privileged
+  container (and `--keep-network`): a limit a wrapper puts on its own run when
+  it acts for a user who may not create one. It is no permission check of pbo,
+  which runs as root and trusts its caller.
+- **The job model stays as it is.** A job's `meta.json` and the audit records
+  keep `started_by` and `via` (part of the JSON contract). `via` is what
+  `PBO_AUDIT_VIA` says, `cli` without it; a wrapper sets it, with
+  `PBO_AUDIT_USER` and `PBO_AUDIT_CLIENT`, to name itself and the person it
+  acts for, and the manual page lists the three. `started_by` is
+  `PBO_AUDIT_USER`, else `SUDO_USER`, else the login, so `JOB_MAX_PER_USER`
+  still tells apart the people who run pbo through sudo or a wrapper; with
+  everyone as root it counts one user, and `JOB_MAX_ACTIVE` is the limit
+  that matters. Both keys stay; their descriptions say this.

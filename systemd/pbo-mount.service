@@ -16,5 +16,7 @@ ExecStart=/usr/local/lib/pbo/pbo catalog _mount
 ExecStopPost=-/usr/local/lib/pbo/pbo catalog _umount
 TimeoutStopSec=30s
 Restart=no
+# No sandboxing that makes a mount namespace (PrivateTmp=, ProtectSystem=, ...):
+# the FUSE mount must be visible to PVE, outside this unit.
 Nice=10
 IOSchedulingClass=idle

@@ -28,7 +28,8 @@ _metrics_event() {
         [[ "$2" =~ ^-?[0-9]+(\.[0-9]+)?$ ]] || { shift 2; continue; }
         args+=(--arg "k$i" "$1" --argjson "v$i" "$2"); upd+=" | .[\$n][\$k$i] = \$v$i"; i=$((i+1)); shift 2
     done
-    jq -c "${args[@]}" "$upd" <<<"$cur" > "$f.tmp" 2>/dev/null && mv -f "$f.tmp" "$f"
+    local new; new="$(jq -c "${args[@]}" "$upd" <<<"$cur" 2>/dev/null)" && [[ -n "$new" ]] \
+        && _atomic_write "$f" 0644 < <(printf '%s\n' "$new")
     return 0
 }
 
@@ -85,6 +86,8 @@ _metrics_render() {
                 + m("pbo_\($e)_last_success"; "1 if the last \($e) succeeded"; "gauge"; [{l:{}, v:($x.ok // 0)}])
                 + (if $x.duration then "\n" + m("pbo_\($e)_last_duration_seconds"; "duration of the last \($e)"; "gauge"; [{l:{}, v:$x.duration}]) else "" end)
                 + (if $x.failed != null then "\n" + m("pbo_\($e)_last_failed"; "guests that failed in the last \($e)"; "gauge"; [{l:{}, v:$x.failed}]) else "" end)
+                + (if $x.deferred != null then "\n" + m("pbo_\($e)_last_deferred"; "guests the backup window (BACKUP_WINDOW_END) left for the next \($e)"; "gauge"; [{l:{}, v:$x.deferred}]) else "" end)
+                + (if $x.not_covered != null then "\n" + m("pbo_guests_not_covered"; "guests of this node that no backup covers (not in BACKUP_ORDER, no PVE job, no pbo-skip tag), as the last \($e) found them"; "gauge"; [{l:{}, v:$x.not_covered}]) else "" end)
               ) | .[] )
           ] | join("\n") + "\n"'
     local rc=$?; rm -f "$trf"; return "$rc"
@@ -98,12 +101,11 @@ _metrics_write() {
     [[ -n "$out" ]] || return 0
     local dir; dir="$(dirname "$f")"; mkdir -p "$dir" 2>/dev/null
     # a directory someone else can write (e.g. a shared node-exporter textfile
-    # dir) must not get a predictable temp name from root: mktemp, fchmod via umask
+    # dir) must not get a predictable temp name from root (_atomic_write: mktemp)
     if [[ "$(id -u)" == 0 && "$(stat -c %u "$dir" 2>/dev/null)" != 0 ]]; then
         log_warn "metrics: $dir is not owned by root, not writing $f"; return 0
     fi
-    local tmp; tmp="$(umask 022; mktemp "$dir/.pbo.prom.XXXXXX")" || return 0
-    printf '%s' "$out" > "$tmp" 2>/dev/null && chmod 0644 "$tmp" && mv -f "$tmp" "$f" || rm -f "$tmp"
+    _atomic_write "$f" 0644 < <(printf '%s' "$out") || true
     return 0
 }
 

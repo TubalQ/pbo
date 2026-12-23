@@ -648,3 +648,53 @@ the decision text above did not cover. These amendments win over the sections ab
     display data only: retention, `restic copy` and restores select snapshots
     by their `vmid=` and `ts=` tags and group them by paths, so a renamed guest
     stays one guest.
+
+## Amendment: a chained vzdump hook
+
+24. **pbo's hook runs an operator's hook (amends the hook of the Prototype
+    plan, and ADR 0007's refusal of a foreign `script:`).** vzdump runs one
+    hook script per node (`script:` in vzdump.conf, or a job's own `script`
+    option, which replaces it for that job). A node that already ran a hook of
+    its own could not use the integration. Now `VZDUMP_CHAIN_HOOK` (a path,
+    local-only, empty by default) names that hook, and pbo's hook runs it:
+    - **in every phase of every backup on the node**: Proxmox jobs to the pbo
+      storage and to any other storage, and pbo's own runs, which pass
+      `--script <pbo's hook>` to vzdump when the key is set (so the hook runs in
+      standalone too, and never twice). The sh wrapper starts pbo for another
+      storage only when the local config sets the key (a grep, before any pbo
+      code), so without it nothing changes for other storages;
+    - **first, with what vzdump gives a hook**: the same arguments, and only
+      STOREID, DUMPDIR, VMTYPE, HOSTNAME, TARGET and LOGFILE (as vzdump
+      exported them) plus a PATH, stdin closed;
+    - **its exit status counts as vzdump counts a hook's**: a non-zero exit
+      makes pbo's hook exit non-zero. At `backup-start` and `backup-end` pbo's
+      own part is then skipped (vzdump fails the guest anyway); in the other
+      phases it still runs (the spool cleanup of `log-end`, the stop-mode
+      uploads of `job-end`) and the exit is non-zero afterwards;
+    - **only when it is safe to run as root**: an absolute path (never a
+      command line), not pbo's own hook, a regular executable file owned by
+      root (or the user pbo runs as), not writable by group or others, and no
+      directory above it (nor above the file a symlink resolves to) writable by
+      group or others or owned by another user. Otherwise it is not run and
+      every backup it would run for fails, with the reason; `pbo doctor` shows
+      it as a FAIL. A hook that is refused must not be skipped silently: the
+      operator relied on it.
+    `pbo integrate prepare`/`enable` moves a foreign `script:` into the chain:
+    with `--chain-hook`, or a yes on a terminal (the question is shown unless
+    `--yes`); without either it still refuses, and the refusal names the flag.
+    More than one foreign `script:` line, a `VZDUMP_CHAIN_HOOK` that names
+    another hook, or a script that fails the checks above are refused. The key
+    is written (through the config writer, audited) before the hook line
+    replaces the script, so a failure leaves vzdump.conf as it was.
+    `pbo integrate disable` writes the `script:` line back when it leaves
+    vzdump.conf without one, so Proxmox jobs keep running the hook, but only
+    the line prepare moved: prepare records its path in
+    `STATE_DIR/integrate.chained-hook`, and disable restores it only when that
+    path is still `VZDUMP_CHAIN_HOOK` and passes the checks above. A key set by
+    hand, or a hook that has become unsafe, is never made root's vzdump
+    hookscript for every job (a warning says why), and vzdump.conf is not
+    created for it. In standalone mode pbo's `--script` replaces the
+    `script:` of vzdump.conf for pbo's own runs, so doctor warns when that
+    names a different hook than `VZDUMP_CHAIN_HOOK`. `pbo init` asks (no by default) when vzdump.conf has a foreign script.
+    pbo still never edits jobs.cfg: doctor's problem text for a job with its
+    own `script` now names `VZDUMP_CHAIN_HOOK` as the way to keep it.

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export PBO_TESTING=1   # the test hooks count (lib/config_schema.sh CS_TEST_HOOKS)
 export PBO_NO_NOTIFY=1
 export PBO_JANITOR_ALLOW_ROOT=1   # the suite may run as root; the janitor cases need it
 # tests/retention.sh: retention grouped per guest (0.6 M5, ADR 0009 "Retention per
@@ -23,7 +24,7 @@ ROOT="$PWD"; BIN=./pbo
 pass=0; fail=0
 ok()  { printf '  \033[32mPASS\033[0m %s\n' "$1"; pass=$((pass+1)); }
 bad() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; fail=$((fail+1)); }
-command -v restic >/dev/null 2>&1 || { echo "restic not installed, skipping retention tests"; exit 0; }
+command -v restic >/dev/null 2>&1 || { echo "restic not installed, skipping retention tests"; exit 77; }
 
 printf 'pbo: retention per guest tests\n'
 RUN="$ROOT/run-retention"; rm -rf "$RUN"
@@ -143,8 +144,9 @@ sel() { jq -r --arg v "$1" '[.[] | select(if $v == "all" then true elif $v == "u
 ids() { R "$1" snapshots --json 2>/dev/null | sel "$2"; }
 # oracle <repo> <forget args...>: the snapshots (as a list) the given forget keeps, dry run
 oracle() { R "$1" forget "${@:2}" --dry-run --json 2>/dev/null | jq -c '[.[] | (.keep // [])[]]'; }
-# calls <repo>: the recorded restic calls against that repo, repo path as REPO, --help probes dropped
-calls() { grep -F -- "-r $1 " "$ARGV_LOG" | grep -v -- '--help' | sed "s#$1#REPO#g; s/ *$//"; }
+# calls <repo>: the recorded restic calls against that repo, repo path as REPO, --help probes
+# and the repo-id check (cat config, before prune touches a repo; tests/backup_paths.sh) dropped
+calls() { grep -F -- "-r $1 " "$ARGV_LOG" | grep -v -- '--help' | grep -v -- ' --no-lock cat config *$' | sed "s#$1#REPO#g; s/ *$//"; }
 # calls_ids: like calls, with the ids of a forget-by-id sorted. restic orders
 # snapshots with the same time differently from run to run, so the same plan
 # can list the same ids in another order.

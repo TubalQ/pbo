@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export PBO_TESTING=1   # the test hooks count (lib/config_schema.sh CS_TEST_HOOKS)
 export PBO_NO_NOTIFY=1
 # tests/config_parse.sh: the strict config reader (lib/config_parse.sh, ADR 0009
 # "Reader", 0.6 M2). Every line it accepts must give exactly the value
@@ -363,6 +364,15 @@ out="$(env -i PATH="$PATH" CACHE_DIR=/envc bash -c 'set -u; source lib/config_sc
 b="$(cd "$RUN" && env -i CACHE_DIR=/envc bash -c 'set -u; source "$1"; printf %s "$RESTIC_CACHE_REPO"' _ "$RUN/envref.cfg")"
 [[ "$(head -1 <<<"$out")" == "$b 0" && "$out" == *"\${CACHE_DIR} is not set earlier in the config: it is taken from pbo's environment"* && "$out" == *"nosnap 1"* ]] \
     && ok "a reference to a key only the environment sets: bash's value ($b), with a warning; refused without a snapshot (install.sh)" || bad "env ref: $out (bash $b)"
+
+# a test hook written into a config is named as a test hook, an environment
+# switch as a switch: only the switch is something to set in pbo's environment
+printf 'PBO_TEST_CM_FREE=1\nPBO_REPO=cache\n' > "$RUN/hook.cfg"
+out="$(env -i PATH="$PATH" bash -c 'set -u; source lib/config_schema.sh; source lib/config_parse.sh
+    _cfg_env_snapshot; _cfg_parse_file "$1" local; printf "%s\n" "${CFG_WARNINGS[@]}"' _ "$RUN/hook.cfg" 2>&1)"
+grep -qxF "$RUN/hook.cfg:1: PBO_TEST_CM_FREE is a test hook, not a config key: pbo ignores it here (and in the environment without PBO_TESTING=1)" <<<"$out" \
+    && grep -qF "$RUN/hook.cfg:2: PBO_REPO is an environment switch" <<<"$out" && ! grep -q 'PBO_TEST_CM_FREE is an environment switch' <<<"$out" \
+    && ok "reader: a test hook in the file is named as a test hook, not as an environment switch" || bad "reader test hook: $out"
 
 printf 'CACHE_DIR=/s\nKEEP_LOCAL=5\nRESTIC_SFTP_COMMAND="ssh -p 23 x"\nPBO_VZDUMP_HOOK=/x\nKEEP_OFFSITE_DAILY=9\n' > "$RUN/shared.cfg"
 printf 'RESTIC_CACHE_REPO=${CACHE_DIR}/r\nKEEP_LOCAL=6\n' > "$RUN/local.cfg"

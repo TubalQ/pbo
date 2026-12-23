@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export PBO_TESTING=1   # the test hooks count (lib/config_schema.sh CS_TEST_HOOKS)
 export PBO_NO_NOTIFY=1   # tests must never reach a real ntfy server
 # tests/init_flow.sh: `pbo init` as the whole setup (0.7, lib/init.sh).
 #  - the guide (a terminal: the TTY test is replaced by TEST_INIT_TTY=1 in the
@@ -44,7 +45,7 @@ pass=0; fail=0
 ok()   { printf '  \033[32mPASS\033[0m %s\n' "$1"; pass=$((pass+1)); }
 bad()  { printf '  \033[31mFAIL\033[0m %s\n' "$1"; fail=$((fail+1)); }
 skip() { printf '  SKIP %s\n' "$1"; }
-command -v jq >/dev/null 2>&1 || { echo "jq not installed, skipping init flow tests"; exit 0; }
+command -v jq >/dev/null 2>&1 || { echo "jq not installed, skipping init flow tests"; exit 77; }
 
 printf 'pbo: init flow tests\n'
 RUN="$ROOT/run-init-flow"; rm -rf "$RUN"
@@ -231,8 +232,8 @@ EOF
 # export to a file, the first backup
 fresh; CFG_PLUGIN="$RUN/plugin/none.pm" cfg
 #   type 3, its path, generate, local cache repo, CACHE_DIR, auto? n, the
-#   list, advanced, schedule, timers, test restore, export (2), its file, first backup
-G 3 "$W/offsite" "" "" "" n 101 "" "" "" "" "" "$RUN/exp/dr.txt" ""
+#   list, advanced, schedule, timers, test restore, host backup, export (2), its file, first backup
+G 3 "$W/offsite" "" "" "" n 101 "" "" "" "" "" "" "$RUN/exp/dr.txt" ""
 printf '%s\n' "$out" > "$RUN/first.out"
 noguard && [[ "$out" == *"=== PBO · Proxmox Backup Offsite: pbo init ==="* && "$out" == *"first setup."* ]] \
     && ok "guide: a first setup runs on a terminal (the guard never stopped it)" || bad "guide first: rc=$rc $(tail -20 <<<"$out")"
@@ -250,6 +251,8 @@ grep -qx 'systemctl enable --now pbo.timer' "$MOCK_LOG" && grep -qx 'systemctl e
     && ! grep -q 'pbo-test-restore' <(changing) && [[ "$out" == *"pbo timers enable"* || "$out" == *"enabled and started"* ]] \
     && ok "guide timers: the default set enabled through pbo timers enable (yes by default on a first setup), the restore test not (no by default)" \
     || bad "guide timers: $(changing)"
+! grep -q 'pbo-host-backup' <(changing) && grep -Eq '^ +pbo-host-backup\.timer +off$' <<<"$out" \
+    && ok "guide timers: a first setup asks for pbo-host-backup.timer, no by default (strictly opt-in), and leaves it off" || bad "guide host-backup timer: $(changing)"
 grep -qx 'systemctl start --no-block pbo.service' "$MOCK_LOG" && [[ "$out" == *"journalctl -fu pbo.service"* ]] \
     && ok "guide first backup: systemctl start --no-block pbo.service (the timer's path), and how to follow it" || bad "guide first backup: $(grep 'pbo.service' "$MOCK_LOG")"
 [[ -s "$RUN/exp/dr.txt" && "$(stat -c %a "$RUN/exp/dr.txt")" == 600 ]] && grep -q "^RESTIC_PASSWORD=$(cat "$W/pass")\$" "$RUN/exp/dr.txt" \
@@ -545,7 +548,7 @@ noguard && [[ "$out" == *"The answers path: each question takes its answer, or i
     && ok "the guest step: with the storage plugin a note that in integrated mode the job chooses the guests and the list shapes the job; none without the plugin" \
     || bad "guest step note: $(grep -A4 -- '— Guests —' <<<"$out" | head -6)"
 [[ "$(rdc RESTIC_OFFSITE_REPO)" == "sftp:pbo@backup.example:pbo" \
-   && "$(rdc RESTIC_SFTP_COMMAND)" == "ssh pbo@backup.example -p 2222 -i $RUN/keys/id_ed25519 -o UserKnownHostsFile=$W/known_hosts -o StrictHostKeyChecking=yes -s sftp" ]] \
+   && "$(rdc RESTIC_SFTP_COMMAND)" == "ssh pbo@backup.example -p 2222 -i $RUN/keys/id_ed25519 -o UserKnownHostsFile=$W/known_hosts -o StrictHostKeyChecking=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=4 -o BatchMode=yes -s sftp" ]] \
    && grep -q '^\[backup.example\]:2222 ssh-ed25519 ' "$W/known_hosts" && grep -q '^sftp .*backup.example' "$MOCK_LOG" \
    && [[ "$(rdc KEEP_LOCAL)" == 3 && "$(rdc BACKUP_ORDER)" == 101 && "$out" == *"SFTP server (host name, IPv4 or IPv6 address): backup.example  (answers $RUN/ans/a1:3)"* ]] \
     && ok "answers file: the SFTP target (port, user, key, the host key pinned, the login tested), KEEP_LOCAL (the advanced step: yes since the answers give a key of it), BACKUP_ORDER; each answer shown with its file and line" \
@@ -747,6 +750,28 @@ fresh; CFG_PLUGIN="$RUN/plugin/none.pm" cfg
 out="$(MOCK_SYSTEMCTL_FAIL=start "$BIN" init --set INIT_TARGET_TYPE=dir --set "RESTIC_OFFSITE_REPO=$W/offsite" --set INIT_EXPORT=done --set BACKUP_ORDER=101 --yes </dev/null 2>&1)"; rc=$?
 [[ $rc == 69 && "$out" != *"Setup complete"* && "$out" == *"not everything worked"* && "$out" == *"the first backup: 'systemctl start --no-block pbo.service' failed (exit 69)"* ]] \
     && ok "a step that fails (the first backup): init goes on, names it at the end, exits 69, no 'Setup complete'" || bad "step fails: rc=$rc $(tail -12 <<<"$out")"
+# a config change whose follow-up step fails (apply-schedule cannot write the
+# drop-in: its directory is a symlink) is an error, as `pbo config set` exits
+# 69 for it: the value is written, init goes on, names it, exits 69
+fresh; CFG_PLUGIN="$RUN/plugin/none.pm" cfg
+mkdir -p "$RUN/elsewhere"; ln -sfn "$RUN/elsewhere" "$RUN/units/pbo.timer.d"
+out="$("$BIN" init --set INIT_TARGET_TYPE=dir --set "RESTIC_OFFSITE_REPO=$W/offsite" --set INIT_EXPORT=done --set BACKUP_ORDER=101 \
+    --set INIT_SCHEDULE=y --set SCHEDULE_BACKUP=03:30 --set INIT_TIMERS=n --set INIT_FIRST_BACKUP=n --yes </dev/null 2>&1)"; rc=$?
+[[ $rc == 69 && "$(rdc SCHEDULE_BACKUP)" == 03:30 && "$out" != *"Setup complete"* && "$out" == *"not everything worked"* \
+   && "$out" == *"the timers step: the config was written, but a follow-up step failed (exit 69"* && -z "$(ls -A "$RUN/elsewhere")" ]] \
+    && ok "a config change whose follow-up step fails (the timer drop-in): written, named at the end, exit 69 as config set, no 'Setup complete'" \
+    || bad "follow-up fails: rc=$rc $(rdc SCHEDULE_BACKUP) $(tail -12 <<<"$out")"
+rm -f "$RUN/units/pbo.timer.d"
+# another config change holds the config lock: init stops with the writer's
+# own 75 (try again), not 78 (a configuration error)
+fresh; CFG_PLUGIN="$RUN/plugin/none.pm" cfg
+mkdir -p "$W/lock"
+( flock -x 9; sleep 60 ) 9>>"$W/lock/pbo.config" & lockp=$!
+for _ in 1 2 3 4 5 6 7 8 9 10; do flock -n "$W/lock/pbo.config" true 2>/dev/null || break; sleep 0.2; done
+out="$("$BIN" init --set INIT_TARGET_TYPE=dir --set "RESTIC_OFFSITE_REPO=$W/offsite" --set INIT_EXPORT=done --set BACKUP_ORDER=101 --yes </dev/null 2>&1)"; rc=$?
+kill "$lockp" 2>/dev/null; wait "$lockp" 2>/dev/null
+[[ $rc == 75 && -z "$(rdc RESTIC_OFFSITE_REPO)" && "$out" == *"another config change is running"* && "$out" == *"init stopped in the target step"* ]] \
+    && ok "the config lock held by another change: init stops with 75 (try again), nothing written, never 78" || bad "lock busy: rc=$rc $(tail -8 <<<"$out")"
 fresh; CFG_PLUGIN="$RUN/plugin/none.pm" cfg
 out="$(MOCK_SFTP_RC=1 "$BIN" init --set INIT_SFTP_HOST=backup.example --set INIT_SFTP_USER=pbo --set "INIT_SFTP_KEY=$RUN/keys/id_ed25519" --yes </dev/null 2>&1)"; rc=$?
 [[ $rc == 69 && "$out" == *"fix the server side"*"run pbo init again"* && "$out" != *"Setup complete"* && -z "$(rdc RESTIC_OFFSITE_REPO)" && ! -e "$W/pass" ]] \

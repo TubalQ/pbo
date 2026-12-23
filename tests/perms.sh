@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export PBO_TESTING=1   # the test hooks count (lib/config_schema.sh CS_TEST_HOOKS)
 export PBO_NO_NOTIFY=1
 # tests/perms.sh: the permission rule table and its engine (lib/perms.sh, ADR
 # 0009 "Permissions"): each rule's check and fix on a tree under
@@ -31,8 +32,8 @@ pass=0; fail=0
 ok()   { printf '  \033[32mPASS\033[0m %s\n' "$1"; pass=$((pass+1)); }
 bad()  { printf '  \033[31mFAIL\033[0m %s\n' "$1"; fail=$((fail+1)); }
 skip() { printf '  SKIP %s\n' "$1"; }
-command -v jq >/dev/null 2>&1 || { echo "jq not installed, skipping permission tests"; exit 0; }
-command -v perl >/dev/null 2>&1 || { echo "perl not installed, skipping permission tests"; exit 0; }
+command -v jq >/dev/null 2>&1 || { echo "jq not installed, skipping permission tests"; exit 77; }
+command -v perl >/dev/null 2>&1 || { echo "perl not installed, skipping permission tests"; exit 77; }
 
 printf 'pbo: permission rules (lib/perms.sh)\n'
 RUN="$ROOT/run-perms"; rm -rf "$RUN"; mkdir -p "$RUN"/{bin,lxc}
@@ -411,6 +412,62 @@ etc/restic-pass $jusr:root 400"
     [[ "$(stat -c %U "$jdir/cache")" == root ]] && jq -e 'all(.changes[]; .applied == false) and (.changes | length) > 3' >/dev/null "$RUN/jdry.json" \
         && ok "janitor started as root, --dry-run: nothing changed, the plan reported" || bad "janitor dry: $(stat -c %U "$jdir/cache") $(cat "$RUN/jdry.json")"
 else skip "janitor owners (needs root and a system user with a group of its name)"; fi
+
+# --- janitor: the logrotate file (lib/logrotate.sh). The packages ship it in the
+# host form (rotate as root, new logs root:root); on a janitor doctor names it,
+# and --fix as root rewrites it for JANITOR_USER (as install.sh --janitor does)
+lu="$(id -un)"; (( is_root )) && lu="$jusr"
+if [[ -n "$lu" && "$lu" != root ]]; then
+    lrd="$RUN/lr"; rm -rf "$lrd"; mkdir -p "$lrd"/{etc,cache,log,state,lock}
+    printf '%s\n' "PBO_ROLE=janitor" "JANITOR_USER=$lu" "LOCAL_REPO=false" "OFFSITE_ENABLED=true" \
+        "RESTIC_OFFSITE_REPO=$lrd/repo" "CACHE_DIR=$lrd/cache" "LOG_DIR=$lrd/log" "STATE_DIR=$lrd/state" \
+        "LOCK_DIR=$lrd/lock" "RESTIC_PASSWORD_FILE=$lrd/etc/restic-pass" "NTFY_CREDS_FILE=$lrd/etc/ntfy.env" \
+        "RESTIC_ENV_FILE=$lrd/etc/restic.env" "PBO_PERMS_CONFIG_DIR=$lrd/etc" > "$lrd/etc/config"
+    chmod 0600 "$lrd/etc/config"; printf 'pw\n' > "$lrd/etc/restic-pass"; chmod 0600 "$lrd/etc/restic-pass"
+    install -m 0644 etc/logrotate.d/pbo "$lrd/logrotate"
+    LJ() { PBO_JANITOR_ALLOW_ROOT=1 PBO_TEST_LOGROTATE_CONF="$lrd/logrotate" PBO_CONFIG="$lrd/etc/config" "$BIN" --json "$@" 2>/dev/null; }
+    out="$(LJ doctor --perms-only)"
+    jq -e --arg p "$lrd/logrotate" 'any(.findings[]; .level == "warn" and (.message | startswith($p + " (logrotate) ") and contains("root-owned") and contains("doctor --fix")))' >/dev/null <<<"$out" \
+        && cmp -s "$lrd/logrotate" etc/logrotate.d/pbo \
+        && ok "janitor: doctor warns about a logrotate file that rotates as root (the packaged one), and changes nothing" || bad "janitor logrotate check: $out"
+    out="$(LJ doctor --fix --dry-run --perms-only)"
+    cmp -s "$lrd/logrotate" etc/logrotate.d/pbo && jq -e --arg p "$lrd/logrotate" '(.changes // []) | (map(select(.path == $p)) | length) <= 1 and all(.[]; .path != $p or .applied == false)' >/dev/null <<<"$out" \
+        && ok "janitor: doctor --fix --dry-run leaves the logrotate file alone" || bad "janitor logrotate dry: $out $(diff etc/logrotate.d/pbo "$lrd/logrotate")"
+    out="$(LJ doctor --fix --perms-only)"
+    if (( is_root )); then
+        [[ "$(grep -c "^    su $lu $lu\$" "$lrd/logrotate")" == 2 && "$(grep -c "create 0600 $lu $lu\$" "$lrd/logrotate")" == 2 && "$(stat -c %a "$lrd/logrotate")" == 644 ]] \
+           && ! grep -q 'root root' "$lrd/logrotate" \
+           && jq -e --arg p "$lrd/logrotate" --arg u "$lu" 'any(.changes[]; .path == $p and .to == $u and .applied)' >/dev/null <<<"$out" \
+            && ok "janitor: doctor --fix as root rewrites the logrotate file for JANITOR_USER (su and create), reported as a change" || bad "janitor logrotate fix: $out $(cat "$lrd/logrotate")"
+        cp "$lrd/logrotate" "$lrd/after"; out="$(LJ doctor --fix --perms-only)"
+        cmp -s "$lrd/logrotate" "$lrd/after" && jq -e --arg p "$lrd/logrotate" 'all(.findings[]; (.message | startswith($p)) | not) and ([.changes[] | select(.path == $p)] | length) == 0' >/dev/null <<<"$out" 2>/dev/null \
+            && ok "janitor: a second --fix leaves the logrotate file as it is, OK" || bad "janitor logrotate twice: $out $(diff "$lrd/after" "$lrd/logrotate")"
+    else
+        cmp -s "$lrd/logrotate" etc/logrotate.d/pbo && jq -e --arg p "$lrd/logrotate" 'any(.findings[]; .level == "warn" and (.message | startswith($p + " (logrotate) ")))' >/dev/null <<<"$out" \
+            && ok "janitor: doctor --fix as JANITOR_USER cannot rewrite root's logrotate file: it is left alone, still named" || bad "janitor logrotate non-root fix: $out"
+    fi
+    # a janitor installed from the package: the postinst's _post-install writes
+    # the file from the template (no conffile), and its permission pass turns
+    # it into the janitor's form as root; a second run changes nothing
+    rm -f "$lrd/logrotate"; install -m 0644 etc/logrotate.d/pbo "$lrd/template"
+    LP() { PBO_JANITOR_ALLOW_ROOT=1 PBO_TEST_LOGROTATE_CONF="$lrd/logrotate" PBO_TEST_LOGROTATE_TEMPLATE="$lrd/template" PBO_CONFIG="$lrd/etc/config" \
+           "$BIN" _post-install --layout deb --quiet 2>&1; }
+    out="$(LP)"
+    if (( is_root )); then
+        [[ "$(grep -c "^    su $lu $lu\$" "$lrd/logrotate" 2>/dev/null)" == 2 && "$(grep -c "create 0600 $lu $lu\$" "$lrd/logrotate")" == 2 && "$(stat -c %a "$lrd/logrotate")" == 644 ]] \
+            && ok "janitor from the package: _post-install writes the logrotate file and its doctor --fix makes it the janitor's" || bad "janitor post-install logrotate: $out $(cat "$lrd/logrotate" 2>&1)"
+    else
+        cmp -s "$lrd/logrotate" etc/logrotate.d/pbo && ok "janitor from the package, not root: _post-install writes the logrotate file as shipped (doctor --fix as root converts it)" \
+            || bad "janitor post-install logrotate (not root): $out $(cat "$lrd/logrotate" 2>&1)"
+    fi
+    cp "$lrd/logrotate" "$lrd/after"; out="$(LP)"
+    cmp -s "$lrd/logrotate" "$lrd/after" && ok "janitor from the package: a second _post-install (an upgrade) leaves the logrotate file as it is" \
+        || bad "janitor post-install logrotate twice: $(diff "$lrd/after" "$lrd/logrotate")"
+    # without the test hook a suite never reads or writes the machine's own file
+    out="$(PBO_JANITOR_ALLOW_ROOT=1 PBO_CONFIG="$lrd/etc/config" "$BIN" --json doctor --perms-only 2>/dev/null)"
+    jq -e 'all(.findings[]; (.message | contains("logrotate")) | not)' >/dev/null <<<"$out" \
+        && ok "janitor under the test suite without PBO_TEST_LOGROTATE_CONF: no logrotate check (the machine's file is never touched)" || bad "logrotate hook: $out"
+else skip "janitor logrotate (needs a user other than root to name)"; fi
 
 # --- install.sh runs it (through pbo _post-install), and never fails on it -------------
 printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" > "%s"\necho "  WARN  something"\nexit 69\n' "$RUN/pbo.argv" > "$RUN/bin/fake-pbo"; chmod 755 "$RUN/bin/fake-pbo"

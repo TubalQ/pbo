@@ -587,7 +587,42 @@ _perm_apply() {
             keys)     _perm_keys "$n" "$_PERM_P" ;;
         esac
     done 3< <(_perm_rules "${PBO_ROLE:-host}")
+    if [[ "${PBO_ROLE:-host}" == janitor ]] && { (( ${#only[@]} == 0 )) || [[ " ${only[*]} " == *" logrotate "* ]]; }; then
+        _perm_logrotate "$mode"
+    fi
     return 0
+}
+
+# _perm_logrotate check|fix: a janitor's logrotate file (lib/logrotate.sh)
+# rotates as JANITOR_USER and creates the logs for that user. The shipped file
+# does it as root: after the first rotation the janitor could no longer write
+# its own log and audit files. --fix rewrites it, as root only (the file is
+# root's, in /etc); otherwise, and in --check, a warning names the fix. A
+# change is recorded like any other (PERM_CHANGES: what "rotation as").
+# Under the test suite (PBO_TESTING=1) only the file PBO_TEST_LOGROTATE_CONF
+# names is read or written, never the machine's own: a suite that runs a
+# janitor's doctor --fix as root and names none gets no logrotate check.
+_perm_logrotate() {
+    local mode="$1" f=/etc/logrotate.d/pbo ju="${JANITOR_USER:-restic}" st
+    if [[ "${PBO_TESTING:-0}" == 1 ]]; then f="${PBO_TEST_LOGROTATE_CONF:-}"; [[ -n "$f" ]] || return 0; fi
+    _PERM_RULE="logrotate:file"
+    st="$(_logrotate_janitor_fix "$f" "$ju" --check)" || { _perm_find warn "$f" "$f (logrotate): JANITOR_USER '$ju' cannot be named in $f"; return 0; }
+    case "$st" in
+        missing) return 0 ;;
+        unchanged) _perm_find ok "$f" "$f (logrotate) rotates as $ju and creates the logs for $ju"; return 0 ;;
+    esac
+    if [[ "$mode" == fix && "$EUID" == 0 ]]; then
+        if [[ "${DRY_RUN:-0}" == 1 ]]; then
+            PERM_CHANGES+=("logrotate"$'\t'"$f"$'\t'"rotation as"$'\t'"root"$'\t'"$ju"$'\t'"0")
+        elif _logrotate_janitor_fix "$f" "$ju" >/dev/null; then
+            PERM_CHANGES+=("logrotate"$'\t'"$f"$'\t'"rotation as"$'\t'"root"$'\t'"$ju"$'\t'"1")
+        else
+            PERM_FIX_ERRORS+=("logrotate: could not rewrite $f for $ju")
+        fi
+        return 0
+    fi
+    [[ "$mode" == fix ]] && return 0   # not root: the check that follows names it
+    _perm_find warn "$f" "$f (logrotate) rotates the janitor's logs as root and creates new ones root-owned, which $ju cannot write after the next rotation: run 'pbo doctor --fix' as root"
 }
 
 # _perm_change_text <change line>: "<path>: mode 0755 -> 0700" (acl: "+u:..").

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export PBO_TESTING=1   # the test hooks count (lib/config_schema.sh CS_TEST_HOOKS)
 export PBO_NO_NOTIFY=1
 export PBO_JANITOR_ALLOW_ROOT=1
 # tests/policy.sh: per-guest policy from Proxmox tags. Mocked
@@ -21,7 +22,7 @@ ROOT="$PWD"; BIN=./pbo
 pass=0; fail=0
 ok()  { printf '  \033[32mPASS\033[0m %s\n' "$1"; pass=$((pass+1)); }
 bad() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; fail=$((fail+1)); }
-command -v restic >/dev/null 2>&1 || { echo "restic not installed, skipping policy tests"; exit 0; }
+command -v restic >/dev/null 2>&1 || { echo "restic not installed, skipping policy tests"; exit 77; }
 
 printf 'pbo: per-guest policy tests\n'
 RUN="$ROOT/run-policy"; rm -rf "$RUN"
@@ -91,7 +92,7 @@ seed() {   # <repo> <vmid> <keep-tag-or-empty> <days>
     done
 }
 cnt() { R "$1" snapshots --json 2>/dev/null | jq --arg v "vmid=$2" '[.[]|select(.tags|index($v))]|length'; }
-fresh() { rm -rf "$1"; R "$1" init >/dev/null 2>&1
+fresh() { rm -rf "$1" "$RUN/state/repo-id"; R "$1" init >/dev/null 2>&1   # a new repo at the same place: not the one recorded
           seed "$1" 9001 d3 5; seed "$1" 9002 "" 5; seed "$1" 9003 d0 4; seed "$1" 9004 "w2.d2" 6; }
 
 fresh "$RUN/p-repo"

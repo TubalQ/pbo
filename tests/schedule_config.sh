@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export PBO_TESTING=1   # the test hooks count (lib/config_schema.sh CS_TEST_HOOKS)
 export PBO_NO_NOTIFY=1   # tests must never reach a real ntfy server
 # tests/schedule_config.sh: the timer schedules as config keys (ADR 0009,
 # "Portability", MP part 2; lib/timers.sh). The SCHEDULE_* defaults against
@@ -24,7 +25,7 @@ pass=0; fail=0
 ok()   { printf '  \033[32mPASS\033[0m %s\n' "$1"; pass=$((pass+1)); }
 bad()  { printf '  \033[31mFAIL\033[0m %s\n' "$1"; fail=$((fail+1)); }
 skip() { printf '  SKIP %s\n' "$1"; }
-command -v jq >/dev/null 2>&1 || { echo "jq not installed, skipping schedule config tests"; exit 0; }
+command -v jq >/dev/null 2>&1 || { echo "jq not installed, skipping schedule config tests"; exit 77; }
 
 printf 'pbo: timer schedule tests\n'
 RUN="$ROOT/run-schedule-config"; rm -rf "$RUN"

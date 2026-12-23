@@ -59,6 +59,12 @@ vmids\-csv. these vmids are also backed up with \-\-mode stop (comma\-separated)
 .TP
 .B PREFLIGHT_POOL_FREE_PCT
 int:0:, default 150. preflight: the ZFS pool of a guest needs this much free space, in percent of what its backed\-up volumes use
+.TP
+.B PREFLIGHT_CACHE_FREE_PCT
+int:0:, default 110. preflight: CACHE_DIR needs this much free space, in percent of the estimated uncompressed dump of the guest (from ZFS; a guess from disk sizes, or a CACHE_DIR on a compressing filesystem, only warns); 0 = no check
+.TP
+.B VZDUMP_CHAIN_HOOK
+path, per node, names a program. your own vzdump hook script, run by the vzdump hook of pbo in every phase of every backup on this node (the runs of pbo, PVE jobs, any storage), with the arguments and environment vzdump gives a hookscript; a path, never a command line; a regular file owned by root, not writable by group or others, in directories that are not either; empty = none
 .SS schedule
 .TP
 .B BACKUP_ORDER
@@ -69,6 +75,12 @@ enum:stream,batch, default stream. stream (one\-by\-one, low disk) | batch (dump
 .TP
 .B BATCH_FIT_PCT
 int:1:100, default 85. batch mode runs only when the estimated dumps fit in this percentage of the free space of CACHE_DIR (else stream)
+.TP
+.B BACKUP_WINDOW_END
+clock. HH:MM: run\-schedule starts no guest after this time (the first HH:MM after the run started) and reports the guests it left as deferred; empty = no window
+.TP
+.B BACKUP_WINDOW_START
+clock. HH:MM, with BACKUP_WINDOW_END: a run\-schedule that starts outside START to END (the range may wrap past midnight) starts no guest and reports them all as deferred (a catch\-up run after the host was down, a manual run in the day); empty = any start time
 .TP
 .B GLOBAL_LOCK_TIMEOUT
 int:0:, default 7200. seconds a scheduled run waits in the queue
@@ -105,6 +117,12 @@ calendar, default *:0/15. when pbo\-catalog.timer refreshes the catalogue (Proxm
 .TP
 .B SCHEDULE_CATALOG_DELAY
 timespan, default 60. RandomizedDelaySec= of pbo\-catalog.timer
+.TP
+.B SCHEDULE_HOST_BACKUP
+calendar, default *\-*\-* 04:30:00. when pbo\-host\-backup.timer runs `pbo backup\-host` (the host config; the timer is on only after `pbo timers enable host\-backup` or pbo init)
+.TP
+.B SCHEDULE_HOST_BACKUP_DELAY
+timespan, default 15m. RandomizedDelaySec= of pbo\-host\-backup.timer
 .TP
 .B SCHEDULE_JANITOR
 calendar, default *\-*\-* 12:30:00, janitor only. janitor: when pbo\-janitor.timer runs retention, verify and the freshness check
@@ -161,6 +179,9 @@ enum:,fail,warn,all. fail: failures only | warn: + warnings | all: + every succe
 .TP
 .B NOTIFY_PVE
 enum:auto,true,false, default auto. Proxmox notifications: auto | true | false
+.TP
+.B HEARTBEAT_URL
+url, secret, per node. pinged (HTTP GET) after each run\-schedule of this node that succeeded, for a monitor outside this host that reports a missed check\-in (a healthchecks.io check, an Uptime Kuma push monitor); one check URL per node, set in the local config of each node; empty = none
 .SS metrics and audit
 .TP
 .B METRICS_ENABLED
@@ -174,7 +195,10 @@ path, default ${LOG_DIR}/audit.jsonl. one JSON line per command (who/what/exit) 
 .SS health check
 .TP
 .B DOCTOR_MAX_AGE
-int:1:, default 172800. 48h, `pbo doctor` flags a guest whose newest snapshot is older (a problem on a janitor)
+int:1:, default 172800. 48h, `pbo doctor` flags a guest whose newest snapshot is older (a problem on a janitor); the freshness alert uses it too
+.TP
+.B FRESHNESS_ALERT
+bool, default true. verify \-\-scheduled and catalog refresh \-\-alert\-stale alert when a guest has no backup newer than DOCTOR_MAX_AGE, on each run of their timer: the catalogue timer (every 15 min) with the Proxmox integration, only pbo\-verify.timer (weekly by default, SCHEDULE_VERIFY) standalone; repeats at most once a day for the same guests
 .TP
 .B STORAGE_BOX_SNAPSHOTS_CONFIRMED
 bool, default false. true once the provider keeps snapshots of the box (ransomware backstop)
@@ -194,13 +218,16 @@ string. a manual verify reads this sample (restic \-\-read\-data\-subset, e.g. 5
 .SS jobs (pbo job start)
 .TP
 .B JOB_KEEP
-int:0:, default 200. finished jobs kept in STATE_DIR/jobs
+int:0:, default 200. finished background jobs (pbo job start) kept in STATE_DIR/runs
+.TP
+.B JOB_LOG_DAYS
+int:0:, default 90. the per\-run logs in STATE_DIR/jobs (backup, restore, ingest, prune...) are removed after this many days; 0 = kept
 .TP
 .B JOB_MAX_ACTIVE
 int:1:, default 20. active jobs in all
 .TP
 .B JOB_MAX_PER_USER
-int:1:, default 5. active jobs per user
+int:1:, default 5. active jobs per person who started them (started_by: PBO_AUDIT_USER, else SUDO_USER, else the login; everyone logged in as root counts as one)
 .TP
 .B JOB_RUNNER
 enum:auto,systemd,direct, default auto. auto (systemd\-run when available) | systemd | direct
@@ -244,6 +271,12 @@ dir, default ${STATE_DIR}/restic\-cache. the restic metadata cache; the default 
 .TP
 .B PBO_KNOWN_HOSTS
 path, default /etc/pbo/known_hosts. where `pbo init` pins the host key of the SFTP server
+.TP
+.B RESTIC_LIMIT_UPLOAD
+int:0:, default 0. KiB/s restic may upload to a repo that is not a local directory (restic \-\-limit\-upload: backups, the offsite copy, prune); 0 = no limit
+.TP
+.B RESTIC_LIMIT_DOWNLOAD
+int:0:, default 0. KiB/s restic may download from a repo that is not a local directory (restic \-\-limit\-download: restores, verify, the reads of a copy or prune); 0 = no limit
 .SS append\-only offsite (restic rest\-server \-\-append\-only), see ADR 0004
 .TP
 .B OFFSITE_APPEND_ONLY
@@ -285,6 +318,12 @@ int:0:, default 2. seconds between those checks
 .TP
 .B TR_STORAGE
 string. storage for the throwaway copy; empty = the first one that can hold the guest
+.TP
+.B TR_CHECK
+list. checks run in the booted copy after it answered, <vmid>=<check> separated by spaces: port:<n> (a TCP port listens), unit:<name> (a systemd unit is active), exec:<path> (a program in the guest exits 0); retried like the wait (TR_WAIT_TRIES); empty = none
+.TP
+.B TR_CHECK_TIMEOUT
+int:1:, default 60. seconds one try of a TR_CHECK command may run in the copy before it counts as failed (timed out)
 .SS Proxmox integration
 .TP
 .B PBO_INTEGRATION
@@ -294,7 +333,7 @@ enum:standalone,both,integrated, default standalone. standalone | both | integra
 string, default computed at run time, per node. the pbo storage in PVE: pbo on a single node, pbo\-<node> in a cluster (an entry pbo made for this node keeps its id)
 .TP
 .B PVE_SPOOL_DIR
-dir, default ${CACHE_DIR}/spool. PVE jobs write here (same filesystem as CACHE_DIR); the default follows CACHE_DIR
+dir, default ${CACHE_DIR}/spool. PVE jobs write here (same filesystem and mount as CACHE_DIR: ingest renames into it); the default follows CACHE_DIR
 .TP
 .B PVE_STAGING_DIR
 dir, default ${CACHE_DIR}/staging. archives staged for a restore from the PVE GUI; the default follows CACHE_DIR
@@ -333,7 +372,7 @@ int:0:, default 10. seconds a GUI request waits while another process stages the
 int:1:, default 10. ingest \-\-pending leaves spool archives younger than this many minutes alone (a PVE job may still write them)
 .TP
 .B PVE_SPOOL_MAX_AGE
-int:1:, default 86400. doctor FAIL: spool archives, or ingested snapshots not yet offsite, older than this (s) are stuck (24 h)
+int:1:, default 86400. doctor FAIL: spool archives, or snapshots still waiting for their offsite copy (in any mode), older than this (s) are stuck (24 h)
 .TP
 .B PVE_JOB_WINDOW_MIN
 int:0:, default 60. doctor warns about a PVE backup job to pbo that starts within this many minutes of a pbo timer
@@ -359,6 +398,9 @@ list, default /etc/pve /etc/network/interfaces /etc/network/interfaces.d /etc/ho
 .TP
 .B HOST_BACKUP_EXCLUDES
 list, default computed at run time. never backed up: the DR key, the rest password, private keys (RESTIC_PASSWORD_FILE and RESTIC_REST_PASSWORD_FILE are excluded in any case)
+.TP
+.B HOST_BACKUP_MAX_AGE
+int:1:, default 259200. with pbo\-host\-backup.timer enabled, doctor warns when the newest host backup of this node is older (3 days; raise it for a weekly SCHEDULE_HOST_BACKUP)
 .SH ANSWERS FILE
 .B pbo init \-\-answers
 .I FILE
@@ -482,6 +524,9 @@ the Proxmox integration mode (enum:standalone,both,integrated; the integration s
 .B INIT_CATALOG_ONLY
 both: a storage for browsing and restores only (yn; the integration step; default: y for a catalogue\-only storage in use, else n).
 .TP
+.B INIT_CHAIN_HOOK
+vzdump.conf runs its own hook script: move it into VZDUMP_CHAIN_HOOK, which the hook of pbo runs in every phase (pbo integrate prepare \-\-chain\-hook); no keeps prepare refusing (yn; the integration step; default: n).
+.TP
 .B INIT_PREPARE
 prepare this node (pbo integrate prepare) (yn; the integration step; default: y (n on a rerun that keeps the mode)).
 .TP
@@ -499,6 +544,9 @@ enable the default timers: pbo.timer, pbo\-prune.timer, pbo\-verify.timer (an ex
 .TP
 .B INIT_TEST_RESTORE_TIMER
 enable pbo\-test\-restore.timer: it restores and boots a copy of a guest (an explicit n turns it off) (yn; the timers step; default: n).
+.TP
+.B INIT_HOST_BACKUP_TIMER
+enable pbo\-host\-backup.timer: a daily backup of the configuration of this host, pbo backup\-host (an explicit n turns it off) (yn; the timers step; default: n).
 .TP
 .B INIT_EXPORT
 the DR key export: show it, write it to a file, or already done (enum:show,file,done; the export step; default: file on a first setup, done on a rerun).

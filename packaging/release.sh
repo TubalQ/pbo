@@ -17,7 +17,9 @@ grep -q "^## $base (unreleased)" CHANGELOG.md || { echo "CHANGELOG.md has no '##
 
 sed -i "s/^readonly VERSION=\".*\"/readonly VERSION=\"$ver\"/" pbo
 [[ -n "$rc" ]] || sed -i "s/^## $ver (unreleased)/## $ver ($(date +%F))/" CHANGELOG.md
-bash tests/all.sh >/dev/null || { echo "tests failed, nothing committed" >&2; git checkout -- pbo CHANGELOG.md; exit 1; }
+# strict: a suite that cannot run here (a tool missing) fails the release
+# instead of passing unseen (tests/fixtures/suite_report.sh)
+PBO_TEST_STRICT=1 bash tests/all.sh >/dev/null || { echo "tests failed or a suite did not run, nothing committed" >&2; git checkout -- pbo CHANGELOG.md; exit 1; }
 # On a Proxmox host, every release also passes the real-PVE integration test
 # (tests/integration/pve.sh; PBO_IT_* env passes through, e.g. PBO_IT_JANITOR_CT
 # and PBO_IT_JANITOR_URL for the append-only path). PBO_RELEASE_IT=0 skips it.

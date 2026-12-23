@@ -22,7 +22,7 @@ ROOT="$PWD"; BIN="$ROOT/pbo"
 pass=0; fail=0
 ok()  { printf '  \033[32mPASS\033[0m %s\n' "$1"; pass=$((pass+1)); }
 bad() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; fail=$((fail+1)); }
-command -v jq >/dev/null 2>&1 || { echo "jq not installed, skipping completion tests"; exit 0; }
+command -v jq >/dev/null 2>&1 || { echo "jq not installed, skipping completion tests"; exit 77; }
 printf 'pbo: completion and manual pages\n'
 RUN="$ROOT/run/complete"; rm -rf "$RUN"
 mkdir -p "$RUN"/{lxc,qemu,state/runs/12,state/runs/7,home,tmp}
@@ -77,8 +77,13 @@ has "config get: the keys" "$(C 'pbo config get KEEP_O')" KEEP_OFFSITE_DAILY
 eqc "backup: this node's vmids" "$(C 'pbo backup ')" "101 105 230"
 eqc "restore: vmids, then that guest's snapshot times (catalogue, newest first as sorted)" "$(C 'pbo restore 101 ')" "2026_01_20-02_15_10 2026_01_21-02_15_08"
 eqc "restore --storage: storage ids" "$(C 'pbo restore 101 2026_01_21-02_15_08 --to 9001 --storage ')" "local pbo shared-fs"
-eqc "timers enable: the set names" "$(C 'pbo timers enable ')" "backup catalog default janitor prune test-restore verify"
+eqc "timers enable: the set names" "$(C 'pbo timers enable ')" "backup catalog default host-backup janitor prune test-restore verify"
 has "timers disable: all" "$(C 'pbo timers disable ')" all
+# every name of the timer catalogue is offered, and nothing else: a timer added
+# to the catalogue is completed without an edit here
+cat_names="$(bash -c 'source lib/timers.sh; cut -d"|" -f1 <<<"$TIMER_NAMES"' | sort | tr '\n' ' ' | sed 's/ $//')"
+eqc "timers enable: default and the catalogue's names" "$(C 'pbo timers enable ')" "$(tr ' ' '\n' <<<"default $cat_names" | sort | tr '\n' ' ' | sed 's/ $//')"
+eqc "timers disable: all, default and the catalogue's names" "$(C 'pbo timers disable ')" "$(tr ' ' '\n' <<<"all default $cat_names" | sort | tr '\n' ' ' | sed 's/ $//')"
 eqc "integrate prepare: the modes" "$(C 'pbo integrate prepare ')" "both integrated"
 eqc "job show: the job ids" "$(C 'pbo job show ')" "12 7"
 has "catalog materialize: the archives" "$(C 'pbo catalog materialize ')" vzdump-qemu-230-2026_01_21-02_25_00.vma

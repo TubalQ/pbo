@@ -291,26 +291,30 @@ _config_check() {
     local f="$1" sf="${2:-}"; CC_LINES=(); CC_WARNS=0
     [[ -r "$f" ]] || return 0
     _cs_ensure
-    local keys k v msg unknown=() switches=() cf files=("$f") hasx=0
+    local keys k v msg unknown=() switches=() hooks=() cf files=("$f") hasx=0
     [[ -n "$sf" && "$sf" != "$f" && -r "$sf" ]] && files+=("$sf")
     # the proxy variables a file exports (CFG_EXPORT, load_config's read) reach
     # the programs pbo runs: not unknown. A bare HTTPS_PROXY= line still is (the
     # reader warns about it too). A caller without load_config has none.
     declare -p CFG_EXPORT >/dev/null 2>&1 && hasx=1
     for cf in "${files[@]}"; do
-        unknown=() switches=()
+        unknown=() switches=() hooks=()
         keys="$(sed -nE 's/^[[:space:]]*(export[[:space:]]+)?([A-Z][A-Z0-9_]*)=.*/\2/p' "$cf" | sort -u)"
         while read -r k; do
             [[ -n "$k" ]] || continue
             _cs_has "$k" && continue
             (( hasx )) && [[ -n "${CFG_EXPORT[$k]+x}" ]] && continue
-            if _cs_env_switch "$k"; then switches+=("$k"); else unknown+=("$k"); fi
+            if _cs_test_hook "$k"; then hooks+=("$k")
+            elif _cs_env_switch "$k"; then switches+=("$k"); else unknown+=("$k"); fi
         done <<<"$keys"
         if (( ${#unknown[@]} )); then
             CC_LINES+=("unknown config key(s) in $cf: ${unknown[*]} (typo? pbo ignores them)"); CC_WARNS=1
         fi
         if (( ${#switches[@]} )); then
             CC_LINES+=("environment switch(es) in $cf: ${switches[*]} (pbo 0.6 ignores them in the config: set them in pbo's environment)"); CC_WARNS=1
+        fi
+        if (( ${#hooks[@]} )); then
+            CC_LINES+=("test hook(s) in $cf: ${hooks[*]} (not config keys; pbo ignores them, and in the environment without PBO_TESTING=1)"); CC_WARNS=1
         fi
     done
     # Every key's effective value (file, environment or default) against its
@@ -477,8 +481,57 @@ _cache_dir_ensure() {
         die "$EX_CANTCREAT" "$op: cannot create CACHE_DIR $d (${err:-mkdir failed}): run 'pbo init' to set up the cache, or choose another directory with 'pbo config set CACHE_DIR <dir>'"
     fi
     audit_log "cache: CACHE_DIR $d created ($op: it did not exist)"
+    _mount_missing_r "$d"
+    [[ -z "$MM_R" ]] || log_warn "$op: CACHE_DIR $d was created below $MM_R, $MM_WHY: what pbo writes there lands on the filesystem below it; mount it and check"
     _cache_dir_protect
     return 0
+}
+
+# _mount_missing_r <dir> → MM_R: the mount point at or above <dir> that is set
+# up to be mounted (a line in /etc/fstab, or a ZFS filesystem with canmount=on
+# and a mountpoint) but has nothing mounted on it now, with MM_WHY saying so;
+# both empty when there is none. A disk or pool that did not come up after a
+# reboot leaves its mount point as an empty directory of the filesystem below,
+# and a dump or a new repo written there fills that one (often the root disk).
+# Test hooks: PBO_TEST_FSTAB and PBO_TEST_MOUNTINFO are read instead of
+# /etc/fstab and /proc/self/mountinfo.
+MM_R='' MM_WHY=''
+_mount_missing_r() {
+    local p="${1%/}" fstab="${PBO_TEST_FSTAB:-/etc/fstab}" mi="${PBO_TEST_MOUNTINFO:-/proc/self/mountinfo}" mp f2 f3
+    MM_R='' MM_WHY=''
+    [[ "$p" == /?* ]] || return 0
+    local -A want=() mounted=()
+    if [[ -r "$fstab" ]]; then
+        while read -r mp; do
+            [[ "$mp" != *\\* ]] || printf -v mp '%b' "${mp//\\/\\0}"
+            [[ "$mp" == / ]] || mp="${mp%/}"
+            want[$mp]=fstab
+        done < <(awk '$1 !~ /^#/ && NF >= 2 && $2 ~ /^\// && $3 != "swap" { print $2 }' "$fstab" 2>/dev/null)
+    fi
+    if command -v zfs >/dev/null 2>&1; then
+        while IFS=$'\t' read -r mp f2 f3; do
+            [[ "$mp" == /* && "$f2" == on && "$f3" == no ]] || continue
+            [[ "$mp" == / ]] || mp="${mp%/}"
+            want[$mp]=zfs
+        done < <(zfs list -H -o mountpoint,canmount,mounted -t filesystem 2>/dev/null)
+    fi
+    (( ${#want[@]} )) || return 0
+    if [[ -r "$mi" ]]; then
+        while read -r mp; do
+            [[ "$mp" != *\\* ]] || printf -v mp '%b' "${mp//\\/\\0}"
+            mounted[$mp]=1
+        done < <(awk '{ print $5 }' "$mi" 2>/dev/null)
+    fi
+    while :; do
+        if [[ -n "${want[$p]:-}" && -z "${mounted[$p]:-}" ]]; then
+            MM_R="$p"
+            if [[ "${want[$p]}" == zfs ]]; then MM_WHY="the mountpoint of a ZFS filesystem that is not mounted"
+            else MM_WHY="a mount point in ${fstab} with nothing mounted on it"; fi
+            return 0
+        fi
+        [[ "$p" == / ]] && return 0
+        p="${p%/*}"; [[ -n "$p" ]] || p=/
+    done
 }
 
 # _cache_repo_gone_msg REPO → why REPO cannot be there (a local repo below a
@@ -490,6 +543,24 @@ _cache_repo_gone_msg() {
     printf "the cache repo %s cannot be there: CACHE_DIR %s does not exist (a disk that is not mounted? 'pbo init' sets up the cache, 'pbo config set CACHE_DIR <dir>' chooses another place)" "$1" "$CACHE_DIR"
 }
 
+# _doctor_scratch <warn> → DSC_SCRATCH_LINE (empty: nothing to say): extracted
+# archives older than a day in CACHE_DIR, each as large as its guest: a fetch
+# keeps its archive until it is removed by hand, and a restore or test-restore
+# that was killed (SIGKILL, a reboot) could not remove its own. A day: no run
+# that is still extracting is named.
+_doctor_scratch() {
+    local d n=0 bytes=0 b names=()
+    DSC_SCRATCH_LINE=''
+    [[ -d "$CACHE_DIR" ]] || return 0
+    while IFS= read -r -d '' d; do
+        n=$((n+1)); names+=("${d##*/}")
+        b="$(du -sb -- "$d" 2>/dev/null | cut -f1)"; [[ "$b" =~ ^[0-9]+$ ]] && bytes=$((bytes+b))
+    done < <(find "$CACHE_DIR" -mindepth 1 -maxdepth 1 -type d \( -name 'fetch-[0-9]*' -o -name 'restore-[0-9]*' -o -name 'testrestore-*' \) -mmin +1440 -print0 2>/dev/null | sort -z)
+    (( n )) || return 0
+    local hs; hs="$(numfmt --to=iec --suffix=B "$bytes" 2>/dev/null)" || hs="${bytes} bytes"
+    DSC_SCRATCH_LINE="$1  CACHE_DIR $CACHE_DIR holds $n extracted archive director$( ((n == 1)) && echo y || echo ies) older than a day ($hs): ${names[*]}; a fetch keeps its archive until you remove it, a killed restore leaves its own. Nothing else uses them: rm -rf $CACHE_DIR/<name>"
+}
+
 # _doctor_cache_dir <warn> → DCD_LINE (empty: nothing to say): doctor on a host
 # whose CACHE_DIR does not exist. No pbo start makes it since 0.7, the first
 # command that writes below it does; one a config names may be on a disk that
@@ -498,6 +569,13 @@ _doctor_cache_dir() {
     local src
     DCD_LINE=''
     { declare -F _is_janitor >/dev/null && _is_janitor; } && return 0
+    # below a mount point with nothing mounted on it: whether the directory is
+    # there or not, what is written there lands on the filesystem below
+    _mount_missing_r "$CACHE_DIR"
+    if [[ -n "$MM_R" ]]; then
+        DCD_LINE="$1  CACHE_DIR $CACHE_DIR is below $MM_R, $MM_WHY: is the disk there? Mount it before the next backup (backups refuse a cache repo they cannot open; the dumps would fill the filesystem below)"
+        return 0
+    fi
     [[ -d "$CACHE_DIR" ]] && return 0
     if [[ -e "$CACHE_DIR" || -L "$CACHE_DIR" ]]; then
         DCD_LINE="$1  CACHE_DIR $CACHE_DIR is not a directory: backups, ingest and restores stop on it ('pbo config set CACHE_DIR <dir>' chooses another place)"
@@ -545,6 +623,112 @@ _perm_ensure() {
 }
 
 # ---------------------------------------------------------------------------
+# Paths, filesystems and whole-file writes: one definition each, for every
+# library that needs them.
+# ---------------------------------------------------------------------------
+
+# _path_norm PATH → PATH without trailing slashes ("/" stays "/")
+_path_norm() { local p="$1"; while [[ "$p" == */ && "$p" != / ]]; do p="${p%/}"; done; printf '%s' "$p"; }
+
+# _existing_path PATH → PATH, or its nearest ancestor that exists ("/" at worst)
+_existing_path() {
+    local p="$1"
+    while [[ -n "$p" && "$p" != / && ! -e "$p" ]]; do p="${p%/*}"; [[ -n "$p" ]] || p=/; done
+    printf '%s' "${p:-/}"
+}
+
+# _mount_of PATH → the mount point PATH is on, from mountinfo (findmnt -T): it
+# tells bind mounts of one filesystem apart, which share st_dev and stat's %m.
+# Empty when findmnt cannot say. PBO_TEST_MOUNT_OF="DIR=MOUNT" (a test hook):
+# DIR and everything below it is on MOUNT.
+_mount_of() {
+    local t="${PBO_TEST_MOUNT_OF:-}"
+    if [[ -n "$t" && ( "$1" == "${t%%=*}" || "$1" == "${t%%=*}"/* ) ]]; then printf '%s\n' "${t#*=}"; return 0; fi
+    findmnt -n -o TARGET -T "$1" 2>/dev/null | head -n 1
+}
+
+# _same_fs A B: A and B (each the nearest of it that exists) are on one
+# filesystem (st_dev): one disk, whatever mount shows it. For "a disk that
+# fails takes both", not for a rename (_same_mount).
+_same_fs() {
+    local a b
+    a="$(stat -c %d -- "$(_existing_path "$1")" 2>/dev/null)"; b="$(stat -c %d -- "$(_existing_path "$2")" 2>/dev/null)"
+    [[ -n "$a" && "$a" == "$b" ]]
+}
+
+# _same_mount A B [MOUNT_B]: a rename(2) from A to B can work: one filesystem
+# AND one mount (each the nearest of it that exists). Two bind mounts of a
+# filesystem (or a btrfs subvolume mounted twice) share st_dev and stat's %m,
+# yet rename between them fails with EXDEV, and mv then copies and deletes
+# instead. Without findmnt the filesystem decides alone. MOUNT_B stands for
+# B's mount point (a test hook of the cache move). → _SM_WHY: why not
+# ("another filesystem", or the two mounts).
+_same_mount() {
+    local a b ma mb
+    _SM_WHY=''
+    a="$(_existing_path "$1")" b="$(_existing_path "$2")"
+    if ! _same_fs "$a" "$b"; then _SM_WHY='another filesystem'; return 1; fi
+    if [[ -z "${3:-}" ]] && ! command -v findmnt >/dev/null 2>&1; then return 0; fi
+    ma="$(_mount_of "$a")"; mb="${3:-$(_mount_of "$b")}"
+    [[ -n "$ma" && "$ma" == "$mb" ]] && return 0
+    _SM_WHY="the same filesystem through another mount (${ma:-?}, ${mb:-?}: a bind mount?), where a rename fails"
+    return 1
+}
+
+# _atomic_write [--keep] [--no-symlink] [--mkdir MODE] [--check CMD] FILE MODE:
+# FILE replaced by what stdin holds, the one way pbo writes a whole file. A
+# temp file in FILE's directory (mktemp: a name nobody can predict, created
+# 0600) gets the content and MODE (--keep: an existing FILE's mode, owner and
+# group instead; a new FILE gets MODE), `CMD TEMP` must accept it (it prints
+# why not), it is flushed to disk (fsync), renamed over FILE, and the directory
+# is flushed after the rename: a reader sees the old file or the new one, never
+# a part, and a power cut right after leaves no empty file. Anything but a
+# regular file at FILE is refused; a symlink at FILE is replaced by the file
+# (the rename never follows it), with --no-symlink refused, as a symlink as
+# FILE's directory is (root writes there). --mkdir MODE creates a missing
+# directory (and the ones above it) with MODE; without it the directory must
+# exist. Returns 0, or 1 with the reason in _AW_ERR: FILE is as it was then
+# and no temp file is left. In a plan of pbo init (_init_planning, lib/
+# init_steps.sh) nothing is written: the plan's steps record rows instead, so
+# a write that reaches this point from a plan is refused.
+_atomic_write() {
+    local keepa=0 nolink=0 mkd='' chk='' f mode d tmp st u g msg
+    _AW_ERR=''
+    if declare -F _init_planning >/dev/null && _init_planning; then
+        _AW_ERR="init --plan writes nothing (${*: -2:1} not written)"; return 1
+    fi
+    while [[ "${1:-}" == --* ]]; do
+        case "$1" in
+            --keep) keepa=1; shift ;;
+            --no-symlink) nolink=1; shift ;;
+            --mkdir) mkd="$2"; shift 2 ;;
+            --check) chk="$2"; shift 2 ;;
+            *) _AW_ERR="internal: _atomic_write $1"; return 1 ;;
+        esac
+    done
+    f="$1" mode="$2"
+    d="$(dirname -- "$f")"
+    if (( nolink )) && [[ -L "$d" ]]; then _AW_ERR="$d is a symlink: not written"; return 1; fi
+    if (( nolink )) && [[ -L "$f" ]]; then _AW_ERR="$f is a symlink: not written"; return 1; fi
+    if [[ ! -L "$f" && -e "$f" && ! -f "$f" ]]; then _AW_ERR="$f exists and is not a regular file: not written"; return 1; fi
+    if [[ ! -d "$d" ]]; then
+        [[ -n "$mkd" ]] || { _AW_ERR="$d does not exist"; return 1; }
+        ( umask "$(printf '%03o' $(( 8#777 & ~8#$mkd )))"; mkdir -p -- "$d" ) 2>/dev/null || { _AW_ERR="cannot create $d"; return 1; }
+    fi
+    tmp="$(mktemp -- "$d/.${f##*/}.pbo.XXXXXX" 2>/dev/null)" || { _AW_ERR="cannot write in $d"; return 1; }
+    if (( keepa )) && [[ -f "$f" && ! -L "$f" ]] && st="$(stat -c '%u %g %a' -- "$f" 2>/dev/null)"; then
+        read -r u g mode <<<"$st"
+        (( EUID != 0 )) || chown "$u:$g" -- "$tmp" 2>/dev/null || true
+    fi
+    if ! cat > "$tmp" || ! chmod "$mode" -- "$tmp"; then rm -f -- "$tmp"; _AW_ERR="cannot write $tmp"; return 1; fi
+    if [[ -n "$chk" ]] && ! msg="$("$chk" "$tmp")"; then rm -f -- "$tmp"; _AW_ERR="$f not written: $msg"; return 1; fi
+    sync -- "$tmp" 2>/dev/null || true
+    if ! mv -f -- "$tmp" "$f"; then rm -f -- "$tmp"; _AW_ERR="cannot replace $f"; return 1; fi
+    sync -- "$d" 2>/dev/null || true
+    return 0
+}
+
+# ---------------------------------------------------------------------------
 # Logging. Format: "2026-01-15T05:00:00Z [INFO] message".
 # In --json mode the human log goes to stderr so stdout stays pure JSON.
 # ---------------------------------------------------------------------------
@@ -572,8 +756,30 @@ _log() {
 }
 log_info()  { _log INFO  "$@"; }
 log_warn()  { _log WARN  "$@"; }
-# Errors are logged AND trigger a notification (stub in step 1, real in step 8/notify.sh).
-log_error() { PBO_ERROR_LOGGED=1; _log ERROR "$@"; notify_failure "$*" 2>/dev/null || true; }
+# Errors are logged, and alert through _alert_error (which leaves out the
+# ones an alert would only be noise for).
+log_error() { PBO_ERROR_LOGGED=1; _log ERROR "$@"; _alert_error "$*"; }
+
+# The alert of an error line. None for a usage error (die with EX_USAGE sets
+# PBO_ALERT_SKIP for its line): a mistyped vmid or flag is answered on the
+# terminal and by the exit code, and an alert for it would teach the
+# recipients to ignore pbo's alerts. Under PBO_ALERT_ONCE (run-schedule: one
+# alert per run) the first error is kept for that one alert
+# (lib/notify.sh _notify_flush) instead of being sent at once. notify_failure
+# itself sends nothing for a command a person runs on a terminal
+# (lib/notify.sh _notify_attended). Both flags are set by pbo itself, never
+# taken from the environment (reset when this file is sourced).
+PBO_ALERT_SKIP=0 PBO_ALERT_ONCE=0 PBO_ALERT_FIRST_ERROR=''
+_alert_error() {
+    [[ "$PBO_ALERT_SKIP" != 1 ]] || return 0
+    if [[ "$PBO_ALERT_ONCE" == 1 ]]; then
+        [[ -n "$PBO_ALERT_FIRST_ERROR" ]] || PBO_ALERT_FIRST_ERROR="$1"
+        return 0
+    fi
+    # no 2>/dev/null here: notify_failure asks whether stdin is a terminal,
+    # and its own warnings (a backend that failed) belong in the log
+    notify_failure "$1" || true
+}
 
 # A janitor command that stays root (`timers apply|enable|disable`) writes
 # nothing into the janitor user's LOG_DIR itself (_role_check): it keeps its
@@ -608,24 +814,25 @@ die() {
     local code="$1"; shift
     local msg="$*"
     if [[ -n "$PBO_DIE_NOTE" ]] && declare -F "$PBO_DIE_NOTE" >/dev/null; then msg+="$("$PBO_DIE_NOTE" 2>/dev/null || true)"; fi
+    # a usage error is logged, never alerted (_alert_error)
+    [[ "$code" != "$EX_USAGE" ]] || PBO_ALERT_SKIP=1
     log_error "$msg"
     declare -F json_error >/dev/null && json_error "$code" "$msg"
     exit "$code"
 }
 
 # ---------------------------------------------------------------------------
-# Notify stub. Replaced by lib/notify.sh (ntfy) in step 8. Here just a no-op
-# that honors the NTFY_ON_SUCCESS contract so the call sites already line up.
+# Notification fallbacks for a script that sources this file without
+# lib/notify.sh (which defines the real ones later, so they win in pbo): they
+# send nothing.
 # ---------------------------------------------------------------------------
-notify_failure() { :; }   # sends ntfy on failure, implemented in step 8
-notify_success() {        # silent unless NOTIFY_LEVEL=all (lib/notify.sh)
-    [[ "${NOTIFY_LEVEL:-}" == all || "${NTFY_ON_SUCCESS:-false}" == "true" ]] || return 0
-    :
-}
+notify_failure() { :; }
+notify_warning() { :; }
+notify_success() { :; }
 
 # ---------------------------------------------------------------------------
-# JSON output WITHOUT a jq dependency (jq is only needed to PARSE rclone lsjson
-# later, never to build our own output). Manual string escaping.
+# JSON output built in bash, without jq (manual string escaping): the
+# envelope and the error results need no external tool.
 # ---------------------------------------------------------------------------
 json_escape() {
     local s="$1"

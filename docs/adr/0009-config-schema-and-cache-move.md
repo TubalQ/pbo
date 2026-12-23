@@ -825,6 +825,10 @@ again to change one thing, it overwrote the rest.
 
 **Decision.** The wizard (lib/menu.sh, `run_setup_wizard`) is a front end of
 the writer and the cache move. It holds no config logic of its own.
+(Later: its steps are `pbo init`'s, in lib/init_steps.sh, and the writers the
+guide and the menu share, `_cfg_set` and `_cfg_change_local` (`unset KEY`
+ops), are in lib/config.sh and go through the front end of `pbo config set`
+(`_cfg_change`): the same checks, follow-up steps and audit record.)
 
 - **Defaults are the effective config.** Each question offers the value pbo
   uses now and Enter keeps it: CACHE_DIR, LOCAL_REPO, the retention keys,
@@ -932,7 +936,7 @@ the writer and the cache move. It holds no config logic of its own.
   input, so a question that cannot get a valid answer stops the wizard instead
   of asking for ever (scripted answers, a closed terminal); what the steps
   before it wrote stays.
-- **Writes.** The config only through the writer: `_cfg_set`/`_cfg_unset`
+- **Writes.** The config only through the writer: `_cfg_set`/`_cfg_change_local`
   (one `_cfg_write` transaction on the local file, its after-write hooks:
   apply-schedule writes the timer drop-ins of a changed schedule; audit-logged
   as `config set`) and `pbo config set CACHE_DIR` (`_cfg_set` refuses a

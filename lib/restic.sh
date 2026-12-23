@@ -1,8 +1,9 @@
 # shellcheck shell=bash
 # lib/restic.sh: the backup engine (ADR 0001, Path A). restic is the only engine.
 #
-# The vzdump archive (UNCOMPRESSED) is stored IN restic instead of being pushed as
-# tar.zst via rclone. restore goes via `restic restore` → `pct restore`.
+# The vzdump archive (UNCOMPRESSED: vzdump runs with --compress 0) is stored in
+# restic, which deduplicates and encrypts it. restore goes via `restic restore`
+# → `pct restore` / `qmrestore`.
 #
 # Repo model:
 #   LOCAL_REPO=true  (cached)      : backup → RESTIC_CACHE_REPO → copy → RESTIC_OFFSITE_REPO
@@ -13,6 +14,11 @@
 # keep-per-guest. A guest whose path changed (CACHE_DIR moved) is retained as one
 # guest by an extra pass (lib/policy.sh _forget_policy_runs). ts is added as a TAG
 # (ts=YYYY_MM_DD-HH_MM_SS) for selection, vmid as a tag for migration safety. The sidecar (.conf) is included in the snapshot.
+
+# _archive_ts <name>: the timestamp (YYYY_MM_DD-HH_MM_SS) in a vzdump archive
+# name, taken as the text it is (the node's local time, no conversion). The
+# backup tags each snapshot with it (ts=); list, fetch and restore select by it.
+_archive_ts() { [[ "$1" =~ ([0-9]{4}_[0-9]{2}_[0-9]{2}-[0-9]{2}_[0-9]{2}_[0-9]{2}) ]] && printf '%s' "${BASH_REMATCH[1]}"; }
 
 # --- restic wrapper: repo + password + own metadata cache + optional native-sftp command ---
 # Used by ALL restic calls (also via run_stream) so sftp.command is set in ONE
@@ -28,6 +34,17 @@ _restic_opts() {               # _restic_opts <repo>: options for THAT repo's ba
         rest:*)
             [[ -n "${RESTIC_CACERT:-}" ]] && RESTIC_OPTS+=(--cacert "${RESTIC_CACERT}") ;;
     esac
+    # bandwidth limits (KiB/s) for a repo behind a network: any backend
+    # scheme but local:. A repo in a local directory (the cache, a USB disk)
+    # is never limited: restic would throttle the disk, not the line. restic
+    # applies them to every backend the command opens, so a copy into a
+    # remote repo reads the cache at the download limit too.
+    if [[ "$1" =~ ^[a-z][a-z0-9]*: && "$1" != local:* ]]; then
+        [[ "${RESTIC_LIMIT_UPLOAD:-0}" =~ ^[0-9]+$ ]] && (( 10#${RESTIC_LIMIT_UPLOAD:-0} > 0 )) \
+            && RESTIC_OPTS+=(--limit-upload "$((10#$RESTIC_LIMIT_UPLOAD))")
+        [[ "${RESTIC_LIMIT_DOWNLOAD:-0}" =~ ^[0-9]+$ ]] && (( 10#${RESTIC_LIMIT_DOWNLOAD:-0} > 0 )) \
+            && RESTIC_OPTS+=(--limit-download "$((10#$RESTIC_LIMIT_DOWNLOAD))")
+    fi
     return 0
 }
 # _restic_rest_env: export rest-server basic auth for the restic child. Via env,
@@ -495,6 +512,56 @@ _restic_read_repo() {
     fi
 }
 
+# --- the tier a restore reads (restore, fetch, test-restore, restore-host) ---
+# READ_TIER: the tier `--tier` named; empty: the pick of _restic_read_repo.
+# RX_STRICT=1: read that one tier and no other (test-restore proves the tier it
+# reads; a fallback would record a passing test for the wrong one).
+READ_TIER='' RX_STRICT=0
+
+# _tier_on <cache|offsite>: the tier is part of this setup and has a repo: the
+# cache tier when LOCAL_REPO keeps a local repo, offsite when it is enabled.
+_tier_on() {
+    case "$1" in
+        cache)   [[ "${LOCAL_REPO:-true}" == true && -n "${RESTIC_CACHE_REPO:-}" ]] ;;
+        offsite) [[ "${OFFSITE_ENABLED:-true}" == true && -n "${RESTIC_OFFSITE_REPO:-}" ]] ;;
+        *) return 1 ;;
+    esac
+}
+_tier_repo() {
+    case "$1" in cache) printf '%s' "${RESTIC_CACHE_REPO:-}" ;; offsite) printf '%s' "${RESTIC_OFFSITE_REPO:-}" ;; esac
+}
+# _read_tier_set <value> <command>: take a --tier value (a usage error when the
+# value is no tier, or names one this setup does not have)
+_read_tier_set() {
+    case "$1" in cache|offsite) ;; *) die "$EX_USAGE" "$2: --tier takes cache or offsite, not '${1}'" ;; esac
+    if ! _tier_on "$1"; then
+        if [[ "$1" == cache ]]; then die "$EX_USAGE" "$2: --tier cache: there is no cache tier (LOCAL_REPO=${LOCAL_REPO:-true}, RESTIC_CACHE_REPO=${RESTIC_CACHE_REPO:-<not set>})"
+        else die "$EX_USAGE" "$2: --tier offsite: there is no offsite tier (OFFSITE_ENABLED=${OFFSITE_ENABLED:-true}, RESTIC_OFFSITE_REPO=$(_mask_url "${RESTIC_OFFSITE_REPO:-<not set>}"))"; fi
+    fi
+    READ_TIER="$1"
+}
+# _read_tiers_r → RT_R: the tiers to read a snapshot from, in order.
+#  PBO_REPO=cache|offsite (environment): that tier alone, as it always was.
+#  --tier T: T first. Otherwise the tier _restic_read_repo picks (offsite
+#  when it is enabled, else the cache) first.
+#  Then the other tier when it is on, unless RX_STRICT: a restore still
+#  works while the offsite target is down (from the cache), or after the cache
+#  retention dropped the snapshot (from offsite).
+RT_R=()
+_read_tiers_r() {
+    local first other
+    RT_R=()
+    case "${PBO_REPO:-}" in cache|offsite) RT_R=("$PBO_REPO"); return 0 ;; esac
+    if [[ -n "$READ_TIER" ]]; then first="$READ_TIER"
+    elif _tier_on offsite; then first=offsite
+    else first=cache; fi
+    RT_R=("$first")
+    (( RX_STRICT )) && return 0
+    other=cache; [[ "$first" == cache ]] && other=offsite
+    if _tier_on "$other" && [[ "$(_tier_repo "$other")" != "$(_tier_repo "$first")" ]]; then RT_R+=("$other"); fi
+    return 0
+}
+
 # Primary WRITE repo (backup): cache in cached mode, otherwise offsite directly.
 _restic_write_repo() {
     if [[ "${LOCAL_REPO:-true}" == "true" ]]; then printf '%s' "$RESTIC_CACHE_REPO"
@@ -535,7 +602,135 @@ _restic_init_die() {
     die "$EX_SOFTWARE" "restic: $1 repo init failed"
 }
 
-# restic_init, init cache and/or offsite repo (onboarding, idempotent).
+# ---------------------------------------------------------------------------
+# The repository id per tier. Only `pbo init` (restic_init) creates a repo;
+# backup, batch, ingest and the host backup open the one that is there
+# (_restic_require) and stop when it is missing. A repo that does not open is
+# never "new": it is a disk that is not mounted, a path that changed, a backend
+# that is down, and a fresh empty repo there would take the night's backups
+# (and, as the cache, give offsite new chunker parameters, so every copy
+# uploads everything again). The id restic gives a repo at init
+# (`cat config`) is kept in STATE_DIR/repo-id/<tier> when init creates or
+# opens it, or when pbo first opens it after an upgrade (trust on first use: a
+# host that works goes on working), together with the place (the repo as the
+# config names it). A repo with another id at the SAME place is refused until
+# `pbo init` is run for it: that is the disk that did not come up, the empty
+# repo someone made there. A config that names another place was changed on
+# purpose (`pbo config set`, an edit): the repo there is recorded, with a
+# warning. A cache move takes the repo along, id and all.
+# ---------------------------------------------------------------------------
+_repo_id_file() { printf '%s/repo-id/%s' "${STATE_DIR%/}" "$1"; }
+
+# _repo_id_recorded <tier> → the id recorded for <tier> (empty: none)
+_repo_id_recorded() {
+    local f; f="$(_repo_id_file "$1")"
+    [[ -r "$f" ]] || return 0
+    head -n 1 -- "$f" 2>/dev/null | tr -cd '0-9a-f'
+}
+# _repo_id_place <tier> → the place recorded with it (the masked repo string)
+_repo_id_place() {
+    local f; f="$(_repo_id_file "$1")"
+    [[ -r "$f" ]] || return 0
+    sed -n 2p -- "$f" 2>/dev/null
+}
+
+# _repo_id_write <tier> <repo> <id> <why>: record it (atomic, 0600)
+_repo_id_write() {
+    local f; f="$(_repo_id_file "$1")"
+    # through the one atomic writer (lib/common.sh): flushed before and after
+    # the rename, so a power cut right after init never leaves an empty
+    # record that the next repo found there would fill
+    # (input by process substitution, not a pipe: _AW_ERR must reach this shell)
+    if _atomic_write --mkdir 0700 "$f" 0600 < <(printf '%s\n%s\n' "$3" "$(_mask_url "$2")"); then
+        audit_log "repo: $1 repo id ${3:0:12} recorded ($4)"
+        return 0
+    fi
+    log_warn "repo: could not record the $1 repo's id in $f ($_AW_ERR): pbo cannot tell this repo from another one at $(_mask_url "$2") until it can"
+    return 0
+}
+
+# _restic_repo_id_r <repo> → RID_R (the repo's id) and RID_WHY (restic's last
+# error line when the repo does not open). 1 = it does not open.
+RID_R='' RID_WHY=''
+_restic_repo_id_r() {
+    local errf out rc=0
+    RID_R='' RID_WHY='restic failed'
+    errf="$(mktemp)"
+    out="$(_restic "$1" --no-lock cat config 2>"$errf")" || rc=$?
+    local last; last="$(grep -v '^[[:space:]]*$' "$errf" 2>/dev/null | tail -n 1)"
+    [[ -z "$last" ]] || RID_WHY="$last"
+    rm -f "$errf"
+    (( rc == 0 )) || return 1
+    RID_R="$(jq -r '.id // empty' <<<"$out" 2>/dev/null | tr -cd '0-9a-f')"
+    [[ -n "$RID_R" ]] || { RID_WHY="its config has no id"; return 1; }
+    return 0
+}
+
+# _repo_verify <tier> <repo> → 0: the repo opens and is the recorded one
+# (recorded now when nothing was); 1: it does not open; 2: it has another id.
+# RV_MSG says why. A repo once verified is not asked again in this process.
+declare -gA RV_DONE=()
+RV_MSG=''
+_repo_verify() {
+    local tier="$1" repo="$2" rec
+    RV_MSG=''
+    [[ "${RV_DONE[$tier]:-}" == "$repo" ]] && return 0
+    if ! _restic_repo_id_r "$repo"; then
+        local gone=''; [[ "$tier" == cache ]] && gone="$(_cache_repo_gone_msg "$repo")"
+        if [[ -n "$gone" ]]; then RV_MSG="$gone"
+        elif [[ "$tier" == cache ]]; then
+            RV_MSG="the cache repo $(_mask_url "$repo") does not open ($RID_WHY): is the disk it is on mounted? pbo backs up into an existing repo only; 'pbo init' creates one"
+            local rp="${repo#local:}"
+            if [[ "$rp" == /* ]]; then
+                _mount_missing_r "$rp"
+                [[ -z "$MM_R" ]] || RV_MSG+=" ($MM_R is $MM_WHY)"
+            fi
+        else
+            RV_MSG="the offsite repo $(_mask_url "$repo") does not open ($RID_WHY): unreachable, wrong password, or not there? pbo backs up into an existing repo only; 'pbo init' creates one"
+        fi
+        return 1
+    fi
+    rec="$(_repo_id_recorded "$tier")"
+    if [[ -z "$rec" && "${DRY_RUN:-0}" == 1 ]]; then
+        :   # a dry run writes nothing; the first real run records it
+    elif [[ -z "$rec" ]]; then
+        _repo_id_write "$tier" "$repo" "$RID_R" "first opened by pbo ${PBO_COMMAND:-}"
+    elif [[ "$(_repo_id_place "$tier")" != "$(_mask_url "$repo")" ]]; then
+        # the config names another place than the record: changed on purpose
+        # (a cache move keeps the id, only the place is new)
+        [[ "$rec" == "$RID_R" || "${DRY_RUN:-0}" == 1 ]] \
+            || log_warn "repo: the $tier repo is $(_mask_url "$repo") now (the config changed), id ${RID_R:0:12}; it was $(_repo_id_place "$tier"), id ${rec:0:12}"
+        [[ "${DRY_RUN:-0}" == 1 ]] || _repo_id_write "$tier" "$repo" "$RID_R" "the config names this place now"
+    elif [[ "$rec" != "$RID_R" ]]; then
+        RV_MSG="the $tier repo at $(_mask_url "$repo") has the id ${RID_R:0:12}, but pbo backed up to ${rec:0:12} at this place ($(_repo_id_file "$tier")): it is another repo (a disk that was replaced or not mounted, an empty repo made there). If it is the repo to use from now on, 'pbo init' takes it"
+        return 2
+    fi
+    RV_DONE[$tier]="$repo"
+    return 0
+}
+
+# _restic_require <op>: the write repo (the cache in cached mode, else
+# offsite) opens and is the recorded one, or <op> stops: 69 when it does not
+# open, 78 when it is another repo. Nothing is created (see above). Offsite in
+# cached mode is not asked here: an offsite outage still leaves the backup in
+# the cache, and the copy verifies it (_upload_copy).
+_restic_require() {
+    local op="$1" tier=offsite repo rc=0
+    declare -F _cm_block >/dev/null && _cm_block "$op"
+    [[ -r "$RESTIC_PASSWORD_FILE" ]] || die "$EX_CONFIG" "$op: missing password file $RESTIC_PASSWORD_FILE (0600)"
+    repo="$(_restic_write_repo)"
+    [[ "$repo" == "${RESTIC_CACHE_REPO:-}" && "${LOCAL_REPO:-true}" == true ]] && tier=cache
+    [[ -n "$repo" ]] || die "$EX_CONFIG" "$op: no repo to back up to (RESTIC_OFFSITE_REPO is empty and LOCAL_REPO=false)"
+    _repo_verify "$tier" "$repo" || rc=$?
+    (( rc == 0 )) && return 0
+    (( rc == 2 )) && die "$EX_CONFIG" "$op: refused: $RV_MSG"
+    die "$EX_UNAVAILABLE" "$op: $RV_MSG"
+}
+
+# restic_init, init cache and/or offsite repo (onboarding, idempotent). The
+# one place a repo is created; it records the id of each repo it created or
+# opened (the operator's choice: a different one replaces the record, said
+# in the log and the audit log).
 restic_init() {
     declare -F _cm_block >/dev/null && _cm_block "restic init"
     [[ -r "$RESTIC_PASSWORD_FILE" ]] || die "$EX_CONFIG" "restic: missing password file $RESTIC_PASSWORD_FILE (0600)"
@@ -545,6 +740,7 @@ restic_init() {
         local cr="${RESTIC_CACHE_REPO#local:}"
         [[ "$cr" != "${CACHE_DIR%/}"/* ]] || _cache_dir_ensure init
         _restic_ensure "$RESTIC_CACHE_REPO" || _restic_init_die cache $?
+        _repo_id_take cache "$RESTIC_CACHE_REPO"
     fi
     if [[ "${OFFSITE_ENABLED:-true}" == "true" && -n "${RESTIC_OFFSITE_REPO:-}" ]]; then
         if [[ "${LOCAL_REPO:-true}" == "true" ]]; then
@@ -553,7 +749,19 @@ restic_init() {
         else
             _restic_ensure "$RESTIC_OFFSITE_REPO" || _restic_init_die offsite $?
         fi
+        _repo_id_take offsite "$RESTIC_OFFSITE_REPO"
     fi
+}
+
+# _repo_id_take <tier> <repo>: init's record of the repo it made or opened
+_repo_id_take() {
+    local rec
+    _restic_repo_id_r "$2" || { log_warn "restic: the $1 repo was set up but its id could not be read ($RID_WHY); the first backup records it"; return 0; }
+    rec="$(_repo_id_recorded "$1")"
+    [[ "$rec" == "$RID_R" && "$(_repo_id_place "$1")" == "$(_mask_url "$2")" ]] && return 0
+    [[ -z "$rec" || "$rec" == "$RID_R" ]] || log_warn "restic: the $1 repo at $(_mask_url "$2") has the id ${RID_R:0:12}; pbo backed up to ${rec:0:12} until now. From now on it backs up to this one"
+    _repo_id_write "$1" "$2" "$RID_R" "init"
+    RV_DONE[$1]="$2"
 }
 
 # ---------------------------------------------------------------------------
@@ -567,14 +775,27 @@ restic_init() {
 # guest's name from <base>.conf, lib/guest.sh) and --host <node>; in cached mode a restic copy of that one snapshot to offsite;
 # then the loose archive is removed (it lives in the repo now). <label> prefixes
 # the progress lines ("backup", "ingest"); empty = quiet (batch).
-# Returns 0 on success. On failure returns 1 and leaves the archive in
-# <dumpdir>, with UD_STAGE=backup|copy (the step that failed) and UD_LOCK (the
-# restic lock holder when the repo was locked, else empty). UD_KEEP = keep tag,
-# UD_NAME = the guest name the snapshot records (name=/nameb64= tag, may be empty).
-UD_STAGE="" UD_LOCK="" UD_KEEP="" UD_NAME=""
+# Returns 0 on success. On failure returns 1 with UD_STAGE=backup|copy (the
+# step that failed), UD_LOCK (the restic lock holder when the repo was locked,
+# else empty) and UD_MSG (more on why, may be empty). backup: nothing is in a
+# repo and the archive stays in <dumpdir>. copy: the snapshot is in the cache,
+# not offsite; the loose archive is gone (it is in the cache repo, and a
+# plaintext dump has no business staying) and the snapshot is recorded for the
+# retry (_copy_pending_mark: `ingest --pending`, run-schedule). UD_KEEP = keep
+# tag, UD_NAME = the guest name the snapshot records (name=/nameb64= tag, may
+# be empty).
+#
+# restic's exit 3 ("snapshot created, but some files could not be read") is
+# a failure here, never a warning: the snapshot holds one archive written just
+# before, and one that was not read whole is no restore point. The snapshot
+# restic made is forgotten again, so a retry does not leave two snapshots of
+# one ts (retention would count both). The host backup (lib/host.sh) treats
+# exit 3 as a warning on purpose: its files are independent, one unreadable
+# file does not make the others worthless.
+UD_STAGE="" UD_LOCK="" UD_KEEP="" UD_NAME="" UD_MSG=""
 _upload_dumpdir() {
     local vmid="$1" gtype="$2" dumpdir="$3" base="$4" ts="$5" jobfile="$6" label="${7:-}"
-    UD_STAGE="" UD_LOCK="" UD_KEEP="" UD_NAME=""
+    UD_STAGE="" UD_LOCK="" UD_KEEP="" UD_NAME="" UD_MSG=""
     local wrepo; wrepo="$(_restic_write_repo)"
     local keep; keep="$(_guest_keep_tag "$vmid")"
     local ktag=(); [[ -n "$keep" ]] && ktag=(--tag "keep=$keep")
@@ -591,25 +812,163 @@ _upload_dumpdir() {
     local ntag=(); [[ -n "$GNT_TAG" ]] && ntag=(--tag "$GNT_TAG")
     UD_NAME="$GNT_NAME"
     [[ -n "$label" ]] && log_info "$label $vmid: restic backup → $wrepo (tags vmid=$vmid,ts=$ts${keep:+,keep=$keep}${GNT_TAG:+,$GNT_TAG})"
-    if ! run_stream "$jobfile" "restic-backup[$vmid]" -- \
+    local brc=0
+    run_stream "$jobfile" "restic-backup[$vmid]" -- \
             _restic_w "$wrepo" backup "$dumpdir" \
                 --tag "vmid=$vmid" --tag "ts=$ts" --tag "type=$gtype" "${ktag[@]+"${ktag[@]}"}" "${ntag[@]+"${ntag[@]}"}" \
-                --host "$(_local_node)"; then
+                --host "$(_local_node)" || brc=$?
+    if (( brc != 0 )); then
         UD_STAGE=backup; UD_LOCK="$(_restic_lock_msg "$jobfile")" || true
+        (( brc == 3 )) && _ud_forget_partial "$wrepo" "$vmid" "$ts"
         return 1
     fi
     # cached mode: copy the new snapshot → offsite
-    if [[ "${LOCAL_REPO:-true}" == "true" && "${OFFSITE_ENABLED:-true}" == "true" && -n "${RESTIC_OFFSITE_REPO:-}" ]]; then
-        [[ -n "$label" ]] && log_info "$label $vmid: restic copy cache → offsite"
-        if ! run_stream "$jobfile" "restic-copy[$vmid]" -- \
-                _restic_w "$RESTIC_OFFSITE_REPO" copy --from-repo "$RESTIC_CACHE_REPO" --tag "vmid=$vmid,ts=$ts"; then
-            UD_STAGE=copy; UD_LOCK="$(_restic_lock_msg "$jobfile")" || true
-            return 1
-        fi
+    if ! _upload_copy "$vmid" "$ts" "$jobfile" "$label"; then
+        UD_STAGE=copy
+        rm -f "${dumpdir}"/vzdump-* 2>/dev/null || true
+        _copy_pending_mark "$vmid" "$ts"
+        return 1
     fi
     # clean up the loose archive (now lives in the repo)
     rm -f "${dumpdir}"/vzdump-* 2>/dev/null || true
     return 0
+}
+
+# _ud_forget_partial <repo> <vmid> <ts>: restic exited 3 (some files not
+# read): forget the snapshot it made of this archive (see _upload_dumpdir).
+# An append-only offsite (OFFSITE_APPEND_ONLY) is never forgotten in from this
+# host (_forget_allowed): the incomplete snapshot stays there, and the
+# janitor's retention removes it (it is the older of two snapshots of one ts
+# once the retry succeeds).
+_ud_forget_partial() {
+    local repo="$1" vmid="$2" ts="$3" id
+    id="$(_restic_snap_id "$repo" "$vmid" "$ts")"
+    [[ -n "$id" ]] || return 0
+    if ! _forget_allowed "$repo"; then
+        UD_MSG="restic could not read every file (exit 3): the incomplete snapshot ${id:0:8} stays for the janitor (offsite is append-only); a retry does not count it as done"
+        audit_log "upload vmid=$vmid ts=$ts: incomplete snapshot ${id:0:8} left for the janitor (restic exit 3, offsite append-only)"
+        log_warn "upload $vmid: $UD_MSG"
+        return 0
+    fi
+    if _restic_w "$repo" forget "$id" >/dev/null 2>&1; then
+        UD_MSG="restic could not read every file (exit 3): the incomplete snapshot ${id:0:8} was forgotten again"
+        audit_log "upload vmid=$vmid ts=$ts: incomplete snapshot ${id:0:8} forgotten (restic exit 3)"
+    else
+        UD_MSG="restic could not read every file (exit 3), and the incomplete snapshot ${id:0:8} could not be forgotten: remove it ('restic forget ${id:0:8}'); a retry does not count it as done"
+    fi
+    log_warn "upload $vmid: $UD_MSG"
+}
+
+# _upload_copy <vmid> <ts> <jobfile> [label] → 0: the snapshot vmid=,ts= was
+# copied cache → offsite, or there is no offsite to copy to (not cached
+# mode). 1: it was not (UD_LOCK, UD_MSG). The offsite repo must be the
+# recorded one (_repo_verify): a copy never goes into another repo that
+# happens to answer at that address.
+_upload_copy() {
+    local vmid="$1" ts="$2" jobfile="$3" label="${4:-}"
+    _copy_offsite_on || return 0
+    if ! _repo_verify offsite "$RESTIC_OFFSITE_REPO"; then
+        UD_MSG="$RV_MSG"; log_warn "copy $vmid: $RV_MSG"
+        return 1
+    fi
+    [[ -n "$label" ]] && log_info "$label $vmid: restic copy cache → offsite"
+    if ! run_stream "$jobfile" "restic-copy[$vmid]" -- \
+            _restic_w "$RESTIC_OFFSITE_REPO" copy --from-repo "$RESTIC_CACHE_REPO" --tag "vmid=$vmid,ts=$ts"; then
+        UD_LOCK="$(_restic_lock_msg "$jobfile")" || true
+        return 1
+    fi
+    return 0
+}
+
+# _copy_offsite_on: cached mode with an offsite tier (each new cache snapshot
+# is copied there)
+_copy_offsite_on() {
+    [[ "${LOCAL_REPO:-true}" == "true" && "${OFFSITE_ENABLED:-true}" == "true" && -n "${RESTIC_OFFSITE_REPO:-}" ]]
+}
+
+# _restic_snap_id <repo> <vmid> <ts> → the id of the newest snapshot with those
+# tags (empty when there is none or the repo cannot be read).
+_restic_snap_id() {
+    _restic_snap_id_r "$@" || true
+    printf '%s' "$RSI_R"
+}
+# _restic_snap_id_r <repo> <vmid> <ts> → RSI_R (as above); 1 = the repo could
+# not be read, which is not "no such snapshot"
+RSI_R=''
+_restic_snap_id_r() {
+    local out
+    RSI_R=''
+    out="$(_restic "$1" --no-lock snapshots --json --tag "vmid=$2,ts=$3" 2>/dev/null)" || return 1
+    jq -e 'type == "array"' >/dev/null 2>&1 <<<"$out" || return 1
+    RSI_R="$(jq -r 'if length > 0 then (max_by(.time) | .id // empty) else empty end' <<<"$out" 2>/dev/null)" || RSI_R=''
+    return 0
+}
+
+# _restic_snap_has <repo> <id> <name> <size>: 0 = the snapshot holds a file
+# <name> of <size> bytes (an archive read whole), anywhere in it (the path
+# depends on where CACHE_DIR was); 1 = it does not; 2 = the snapshot could not
+# be listed (network, I/O, lock), which is not "absent": a caller must not
+# forget a snapshot on that.
+_restic_snap_has() {
+    local out
+    out="$(_restic "$1" --no-lock ls --json "$2" 2>/dev/null)" || return 2
+    jq -e -s --arg n "$3" --argjson s "$4" 'any(.[]; .type? == "file" and .name? == $n and .size? == $s)' >/dev/null 2>&1 <<<"$out"
+}
+
+# _forget_allowed <repo>: this host may forget snapshots in <repo>. Not in an
+# append-only offsite (OFFSITE_APPEND_ONLY, lib/appendonly.sh), which only the
+# janitor prunes; the write repo is that offsite in offsite-only mode.
+_forget_allowed() {
+    ! { [[ -n "${RESTIC_OFFSITE_REPO:-}" && "$1" == "$RESTIC_OFFSITE_REPO" ]] && _offsite_append_only; }
+}
+
+# --- offsite copies that wait for a retry ------------------------------------
+# A snapshot that reached the cache but not offsite is recorded as an empty
+# file STATE_DIR/ingest-copy/<vmid>_<ts> (the name since 0.6, when only ingest
+# recorded them; backup, batch and the host backup do too since then).
+# `pbo ingest --pending` copies exactly the recorded snapshots (never an
+# unfiltered copy: that would bring back what offsite retention removed on
+# purpose), run-schedule runs it first, the cache retention keeps every
+# recorded snapshot until it is offsite (_tier_forget), and doctor counts them.
+_copy_pending_dir() { printf '%s/ingest-copy' "${STATE_DIR%/}"; }
+
+# _copy_pending_mark <vmid> <ts>
+_copy_pending_mark() {
+    local d; d="$(_copy_pending_dir)"
+    if ( umask 077; mkdir -p -- "$d" && : > "$d/${1}_${2}" ) 2>/dev/null; then
+        log_info "upload $1: ts=$2 is in the cache, not offsite: recorded for the retry ('pbo ingest --pending', the next run-schedule)"
+    else
+        log_warn "upload $1: could not record ts=$2 for 'pbo ingest --pending' in $d; it is in the cache only: copy it by hand (restic copy --tag vmid=$1,ts=$2)"
+    fi
+}
+
+# _copy_pending_list → the recorded <vmid>_<ts> names, oldest first.
+_copy_pending_list() {
+    local d; d="$(_copy_pending_dir)"
+    [[ -d "$d" ]] || return 0
+    find "$d" -maxdepth 1 -type f -name '*_*' -printf '%T@ %f\n' 2>/dev/null | sort -n | cut -d' ' -f2- || true
+}
+
+# _copy_pending_valid <name> → CPV_VMID, CPV_TS: a record's name is
+# <vmid>_<ts>, vmid a guest's or host-<node>
+_copy_pending_valid() {
+    local tsre='^[0-9]{4}_[0-9]{2}_[0-9]{2}-[0-9]{2}_[0-9]{2}_[0-9]{2}$'
+    CPV_VMID="${1%%_*}" CPV_TS="${1#*_}"
+    [[ "$CPV_VMID" =~ ^([0-9]{1,9}|host-[A-Za-z0-9.-]{1,63})$ && "$CPV_TS" =~ $tsre ]]
+}
+
+# _copy_pending_protect_r → CPP_R: "vmid=X ts=Y" per recorded snapshot, one
+# per line (empty: nothing recorded); what the cache retention must keep.
+# With no offsite tier (_copy_offsite_on false) the records are inert: there
+# is nothing to copy to, so they pin nothing (ingest --pending removes them).
+_copy_pending_protect_r() {
+    local m
+    CPP_R=''
+    _copy_offsite_on || return 0
+    while IFS= read -r m; do
+        [[ -n "$m" ]] && _copy_pending_valid "$m" || continue
+        CPP_R+="vmid=$CPV_VMID ts=$CPV_TS"$'\n'
+    done < <(_copy_pending_list)
 }
 
 # ---------------------------------------------------------------------------
@@ -618,7 +977,7 @@ _upload_dumpdir() {
 rdo_backup() {
     local vmid="$1"
     local mode; mode="$(_effective_mode "$vmid")"
-    local gtype; gtype="$(_guest_type "$vmid")" || gtype="lxc"   # lxc | qemu
+    local gtype; gtype="$(_guest_type "$vmid")" || gtype=""   # lxc | qemu; the archive decides (below)
     local dumpdir="${CACHE_DIR}/${vmid}"
     local job_id; job_id="backup-${vmid}-$(date +%Y%m%d-%H%M%S)"
     local jobfile="${JOBS_DIR}/${job_id}.log"
@@ -629,27 +988,47 @@ rdo_backup() {
         return "$EX_OK"
     fi
 
-    restic_init
+    # the repo must be there: a backup never creates one (_restic_require)
+    _restic_require backup
     # A killed previous run can leave a stale restic lock; clear it if no live
     # pbo run holds it, so one crash doesn't wedge every future backup.
     _restic_stale_unlock "$(_restic_write_repo)"
-    [[ "${LOCAL_REPO:-true}" == "true" && "${OFFSITE_ENABLED:-true}" == "true" && -n "${RESTIC_OFFSITE_REPO:-}" ]] && _restic_stale_unlock "$RESTIC_OFFSITE_REPO"
+    _copy_offsite_on && _restic_stale_unlock "$RESTIC_OFFSITE_REPO"
+    # an ingest of this guest that was cut off after it took the archive out
+    # of the spool: the archive goes back there before the dump dir is emptied.
+    # When it cannot, the archive is the only copy of a dump that never reached
+    # a repo: stop here rather than let the rm below delete it.
+    _ingest_inflight_recover "$vmid" \
+        || die "$EX_CANTCREAT" "backup $vmid: an interrupted ingest left an archive in $dumpdir that cannot go back to the spool (see above); it is not removed, move it by hand"
     # Clean dumpdir → snapshot content = exactly this run's archive+sidecar.
     rm -f "${dumpdir}"/vzdump-* 2>/dev/null || true
     mkdir -p "$dumpdir" "$JOBS_DIR"
     _cache_dir_protect "$vmid"   # the dump is plaintext; an unprivileged CT's tar still gets through
 
     # 1. vzdump UNCOMPRESSED (restic compresses itself → dedup works)
+    # the chained hook (VZDUMP_CHAIN_HOOK, lib/backup.sh) runs through pbo's
+    # own hook; one pbo refuses fails the guest here, before vzdump touches it
+    _chain_hook_script_r || die "$EX_CONFIG" "backup $vmid: VZDUMP_CHAIN_HOOK refused: $CHK_WHY (pbo doctor)"
     log_info "backup $vmid: vzdump ($mode, uncompressed) → $dumpdir"
+    # stop mode: a guest that runs now must run again afterwards (lib/guest.sh)
+    _stopmode_begin "${gtype:-lxc}" "$vmid" "$mode"
     if ! run_stream "$jobfile" "vzdump[$vmid]" -- \
-            vzdump "$vmid" --mode "$mode" --compress 0 --dumpdir "$dumpdir"; then
+            vzdump "$vmid" --mode "$mode" --compress 0 --dumpdir "$dumpdir" "${VZS_R[@]+"${VZS_R[@]}"}"; then
+        _stopmode_end "backup" || true
+        # what a failed dump left (a partial archive, plaintext) goes
+        rm -f "${dumpdir}"/vzdump-* 2>/dev/null || true
         die "$EX_SOFTWARE" "vzdump failed for vmid $vmid (see $jobfile)"
     fi
+    _stopmode_end "backup" || true
     # lxc → .tar, qemu → .vma (both uncompressed via --compress 0)
     local archive; archive="$(_newest_dump "$dumpdir" "$vmid")"
-    [[ -n "$archive" && -f "$archive" ]] || die "$EX_SOFTWARE" "no uncompressed vzdump archive (.tar/.vma) in $dumpdir"
+    if [[ -z "$archive" || ! -f "$archive" ]]; then
+        rm -f "${dumpdir}"/vzdump-* 2>/dev/null || true
+        die "$EX_SOFTWARE" "no uncompressed vzdump archive (.tar/.vma) in $dumpdir after vzdump of vmid $vmid (see $jobfile)"
+    fi
     local base; base="$(basename "$archive")"
     local ts; ts="$(_archive_ts "$base")"; [[ -n "$ts" ]] || ts="$(date +%Y_%m_%d-%H_%M_%S)"
+    _archive_gtype_r "$vmid" "$base" "$gtype" "backup $vmid"; gtype="$AGT_R"
     # config sidecar for restore (lxc: unprivileged/bind-mounts; qemu: disks)
     _g_config "$gtype" "$vmid" > "${archive}.conf" 2>/dev/null || true
 
@@ -661,11 +1040,14 @@ rdo_backup() {
     [[ -n "$owner_job" ]] && log_warn "backup $vmid: guest $vmid is owned by PVE job $owner_job; this is an extra backup"
     if ! _upload_dumpdir "$vmid" "$gtype" "$dumpdir" "$base" "$ts" "$jobfile" backup; then
         if [[ "$UD_STAGE" == backup ]]; then
+            # nothing reached a repo: the dump goes (plaintext; the next run makes a new one)
+            rm -f "${dumpdir}"/vzdump-* 2>/dev/null || true
             [[ -n "$UD_LOCK" ]] && die "$EX_TEMPFAIL" "restic backup of $base failed: repo locked ($UD_LOCK), see $jobfile"
-            die "$EX_SOFTWARE" "restic backup failed for $base (see $jobfile)"
+            die "$EX_SOFTWARE" "restic backup failed for $base${UD_MSG:+: $UD_MSG} (see $jobfile)"
         fi
-        [[ -n "$UD_LOCK" ]] && die "$EX_TEMPFAIL" "restic copy → offsite for vmid $vmid failed: repo locked ($UD_LOCK), see $jobfile"
-        die "$EX_UNAVAILABLE" "restic copy → offsite failed for vmid $vmid"
+        local why="the next run-schedule or 'pbo ingest --pending' copies it"
+        [[ -n "$UD_LOCK" ]] && die "$EX_TEMPFAIL" "restic copy → offsite for vmid $vmid failed: repo locked ($UD_LOCK); ts=$ts is in the cache, $why (see $jobfile)"
+        die "$EX_UNAVAILABLE" "restic copy → offsite failed for vmid $vmid${UD_MSG:+: $UD_MSG}; ts=$ts is in the cache, $why (see $jobfile)"
     fi
 
     local rrepo; rrepo="$(_restic_read_repo)"
@@ -679,7 +1061,7 @@ rdo_backup() {
 }
 
 # ---------------------------------------------------------------------------
-# list, emit the SAME envelope as the tar engine ({archives:[...]}) so the UI is untouched.
+# list: the guest snapshots as archives ({archives:[...]}, the JSON contract).
 # ---------------------------------------------------------------------------
 # _list_archives_json <repo> [vmid] [extra:0|1]: the repo's guest snapshots as a
 # JSON array of archives (the `list` fields; name is the guest name the snapshot
@@ -800,22 +1182,94 @@ _archives_name_fill() {
 # ---------------------------------------------------------------------------
 # extraction: fetch+verify a snapshot to <target>, echo the tar path.
 # ---------------------------------------------------------------------------
+# SCRATCH_RM: the directory this run extracts an archive into, as large as the
+# guest. The exit handler (pbo _pbo_on_exit) removes it whatever ends the run:
+# a die, an errexit, SIGTERM; the run itself clears it once it is done with
+# it (_scratch_clear), or keeps it when it is the result (_scratch_keep: fetch).
+SCRATCH_RM=''
+_scratch_set()   { SCRATCH_RM="$1"; }
+_scratch_clear() { [[ -z "$SCRATCH_RM" ]] || rm -rf -- "$SCRATCH_RM" 2>/dev/null || true; SCRATCH_RM=''; }
+_scratch_keep()  { SCRATCH_RM=''; }
+
+# _rx_err_tail <stderr> <rc>: the last lines restic wrote to stderr on one
+# line, credentials masked: the cause of a failed read (a refused login, a
+# network error, a lock, a damaged pack), which a bare "failed" hides.
+_rx_err_tail() {
+    local t
+    # with --json restic (0.17 and later) writes its fatal error as a JSON
+    # object on stderr: its message, not the object
+    t="$(jq -Rr '(fromjson? // .) | if type == "object" then (.message // tostring) else tostring end' <<<"$1" 2>/dev/null)" || t="$1"
+    t="$(awk 'NF { a[n++] = $0 } END { s = (n > 4) ? n - 4 : 0; for (i = s; i < n; i++) printf "%s%s", (i > s ? " | " : ""), a[i] }' <<<"$t")"
+    [[ -n "$t" ]] || t="restic exited $2"
+    _mask_url "$t"
+}
+
+# _restic_restore_tiers <vmid> <ts> <target|""> [restic restore args...]
+# Restores the newest snapshot tagged vmid=<vmid>,ts=<ts> into <target>,
+# reading the tiers of _read_tiers_r in turn; a <target> of "" only looks the
+# snapshot up (a dry run). A tier whose repo does not open, that lacks the
+# snapshot, or whose restore fails (restic checks every blob it reads: a
+# damaged pack fails here) is logged with restic's own error, what the attempt
+# left in <target> is removed, and the next tier is tried. Sets RX_TIER,
+# RX_REPO and RX_ID (the snapshot read). On failure RX_EXIT is 69 when no tier
+# could be read at all (a target that is down, a refused login: not "no such
+# snapshot") and 65 otherwise, and RX_WHY says what each tier did; the caller
+# reports it.
+RX_TIER='' RX_REPO='' RX_ID='' RX_EXIT=0 RX_WHY=''
+_restic_restore_tiers() {
+    local vmid="$1" ts="$2" target="$3"; shift 3
+    local t repo out err errf rc id i=0 readable=0 next
+    local -a fails=()
+    RX_TIER='' RX_REPO='' RX_ID='' RX_EXIT=0 RX_WHY=''
+    _read_tiers_r
+    for t in "${RT_R[@]}"; do
+        repo="$(_tier_repo "$t")"
+        i=$((i+1)); next=''; (( i < ${#RT_R[@]} )) && next="${RT_R[i]}"
+        # the lookup; its stderr is the cause when the repo does not open
+        errf="$(mktemp 2>/dev/null)" || errf=''
+        rc=0; out="$(_restic "$repo" --no-lock snapshots --json --tag "vmid=$vmid,ts=$ts" 2>"${errf:-/dev/null}")" || rc=$?
+        err=''; [[ -z "$errf" ]] || { err="$(cat -- "$errf" 2>/dev/null)"; rm -f -- "$errf"; }
+        if (( rc != 0 )) || ! jq -e 'type == "array"' >/dev/null 2>&1 <<<"$out"; then
+            fails+=("the $t tier ($(_mask_url "$repo")) could not be read: $(_rx_err_tail "$err" "$rc")")
+        else
+            readable=1
+            id="$(jq -r 'if length > 0 then (max_by(.time) | .id // empty) else empty end' <<<"$out" 2>/dev/null)" || id=''
+            if [[ -z "$id" ]]; then
+                fails+=("no snapshot vmid=$vmid ts=$ts in the $t tier ($(_mask_url "$repo"))")
+            elif [[ -z "$target" ]]; then
+                RX_TIER="$t" RX_REPO="$repo" RX_ID="$id"; break
+            else
+                log_info "restic restore snapshot ${id:0:8} from the $t tier → $target (verifies on read-out)"
+                mkdir -p "$target"
+                rc=0; err="$(_restic "$repo" restore "$id" --target "$target" "$@" 2>&1 >/dev/null)" || rc=$?
+                if (( rc == 0 )); then RX_TIER="$t" RX_REPO="$repo" RX_ID="$id"; break; fi
+                fails+=("restic restore of snapshot ${id:0:8} from the $t tier failed: $(_rx_err_tail "$err" "$rc")")
+                # what the failed attempt wrote: the next tier starts from an empty target
+                find "$target" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2>/dev/null || true
+            fi
+        fi
+        [[ -z "$next" ]] || log_warn "restore: ${fails[${#fails[@]}-1]}; trying the $next tier"
+    done
+    if [[ -n "$RX_ID" ]]; then
+        if (( i > 1 )); then log_warn "restore: snapshot vmid=$vmid ts=$ts read from the $RX_TIER tier ($(_mask_url "$RX_REPO")), not the ${RT_R[0]} tier"
+        else log_info "restore: snapshot vmid=$vmid ts=$ts read from the $RX_TIER tier ($(_mask_url "$RX_REPO"))"; fi
+        return 0
+    fi
+    RX_EXIT="$EX_DATAERR"; (( readable )) || RX_EXIT="$EX_UNAVAILABLE"
+    RX_WHY="$(printf '%s; ' "${fails[@]}")"; RX_WHY="${RX_WHY%; }"
+    return 1
+}
+
 # Sets the GLOBAL RX_TAR (NOT via stdout, log_info goes to stdout in non-json
-# mode and would pollute command substitution → broken pct-restore path).
+# mode and would pollute command substitution → broken pct-restore path), and
+# RX_TIER and the rest as _restic_restore_tiers does.
 RX_TAR=""
 _restic_extract() {            # _restic_extract <vmid> <ts> <target> → RX_TAR
     local vmid="$1" ts="$2" target="$3"
     RX_TAR=""
-    local repo; repo="$(_restic_read_repo)"
-    mkdir -p "$target"
-    local id
-    id="$(_restic "$repo" snapshots --json --tag "vmid=$vmid,ts=$ts" 2>/dev/null | jq -r '.[-1].short_id // empty')"
-    [[ -n "$id" ]] || { log_error "restic: no snapshot vmid=$vmid ts=$ts in $repo"; return 1; }
-    log_info "restic restore snapshot $id → $target (verifies on read-out)"
-    _restic "$repo" restore "$id" --target "$target" >/dev/null 2>&1 \
-        || { log_error "restic restore failed (snap $id)"; return 1; }
+    _restic_restore_tiers "$vmid" "$ts" "$target" || return 1
     RX_TAR="$(find "$target" -type f \( -name 'vzdump-*.tar' -o -name 'vzdump-*.vma' \) | head -1)"
-    [[ -n "$RX_TAR" ]] || { log_error "restic: no vzdump archive (.tar/.vma) in restored snapshot $id"; return 1; }
+    [[ -n "$RX_TAR" ]] || { RX_EXIT="$EX_DATAERR" RX_WHY="no vzdump archive (.tar/.vma) in snapshot ${RX_ID:0:8} of the $RX_TIER tier"; return 1; }
     return 0
 }
 
@@ -840,24 +1294,6 @@ _conf_unpriv() {
 # ---------------------------------------------------------------------------
 # restore, restic → pct restore to a NEW vmid (never overwrite).
 # ---------------------------------------------------------------------------
-# _restore_link_down <type> <vmid>: set link_down=1 on every netN. RLD_STATE is
-# "disconnected", or "none" when the guest has no network. Fails if any
-# interface could not be changed (the caller then does not start the guest).
-_restore_link_down() {
-    local t="$1" id="$2" k v line tool=pct n=0
-    [[ "$t" == qemu ]] && tool=qm
-    while IFS= read -r line; do
-        k="${line%%:*}"; v="${line#*: }"
-        v="$(sed -E 's/(^|,)link_down=[01]//; s/^,//' <<<"$v"),link_down=1"
-        "$tool" set "$id" "--$k" "$v" >/dev/null 2>&1 || return 1
-        n=$((n+1))
-    done < <("$tool" config "$id" 2>/dev/null | grep -E '^net[0-9]+: ')
-    # verify: no interface may be left up
-    "$tool" config "$id" 2>/dev/null | grep -E '^net[0-9]+: ' | grep -vq 'link_down=1' && return 1
-    RLD_STATE=disconnected; (( n )) || RLD_STATE=none
-    return 0
-}
-
 # _restore_isolate <type> <vmid>: an isolated copy next to the running original,
 # under the test-restore allowlist (lib/testrestore.sh) except that its NICs
 # stay, disconnected. Done under a config lock so the copy cannot be started
@@ -920,13 +1356,18 @@ rdo_restore() {
         die "$EX_USAGE" "--keep-network: guest $src still exists in the cluster; restore isolated (the default), or remove $src first"
     fi
     if [[ "${DRY_RUN:-0}" == 1 ]]; then
-        log_info "[dry-run] restic restore $src ($ts) → new vmid $newid"
-        [[ "${JSON_OUTPUT:-0}" == 1 ]] && json_result "dry_run" "true" "vmid" "$src" "target_vmid" "$newid"
+        _read_tiers_r
+        log_info "[dry-run] restic restore $src ($ts) from the ${RT_R[*]} tier → new vmid $newid"
+        [[ "${JSON_OUTPUT:-0}" == 1 ]] && json_result "dry_run" "true" "vmid" "$src" "target_vmid" "$newid" "tiers" "${RT_R[*]}"
         return "$EX_OK"
     fi
     _cache_dir_ensure restore   # the archive is extracted below it (also for the preview)
+    # The extracted archive is as large as the guest: removed on every way out,
+    # a die or SIGTERM too (the exit handler, _scratch_set)
     local rdir="${CACHE_DIR}/restore-${newid}"; rm -rf "$rdir"
-    _restic_extract "$src" "$ts" "$rdir" || die "$EX_DATAERR" "restic extraction failed"
+    _scratch_set "$rdir"
+    _restic_extract "$src" "$ts" "$rdir" || die "$RX_EXIT" "restore of $src ($ts) failed: $RX_WHY"
+    local tier="$RX_TIER"
     local tar="$RX_TAR"
     local gtype; gtype="$(_guest_type_from_archive "$tar")"
     [[ -n "$storage" ]] || storage="$(_default_storage "$gtype")"
@@ -939,32 +1380,32 @@ rdo_restore() {
         cmd=(pct restore "$newid" "$tar" --storage "$storage" --unprivileged "$unpriv")
         # a privileged container is root on the host: Proxmox reserves creating one
         # for root; a wrapper acting for a Proxmox user passes --restricted unless
-        # that user has Sys.Modify
+        # that user has Sys.Modify (pbo checks no permission itself: the flag is
+        # the caller's own limit)
         if [[ "$unpriv" != 1 && "${RESTORE_RESTRICTED:-0}" == 1 ]]; then
-            rm -rf "$rdir" 2>/dev/null || true
             die "$EX_USAGE" "restore: $src is a privileged container; restoring it requires Sys.Modify on / (or the CLI)"
         fi
     fi
     if [[ "$yes" != "1" ]]; then
         log_info "restore (preview, run with --yes): ${cmd[*]}"
         [[ "${JSON_OUTPUT:-0}" == 1 ]] && json_result "planned" "true" "vmid" "$src" \
-            "target_vmid" "$newid" "storage" "$storage" "restore_command" "${cmd[*]}"
-        rm -rf "$rdir" 2>/dev/null || true
+            "target_vmid" "$newid" "storage" "$storage" "restore_command" "${cmd[*]}" "tier" "$tier"
+        _scratch_clear
         return "$EX_OK"
     fi
     local jobfile; jobfile="${JOBS_DIR}/restore-${newid}-$(date +%Y%m%d-%H%M%S).log"
-    audit_log "restore src=$src ts=$ts target=$newid storage=$storage unprivileged=$unpriv engine=restic"
+    audit_log "restore src=$src ts=$ts target=$newid storage=$storage unprivileged=$unpriv engine=restic tier=$tier"
     if ! run_stream "$jobfile" "${gtype}-restore[$newid]" -- "${cmd[@]}"; then
         die "$EX_SOFTWARE" "${gtype} restore failed for target $newid (see $jobfile)"
     fi
-    rm -rf "$rdir" 2>/dev/null || true
+    _scratch_clear
     # --start: boot the copy. Its network config is the original's (same
     # MAC/IP), so unless --keep-network every interface is set link_down=1 first:
     # the copy runs, but cannot clash with the guest it was taken from.
     local started=false network=unchanged stripped=""
-    # --isolate (for a wrapper acting for a Proxmox user, unless --keep-network): the same
-    # isolation for a copy that is NOT started, so nobody can start it later with
-    # host bindings a Proxmox user could not have created (pct restore ran as root).
+    # Without --start the copy is isolated too (RESTORE_ISOLATE: the default,
+    # unless --keep-network), so nobody can start it later with host bindings
+    # a Proxmox user could not have created (pct restore ran as root).
     if [[ "${RESTORE_ISOLATE:-0}" == 1 || ( "${RESTORE_START:-0}" == 1 && "${RESTORE_KEEP_NET:-0}" != 1 ) ]]; then
         _restore_isolate "$gtype" "$newid"; network="$RLD_STATE"; stripped="${TR_STRIPPED[*]:-}"
     fi
@@ -978,9 +1419,9 @@ rdo_restore() {
     fi
     if [[ "${JSON_OUTPUT:-0}" == 1 ]]; then
         json_result "restored" "true" "vmid" "$src" "target_vmid" "$newid" "storage" "$storage" "type" "$gtype" "engine" "restic" \
-            "started:b" "$started" "network" "$network" "stripped" "$stripped"
+            "tier" "$tier" "started:b" "$started" "network" "$network" "stripped" "$stripped"
     else
-        log_info "restore: DONE → $( [[ "$gtype" == qemu ]] && echo VM || echo CT ) $newid (restic, $gtype, storage=$storage)$( [[ "$started" == true ]] && echo ", started, network $network")"
+        log_info "restore: DONE → $( [[ "$gtype" == qemu ]] && echo VM || echo CT ) $newid (restic, $tier tier, $gtype, storage=$storage)$( [[ "$started" == true ]] && echo ", started, network $network")"
     fi
     return "$EX_OK"
 }
@@ -990,13 +1431,21 @@ rdo_restore() {
 # ---------------------------------------------------------------------------
 rdo_test_restore() {
     local vmid="$1"
-    local repo; repo="$(_restic_read_repo)"
+    # One tier, and no fallback (RX_STRICT): the test proves the tier it reads
+    # (offsite when it is enabled, or the one --tier names), and a fallback
+    # would record a pass while that tier cannot be restored from.
+    local RX_STRICT=1
+    _read_tiers_r
+    local tier="${RT_R[0]}" repo; repo="$(_tier_repo "$tier")"
     # newest snapshot of the guest (by its ts= tag), kept whole for the evidence record
-    local snap ts
-    snap="$(_restic "$repo" snapshots --json --tag "vmid=$vmid" 2>/dev/null \
-        | jq -c '[ .[] | . + {pbo_ts: ((.tags // []) | map(select(startswith("ts=")))[0] // "" | sub("ts=";""))}
-                   | select(.pbo_ts != "") ] | sort_by(.pbo_ts) | last // empty' 2>/dev/null)" \
-        || die "$EX_UNAVAILABLE" "test-restore: repo $(_mask_url "$repo") not readable"
+    local snap ts out errf err rc=0
+    errf="$(mktemp 2>/dev/null)" || errf=''
+    out="$(_restic "$repo" snapshots --json --tag "vmid=$vmid" 2>"${errf:-/dev/null}")" || rc=$?
+    err=''; [[ -z "$errf" ]] || { err="$(cat -- "$errf" 2>/dev/null)"; rm -f -- "$errf"; }
+    (( rc == 0 )) || die "$EX_UNAVAILABLE" "test-restore: the $tier tier ($(_mask_url "$repo")) could not be read: $(_rx_err_tail "$err" "$rc")"
+    snap="$(jq -c '[ .[] | . + {pbo_ts: ((.tags // []) | map(select(startswith("ts=")))[0] // "" | sub("ts=";""))}
+                   | select(.pbo_ts != "") ] | sort_by(.pbo_ts) | last // empty' 2>/dev/null <<<"$out")" \
+        || die "$EX_UNAVAILABLE" "test-restore: the $tier tier ($(_mask_url "$repo")) gave no snapshot list restic could parse"
     ts="$(jq -r '.pbo_ts // empty' <<<"$snap" 2>/dev/null)" || ts=""
     [[ -n "$ts" ]] || die "$EX_DATAERR" "test-restore: no restic snapshots for vmid $vmid"
     # not in a $(...): the target's lock must stay held by this shell
@@ -1004,13 +1453,14 @@ rdo_test_restore() {
     local target="$TR_TARGET"
     audit_log "test-restore vmid=$vmid ts=$ts throwaway=$target engine=restic trigger=${TR_TRIGGER:-manual}"
     if [[ "${DRY_RUN:-0}" == 1 ]]; then
-        log_info "[dry-run] test-restore $vmid ($ts) → throwaway-$target"
+        log_info "[dry-run] test-restore $vmid ($ts, $tier tier) → throwaway-$target"
         [[ "${JSON_OUTPUT:-0}" == 1 ]] && json_result "dry_run" "true" "vmid" "$vmid" "throwaway" "$target"
         return "$EX_OK"
     fi
     acquire_cache_lock test-restore
     _cache_dir_ensure test-restore
     local rdir; rdir="$(mktemp -d "${CACHE_DIR}/testrestore-XXXXXX")" || die "$EX_CANTCREAT" "test-restore: no temp dir in $CACHE_DIR"
+    _scratch_set "$rdir"
     local jobfile; jobfile="${JOBS_DIR}/testrestore-${vmid}-$(date +%Y%m%d-%H%M%S).log"
     local t_start t ok=1 stage="" rcmd=() storage="" bytes=0 created=0
     local gtype; gtype="$(jq -r '(.tags // []) | map(select(startswith("type=")))[0] // "type=lxc" | sub("type=";"")' <<<"$snap")" || gtype=lxc
@@ -1019,7 +1469,7 @@ rdo_test_restore() {
 
     t="$(date +%s)"
     if _restic_extract "$vmid" "$ts" "$rdir"; then _tr_stage fetch true $(( $(date +%s) - t ))
-    else _tr_stage fetch false $(( $(date +%s) - t )); ok=0; stage="fetch"; fi
+    else _tr_stage fetch false $(( $(date +%s) - t )); ok=0; stage="fetch"; log_error "test-restore: $RX_WHY"; fi
     local tar="${RX_TAR:-}"
     if (( ok )); then
         gtype="$(_guest_type_from_archive "$tar")"
@@ -1068,7 +1518,19 @@ rdo_test_restore() {
             [[ "$TR_RESPOND_HOW" == running ]] && log_warn "test-restore: VM $vmid has no guest agent; only proven that it runs, not that the OS answered"
         else _tr_stage respond false $(( $(date +%s) - t )); ok=0; stage="respond"; fi
     fi
-    rm -rf "$rdir" 2>/dev/null || true
+    # the guest's own checks (TR_CHECK, lib/testrestore.sh): a stage only for
+    # a guest that has some
+    TR_CHECKS=()
+    if (( ok )) && [[ -n "$(_tr_checks_of "$vmid")" ]]; then
+        log_info "test-restore: running the checks of vmid $vmid (TR_CHECK) in $gtype $target…"
+        t="$(date +%s)"
+        if _tr_run_checks "$gtype" "$target" "$vmid"; then _tr_stage check true $(( $(date +%s) - t ))
+        else _tr_stage check false $(( $(date +%s) - t )); ok=0; stage="check"; fi
+    fi
+    local checks_json; checks_json="$(printf '%s\n' "${TR_CHECKS[@]+"${TR_CHECKS[@]}"}" | jq -cs 'map(select(type == "object"))' 2>/dev/null)" || checks_json='[]'
+    [[ -n "$checks_json" ]] || checks_json='[]'
+    local checks_txt; checks_txt="$(jq -r 'if length == 0 then "" else "checks " + (map("\(.check) \(if .ok then "OK" else "FAILED" end)") | join(", ")) end' <<<"$checks_json" 2>/dev/null)" || checks_txt=''
+    _scratch_clear
     if (( created )); then
         t="$(date +%s)"
         _tr_destroy "$target" "$gtype"
@@ -1078,7 +1540,6 @@ rdo_test_restore() {
             notify_warning "test-restore of $vmid: throwaway guest $target could not be destroyed, remove it by hand"; }
     fi
 
-    local tier=offsite; [[ "$repo" == "${RESTIC_CACHE_REPO:-}" ]] && tier=cache
     local name; name="$(_g_config "$gtype" "$vmid" 2>/dev/null | sed -nE 's/^(hostname|name):[[:space:]]*//p' | head -1)" || name=""
     _tr_record "$(printf '%s\n' "${TR_STAGES[@]}" | jq -cs --arg time "$(date --iso-8601=seconds)" --argjson epoch "$(date +%s)" \
         --arg node "$(_local_node 2>/dev/null)" --arg ver "${VERSION:-}" --arg user "$(_audit_who)" \
@@ -1086,7 +1547,7 @@ rdo_test_restore() {
         --argjson snap "$snap" --arg tier "$tier" --arg url "$(sed -E 's#(://)[^/@]*@#\1#' <<<"$repo")" \
         --arg throwaway "$target" --arg storage "$storage" --argjson bytes "${bytes:-0}" \
         --argjson ok "$( ((ok)) && echo true || echo false )" --arg stage "$stage" \
-        --arg how "${TR_RESPOND_HOW:-}" \
+        --arg how "${TR_RESPOND_HOW:-}" --argjson checks "$checks_json" \
         --argjson stripped "$(printf '%s\n' "${TR_STRIPPED[@]+"${TR_STRIPPED[@]}"}" | jq -cR 'select(length>0)' | jq -cs .)" \
         --argjson dur $(( $(date +%s) - t_start )) '
         def ep: (capture("^(?<d>[0-9-]+T[0-9:]+)(\\.[0-9]+)?(?<z>Z|(?<s>[+-])(?<h>[0-9]{2}):(?<m>[0-9]{2}))$")
@@ -1097,16 +1558,17 @@ rdo_test_restore() {
           snapshot: { id:$snap.id, short_id:$snap.short_id, time:$snap.time, ts:$snap.pbo_ts,
                       age_s: (($snap.time | ep) as $e | if $e then ($epoch - $e) else null end) },
           repo: { tier:$tier, url:$url }, throwaway:$throwaway, storage:$storage, archive_bytes:$bytes,
-          stripped: $stripped, respond_check: (if $how == "" then null else $how end), stages: ., ok:$ok, failed_stage: (if $ok then null else $stage end), duration_s:$dur,
+          stripped: $stripped, respond_check: (if $how == "" then null else $how end), checks: $checks, stages: ., ok:$ok, failed_stage: (if $ok then null else $stage end), duration_s:$dur,
           cleanup_ok: (map(select(.name=="cleanup"))[0] | if . == null then true else .ok end) }' 2>/dev/null)"
 
     if (( ok )); then
-        notify_success "test-restore OK: vmid $vmid ($ts) booted on throwaway-$target (restic)"
-        if [[ "${JSON_OUTPUT:-0}" == 1 ]]; then json_result "test_ok" "true" "vmid" "$vmid" "ts" "$ts" "throwaway" "$target"
-        else log_info "test-restore: ✅ vmid $vmid booted from restic (throwaway-$target cleaned up)"; fi
+        notify_success "test-restore OK: vmid $vmid ($ts) booted on throwaway-$target (restic, $tier tier)${checks_txt:+; $checks_txt}"
+        if [[ "${JSON_OUTPUT:-0}" == 1 ]]; then json_result "test_ok" "true" "vmid" "$vmid" "ts" "$ts" "throwaway" "$target" "tier" "$tier"
+        else log_info "test-restore: ✅ vmid $vmid booted from restic, $tier tier (throwaway-$target cleaned up)"; fi
         return "$EX_OK"
     fi
     [[ "${JSON_OUTPUT:-0}" == 1 ]] && json_result "test_failed" "false" "vmid" "$vmid" "stage" "$stage" "throwaway" "$target"
+    [[ "$stage" != check ]] || die "$EX_SOFTWARE" "test-restore FAILED at step 'check' for vmid $vmid: it booted, but not every check passed ($checks_txt; TR_CHECK)"
     die "$EX_SOFTWARE" "test-restore FAILED at step '$stage' for vmid $vmid"
 }
 
@@ -1145,23 +1607,70 @@ _restic_forget_json() {
     local removed; removed="$(printf '%s' "$out" | jq -cs '[ (.[0] // []) | .[]? | .remove[]?.short_id ]' 2>/dev/null || echo '[]')"
     # Real run that actually removed snapshots → reclaim pack files separately.
     # (_FORGET_NO_PRUNE=1: the caller runs several forgets and prunes once.)
+    # A failed prune returns 3: the snapshots are forgotten, their space is not.
     if [[ "${DRY_RUN:-0}" != 1 && "${_FORGET_NO_PRUNE:-0}" != 1 && "$(printf '%s' "$removed" | jq 'length' 2>/dev/null || echo 0)" -gt 0 ]]; then
-        _restic_w "$repo" prune >/dev/null 2>&1 || log_error "restic prune ($(_mask_url "$repo")) failed: the forgotten snapshots are gone but their space was not reclaimed; run 'pbo prune' again"
+        _restic_reclaim "$repo" || { printf '%s' "$removed"; return 3; }
     fi
     printf '%s' "$removed"
     return 0
 }
 
+# _restic_reclaim <repo>: `restic prune` after a forget that removed
+# snapshots. restic's output (its reason when it fails: a lock, a full disk,
+# the network) goes through run_stream to a job log in STATE_DIR/jobs and to
+# pbo's log, never to /dev/null. A failure is a warning here and returns 1:
+# the caller reports the tier as failed (exit code, JSON, the one alert of
+# rdo_prune), since the forgotten snapshots' space was not reclaimed and the
+# repo keeps growing until a prune works. stdout stays clean (the callers
+# run inside $(...)).
+_restic_reclaim() {
+    local repo="$1" jf
+    mkdir -p "$JOBS_DIR" 2>/dev/null || true
+    jf="${JOBS_DIR}/prune-$(date +%Y%m%d-%H%M%S).log"
+    run_stream "$jf" "restic prune" -- _restic_w "$repo" prune >&2 && return 0
+    log_warn "restic prune ($(_mask_url "$repo")) FAILED (see $jf): the forgotten snapshots are gone, but their space was not reclaimed; the next 'pbo prune' tries again" >&2
+    return 1
+}
+
 # _tier_forget <repo> [<keep-last N>] → removed short_ids (JSON array). Every
 # forget run of the retention runner (lib/policy.sh _forget_policy_runs), one
-# prune at the end. Without N: offsite GFS per policy group (config default +
+# prune at the end. Returns 1 when a forget failed, 3 when the forgets worked
+# and the prune did not. Without N: offsite GFS per policy group (config default +
 # per-guest keep= overrides); with N: the cache tier, keep-last N per guest.
 _FORGET_REMOVED_FILE=""
+_FORGET_PROTECT=""
 _tier_forget_cb() {                # <repo> <forget args...>
     local r
     if _is_janitor && [[ -n "${_CHECKED_IDS_FILE:-}" ]]; then r="$(_janitor_bound_forget "$@")" || return 1
+    elif [[ -n "${_FORGET_PROTECT:-}" ]]; then r="$(_protect_bound_forget "$@")" || return 1
     else r="$(_FORGET_NO_PRUNE=1 _restic_forget_json "$@")" || return 1; fi
     printf '%s\n' "$r" >> "$_FORGET_REMOVED_FILE"
+}
+
+# _protect_bound_forget <repo> <forget args...> → removed short_ids (JSON
+# array): the cache tier while snapshots wait for their offsite copy
+# (_FORGET_PROTECT, "vmid=X ts=Y" per line, _copy_pending_protect_r). The
+# plan first (--dry-run), then forget exactly the planned ids except the
+# waiting ones: keep-last must never take the only copy of a backup that is
+# not offsite yet. They are kept on top of the N, until the retry copied them.
+# Without a waiting snapshot the cache forget is the plain one (_tier_forget_cb).
+_protect_bound_forget() {
+    local repo="$1"; shift
+    local plan prot held rm_ids=() h
+    plan="$(_restic_w "$repo" forget "$@" --dry-run --json 2>/dev/null)" || { log_warn "retention: forget plan failed for $repo"; return 1; }
+    jq -e 'type=="array"' >/dev/null 2>&1 <<<"$plan" || { log_warn "retention: forget plan for $repo is not JSON"; return 1; }
+    [[ -z "${_FORGET_RAW_FILE:-}" ]] || printf '%s' "$plan" > "$_FORGET_RAW_FILE"
+    prot="$(jq -Rcs 'split("\n") | map(select(length > 0) | split(" "))' <<<"$_FORGET_PROTECT")"
+    local sel='def held($p): (.tags // []) as $t | any($p[]; . as $q | all($q[]; . as $x | $t | index($x)));'
+    held="$(jq -r --argjson p "$prot" "$sel"' [.[] | (.remove // [])[] | select(held($p))] | .[] | "\(.short_id) \((.tags // []) | map(select(startswith("vmid=") or startswith("ts="))) | join(" "))"' <<<"$plan")" || held=''
+    while IFS= read -r h; do
+        [[ -n "$h" ]] && log_info "retention: keeping ${h%% *} in the cache (${h#* }): its offsite copy is still pending" >&2
+    done <<<"$held"
+    mapfile -t rm_ids < <(jq -r --argjson p "$prot" "$sel"' [.[] | (.remove // [])[] | select(held($p) | not) | .id] | .[]' <<<"$plan")
+    if (( ${#rm_ids[@]} )) && [[ "${DRY_RUN:-0}" != 1 ]]; then
+        _restic_w "$repo" forget "${rm_ids[@]}" >/dev/null 2>&1 || { log_warn "retention: forget of the planned ids failed in $repo"; return 1; }
+    fi
+    jq -c --argjson p "$prot" "$sel"' [.[] | (.remove // [])[] | select(held($p) | not) | .short_id]' <<<"$plan"
 }
 _tier_forget() {
     local repo="$1" rc=0 all
@@ -1173,8 +1682,9 @@ _tier_forget() {
     # so an id can come twice; keep the first, in order (no-op otherwise)
     all="$(jq -cs 'add // [] | reduce .[] as $x ({s: {}, o: []}; if .s[$x] then . else .s[$x] = true | .o += [$x] end) | .o' \
         "$_FORGET_REMOVED_FILE" 2>/dev/null || echo '[]')"; rm -f "$_FORGET_REMOVED_FILE"
+    # 3: the forget worked, the prune after it did not (_restic_reclaim)
     if (( rc == 0 )) && [[ "${DRY_RUN:-0}" != 1 ]] && [[ "$(jq 'length' <<<"$all")" -gt 0 ]]; then
-        _restic_w "$repo" prune >/dev/null 2>&1 || log_error "restic prune ($(_mask_url "$repo")) failed: the forgotten snapshots are gone but their space was not reclaimed; run 'pbo prune' again"
+        _restic_reclaim "$repo" || rc=3
     fi
     printf '%s' "$all"
     return "$rc"
@@ -1185,14 +1695,23 @@ _tier_forget() {
 rdo_prune() {
     command -v jq >/dev/null 2>&1 || die "$EX_UNAVAILABLE" "jq required for prune"
     local cache_removed='[]' offsite_removed='[]'
-    local failed=()
+    # failed: the tiers whose retention failed; reclaim: those of them whose
+    # forget worked and whose prune did not (_tier_forget returns 3)
+    local failed=() reclaim=() trc
     # Local cache repo: keep-last (fast restore tier).
     local gone; gone="$(_cache_repo_gone_msg "$RESTIC_CACHE_REPO")"
+    # a repo that is not the one pbo backs up to is not pruned either
+    # (_repo_verify: forget in a foreign repo deletes someone else's backups)
     if [[ "${LOCAL_REPO:-true}" == "true" && -n "$gone" ]]; then
         log_warn "prune: $gone"; failed+=("cache")
+    elif [[ "${LOCAL_REPO:-true}" == "true" ]] && ! _repo_verify cache "$RESTIC_CACHE_REPO"; then
+        log_warn "prune: $RV_MSG"; failed+=("cache")
     elif [[ "${LOCAL_REPO:-true}" == "true" ]]; then
         _restic_stale_unlock "$RESTIC_CACHE_REPO"
-        cache_removed="$(_tier_forget "$RESTIC_CACHE_REPO" "${RESTIC_KEEP_LAST}")" || failed+=("cache")
+        # snapshots still waiting for their offsite copy are kept (_protect_bound_forget)
+        _copy_pending_protect_r
+        trc=0; cache_removed="$(_FORGET_PROTECT="$CPP_R" _tier_forget "$RESTIC_CACHE_REPO" "${RESTIC_KEEP_LAST}")" || trc=$?
+        (( trc == 0 )) || failed+=("cache"); (( trc != 3 )) || reclaim+=("cache")
     fi
     # Offsite: pure GFS (daily/weekly/monthly), no keep-last (a cache concept).
     # Append-only offsite: the janitor owns retention. Running forget here would
@@ -1201,9 +1720,12 @@ rdo_prune() {
     if [[ "${OFFSITE_ENABLED:-true}" == "true" && -n "${RESTIC_OFFSITE_REPO:-}" ]] && _offsite_append_only; then
         offsite_skipped="append_only"
         log_info "prune: offsite is append-only, retention there runs on the janitor"
+    elif [[ "${OFFSITE_ENABLED:-true}" == "true" && -n "${RESTIC_OFFSITE_REPO:-}" ]] && ! _is_janitor && ! _repo_verify offsite "$RESTIC_OFFSITE_REPO"; then
+        log_warn "prune: $RV_MSG"; failed+=("offsite")
     elif [[ "${OFFSITE_ENABLED:-true}" == "true" && -n "${RESTIC_OFFSITE_REPO:-}" ]]; then
         _restic_stale_unlock "$RESTIC_OFFSITE_REPO"
-        offsite_removed="$(_tier_forget "$RESTIC_OFFSITE_REPO")" || failed+=("offsite")
+        trc=0; offsite_removed="$(_tier_forget "$RESTIC_OFFSITE_REPO")" || trc=$?
+        (( trc == 0 )) || failed+=("offsite"); (( trc != 3 )) || reclaim+=("offsite")
     fi
     local dry; dry="$( [[ "${DRY_RUN:-0}" == 1 ]] && echo true || echo false )"
     local nc no; nc="$(printf '%s' "$cache_removed" | jq 'length' 2>/dev/null || echo 0)"
@@ -1214,9 +1736,12 @@ rdo_prune() {
         jq -e 'type=="array"' >/dev/null 2>&1 <<<"$cache_removed" || cache_removed='[]'
         jq -e 'type=="array"' >/dev/null 2>&1 <<<"$offsite_removed" || offsite_removed='[]'
         json_emit "$(jq -cn --arg st "$status" --argjson ok "$ok" --argjson c "${cache_removed:-[]}" --argjson o "${offsite_removed:-[]}" \
-            --arg f "${failed[*]:-}" --arg sk "$offsite_skipped" \
+            --arg f "${failed[*]:-}" --arg rf "${reclaim[*]:-}" --arg sk "$offsite_skipped" \
             '{status:$st, ok:$ok, cache_deleted:$c, offsite_deleted:$o,
-              failed_tiers:($f | split(" ") | map(select(length > 0))), offsite_skipped:$sk}')"
+              failed_tiers:($f | split(" ") | map(select(length > 0))),
+              reclaim_failed:($rf | split(" ") | map(select(length > 0))), offsite_skipped:$sk}')"
+    elif (( ${#reclaim[@]} > 0 )); then
+        log_warn "prune (restic): retention FAILED on ${failed[*]}: restic prune failed on ${reclaim[*]} after its forget (space not reclaimed) — cache removed $nc, offsite removed $no"
     elif (( ${#failed[@]} > 0 )); then
         log_warn "prune (restic): retention FAILED on ${failed[*]} (repo unreachable/locked?) — cache removed $nc, offsite removed $no"
     else
@@ -1225,10 +1750,16 @@ rdo_prune() {
     # with the Proxmox integration on, the PVE storage view drops what was pruned
     # (also after a partial failure: one tier may have changed)
     _catalog_refresh_hook prune
+    # the per-run logs of STATE_DIR/jobs older than JOB_LOG_DAYS (lib/jobs.sh;
+    # on a janitor its prune logs are all there is)
+    _job_logs_prune
     # A failed tier surfaces as a non-zero exit + ntfy, so a silent no-op (the
     # offsite forget that quietly did nothing) cannot recur.
     if (( ${#failed[@]} > 0 )); then
-        notify_failure "pbo prune: retention FAILED on ${failed[*]} — offsite may grow unbounded until fixed"
+        # log_error, not notify_failure alone: the error is the run's one alert
+        # (log_error alerts), and the exit handler adds no "stopped
+        # unexpectedly" alert of its own for a run that logged its error
+        log_error "pbo prune: retention FAILED on ${failed[*]}${reclaim[0]:+ (restic prune failed on ${reclaim[*]}: the space of the forgotten snapshots was not reclaimed)} — the repo may grow unbounded until fixed"
         return "$EX_UNAVAILABLE"
     fi
     return "$EX_OK"
@@ -1332,13 +1863,16 @@ rdo_usage() {
 # corruption is caught too. Structure-only by default; VERIFY_READ_DATA=1 reads
 # every pack (expensive over SFTP), VERIFY_SUBSET=<n%|size> reads a cheap sample
 # (e.g. VERIFY_SUBSET=5% for an affordable periodic deep check).
-_rdo_verify_one() {                # <repo> → 0 ok, 1 fail (empty repo = skip, ok)
-    local repo="$1" gone
+_rdo_verify_one() {                # <repo> [tier] → 0 ok, 1 fail (empty repo = skip, ok)
+    local repo="$1" tier="${2:-}" gone
     gone="$(_cache_repo_gone_msg "$repo")"
     [[ -z "$gone" ]] || { log_error "verify: $gone"; return 1; }
     # unreachable or the wrong password is a failed verify, never a skipped one
     # (a skip made the rotating deep read silently pass over offsite)
     _restic "$repo" --no-lock cat config >/dev/null 2>&1 || { log_error "verify: $(_mask_url "$repo") could not be opened (unreachable or wrong password)"; return 1; }
+    # another repo than the one pbo backs up to is a failed verify too: a
+    # passing check of the wrong repo says nothing about the backups
+    if [[ -n "$tier" ]] && ! _is_janitor && ! _repo_verify "$tier" "$repo"; then log_error "verify: $RV_MSG"; return 1; fi
     local args=(check)
     if [[ "${VERIFY_READ_DATA:-0}" == 1 ]]; then args+=(--read-data)
     elif [[ -n "${VERIFY_SUBSET:-}" ]]; then args+=(--read-data-subset "${VERIFY_SUBSET}"); fi
@@ -1359,8 +1893,9 @@ _verify_next_slice() {
 }
 _verify_record() {                 # <ok:true|false> <subset> <tiers>
     local f="${STATE_DIR}/verify.last"
-    printf '{"time":"%s","epoch":%s,"ok":%s,"subset":"%s","tiers":"%s"}\n' \
-        "$(date --iso-8601=seconds)" "$(date +%s)" "$1" "$2" "$3" > "$f.tmp" 2>/dev/null && mv -f "$f.tmp" "$f"
+    _atomic_write "$f" 0644 < <(printf '{"time":"%s","epoch":%s,"ok":%s,"subset":"%s","tiers":"%s"}\n' \
+        "$(date --iso-8601=seconds)" "$(date +%s)" "$1" "$2" "$3") \
+        || log_warn "verify: could not record the result in $f: $_AW_ERR"
 }
 
 rdo_verify() {
@@ -1372,16 +1907,16 @@ rdo_verify() {
     fi
     local fail=0 checked=()
     if [[ "${LOCAL_REPO:-true}" == "true" ]]; then
-        _rdo_verify_one "$RESTIC_CACHE_REPO" || fail=1; checked+=("cache")
+        _rdo_verify_one "$RESTIC_CACHE_REPO" cache || fail=1; checked+=("cache")
     fi
     if [[ "${OFFSITE_ENABLED:-true}" == "true" && -n "${RESTIC_OFFSITE_REPO:-}" ]]; then
-        _rdo_verify_one "$RESTIC_OFFSITE_REPO" || fail=1; checked+=("offsite")
+        _rdo_verify_one "$RESTIC_OFFSITE_REPO" offsite || fail=1; checked+=("offsite")
     fi
     local subset="${VERIFY_SUBSET:-}"; [[ "${VERIFY_READ_DATA:-0}" == 1 ]] && subset="all"
     if [[ "${DRY_RUN:-0}" != 1 ]]; then
         _verify_record "$( ((fail==0)) && echo true || echo false )" "${subset:-structure}" "${checked[*]:-none}"
         # Advance the slice only when this one passed, so a failed slice is re-read.
-        [[ -n "$slice" ]] && (( fail == 0 )) && printf '%s\n' "$slice" > "${STATE_DIR}/verify.slice"
+        [[ -n "$slice" ]] && (( fail == 0 )) && { _atomic_write "${STATE_DIR}/verify.slice" 0644 < <(printf '%s\n' "$slice") || log_warn "verify: could not record the next slice: $_AW_ERR"; }
     fi
     if (( fail == 0 )); then
         [[ "${JSON_OUTPUT:-0}" == 1 ]] && json_result "ok" "true" "engine" "restic" "tiers" "${checked[*]:-none}" "subset" "${subset:-structure}" || log_info "verify: OK (${checked[*]:-nothing to check}${subset:+, data read: $subset})"
@@ -1425,21 +1960,36 @@ _doctor_json() {
 }
 
 # fetch: extract+verify one snapshot into the cache WITHOUT restoring. Proves the
-# snapshot restores to bytes on disk (restic verifies on read-out). No global lock.
+# snapshot restores to bytes on disk (restic verifies on read-out) and leaves
+# the archive in CACHE_DIR/fetch-<vmid> for use by hand (a copy elsewhere, a
+# restore on another host). It is as large as the guest and stays until it is
+# removed (or the next fetch of the guest replaces it): the output says where,
+# how large and how to remove it, and doctor warns about one older than a
+# day. A failed fetch leaves nothing (the exit handler, _scratch_set).
+# No global lock.
 rdo_fetch() {
     local vmid="$1" ts="$2"
-    local target="${CACHE_DIR}/fetch-${vmid}"; rm -rf "$target"
+    local target="${CACHE_DIR}/fetch-${vmid}"
     if [[ "${DRY_RUN:-0}" == 1 ]]; then
-        log_info "[dry-run] would extract snapshot vmid=$vmid ts=$ts → $target"
-        [[ "${JSON_OUTPUT:-0}" == 1 ]] && json_result "dry_run" "true" "vmid" "$vmid"
+        # changes nothing: an earlier fetch stays where it is
+        _read_tiers_r
+        log_info "[dry-run] would extract snapshot vmid=$vmid ts=$ts from the ${RT_R[*]} tier → $target$( [[ -e "$target" ]] && echo " (replacing the archive fetched there before)")"
+        [[ "${JSON_OUTPUT:-0}" == 1 ]] && json_result "dry_run" "true" "vmid" "$vmid" "dir" "$target" "tiers" "${RT_R[*]}"
         return "$EX_OK"
     fi
     _cache_dir_ensure fetch
-    _restic_extract "$vmid" "$ts" "$target" || die "$EX_DATAERR" "fetch failed for vmid $vmid ts $ts"
+    rm -rf "$target"
+    _scratch_set "$target"
+    _restic_extract "$vmid" "$ts" "$target" || die "$RX_EXIT" "fetch of $vmid ($ts) failed: $RX_WHY"
+    _scratch_keep
+    local bytes; bytes="$(du -sb -- "$target" 2>/dev/null | cut -f1)"; [[ "$bytes" =~ ^[0-9]+$ ]] || bytes=0
+    local hs; hs="$(numfmt --to=iec --suffix=B "$bytes" 2>/dev/null)" || hs="${bytes} bytes"
     if [[ "${JSON_OUTPUT:-0}" == 1 ]]; then
-        json_result "fetched" "true" "vmid" "$vmid" "ts" "$ts" "archive" "$RX_TAR" "verified" "restic"
+        json_result "fetched" "true" "vmid" "$vmid" "ts" "$ts" "archive" "$RX_TAR" "verified" "restic" \
+            "tier" "$RX_TIER" "dir" "$target" "bytes:n" "$bytes"
     else
-        log_info "fetch $vmid: DONE, $RX_TAR (restic-verified on read-out)"
+        log_info "fetch $vmid: DONE, $RX_TAR (restic-verified on read-out, $RX_TIER tier)"
+        log_info "fetch $vmid: $hs in $target stays in the cache until you remove it: rm -rf $target"
     fi
     return "$EX_OK"
 }
@@ -1547,6 +2097,276 @@ _tool_package() {
 # snapshots, and, per guest, how old the newest snapshot is (catches a guest
 # that quietly stopped being backed up, e.g. one whose data lives on a backup=0
 # mountpoint).
+# _doctor_repo_ids <ok> <bad> → DRI_LINES, DRI_PROBLEMS: each tier pbo has
+# recorded an id for (_repo_verify) still opens and has that id. A tier with
+# no record yet is not asked (no backup has opened it; the repo line above
+# says whether the read repo answers).
+_doctor_repo_ids() {
+    local ok="$1" bad="$2" tier repo rec
+    DRI_LINES=() DRI_PROBLEMS=0
+    for tier in cache offsite; do
+        if [[ "$tier" == cache ]]; then
+            [[ "${LOCAL_REPO:-true}" == true ]] || continue; repo="$RESTIC_CACHE_REPO"
+        else
+            [[ "${OFFSITE_ENABLED:-true}" == true && -n "${RESTIC_OFFSITE_REPO:-}" ]] || continue; repo="$RESTIC_OFFSITE_REPO"
+        fi
+        rec="$(_repo_id_recorded "$tier")"
+        # nothing recorded, or recorded for another place (the config changed;
+        # the next backup records this one)
+        [[ -n "$rec" && -n "$repo" && "$(_repo_id_place "$tier")" == "$(_mask_url "$repo")" ]] || continue
+        if ! _restic_repo_id_r "$repo"; then
+            local why="$RID_WHY"
+            [[ "$tier" == cache ]] && why+="; is the disk it is on mounted? Backups stop until it is back"
+            DRI_LINES+=("$bad  the $tier repo $(_mask_url "$repo") does not open ($why)"); DRI_PROBLEMS=$((DRI_PROBLEMS+1))
+        elif [[ "$RID_R" != "$rec" ]]; then
+            DRI_LINES+=("$bad  the $tier repo $(_mask_url "$repo") has the id ${RID_R:0:12}, pbo backed up to ${rec:0:12}: backups refuse it ('pbo init' takes it if it is the repo to use now)"); DRI_PROBLEMS=$((DRI_PROBLEMS+1))
+        else
+            DRI_LINES+=("$ok  the $tier repo is the one pbo backs up to (id ${rec:0:12})")
+        fi
+    done
+}
+
+# _doctor_copies <ok> <bad> <warn> <read repo> <its snapshots JSON> →
+# DCP_LINES, DCP_PROBLEMS, DCP_WARNS: offsite copies recorded for a retry
+# (a FAIL once one is older than PVE_SPOOL_MAX_AGE), archives an interrupted
+# ingest left in CACHE_DIR, and in cached mode the cache snapshots that are
+# not offsite although they are newer (by ts) than their guest's newest offsite one
+# (an older cache-only snapshot is normal: offsite keeps one per day, the
+# cache its last N). Those with no record get one with --fix.
+_doctor_copies() {
+    local ok="$1" bad="$2" warn="$3" rrepo="$4" osnaps="$5" nc oldc smax n
+    DCP_LINES=() DCP_PROBLEMS=0 DCP_WARNS=0
+    _cfg_int_r PVE_SPOOL_MAX_AGE; smax="$_CI_R"
+    nc="$(_copy_pending_list | grep -c . || true)"
+    if (( nc > 0 )) && ! _copy_offsite_on; then
+        # offsite copying was turned off after the copies failed: nothing to retry
+        DCP_LINES+=("$warn  $nc copy record(s) in $(_copy_pending_dir) but offsite copying is off: they are ignored ('pbo ingest --pending' removes them)"); DCP_WARNS=$((DCP_WARNS+1))
+    elif (( nc > 0 )); then
+        oldc="$(find "$(_copy_pending_dir)" -maxdepth 1 -type f -name '*_*' -mmin +$(( smax / 60 )) 2>/dev/null | wc -l)"
+        if (( oldc > 0 )); then
+            DCP_LINES+=("$bad  $nc snapshot(s) are in the cache repo but not offsite, $oldc for more than $(( smax / 3600 ))h: run 'pbo ingest --pending' (records in $(_copy_pending_dir))"); DCP_PROBLEMS=$((DCP_PROBLEMS+1))
+        else
+            DCP_LINES+=("$warn  $nc snapshot(s) wait for their offsite copy (the next run-schedule or 'pbo ingest --pending' copies them)"); DCP_WARNS=$((DCP_WARNS+1))
+        fi
+    fi
+    n="$(_ingest_inflight_list | grep -c . || true)"
+    if (( n > 0 )); then
+        DCP_LINES+=("$warn  $n archive(s) were left in CACHE_DIR by an ingest that was cut off (records in $(_ingest_inflight_dir)): 'pbo ingest --pending' puts them back into the spool and uploads them"); DCP_WARNS=$((DCP_WARNS+1))
+    fi
+    _copy_offsite_on || return 0
+    [[ "$rrepo" == "$RESTIC_OFFSITE_REPO" ]] && jq -e 'type == "array"' >/dev/null 2>&1 <<<"$osnaps" || return 0
+    local csnaps only m unrec=() fixed=0
+    csnaps="$(_restic "$RESTIC_CACHE_REPO" --no-lock snapshots --json 2>/dev/null)" || return 0
+    jq -e 'type == "array"' >/dev/null 2>&1 <<<"$csnaps" || return 0
+    only="$(jq -r --argjson o "$osnaps" '
+        def tag($p): ((.tags // []) | map(select(startswith($p + "="))) | .[0] // "" | sub("^" + $p + "="; ""));
+        ($o | map({v: tag("vmid"), t: tag("ts")}) | map(select(.v != "" and .t != ""))) as $off
+        | ($off | map("\(.v)_\(.t)") | INDEX(.)) as $have
+        | ($off | group_by(.v) | map({key: .[0].v, value: (map(.t) | max)}) | from_entries) as $newest
+        | .[] | {v: tag("vmid"), t: tag("ts")} | select(.v != "" and .t != "")
+        | select($have["\(.v)_\(.t)"] == null and ($newest[.v] == null or .t > $newest[.v]))
+        | "\(.v)_\(.t)"' <<<"$csnaps" 2>/dev/null | sort -u)" || only=''
+    local cdir; cdir="$(_copy_pending_dir)"
+    while IFS= read -r m; do
+        [[ -n "$m" ]] && _copy_pending_valid "$m" || continue
+        [[ -e "$cdir/$m" ]] && continue
+        if (( ${DOCTOR_FIX:-0} )) && [[ "${DRY_RUN:-0}" != 1 ]]; then _copy_pending_mark "$CPV_VMID" "$CPV_TS" >/dev/null 2>&1; fixed=$((fixed+1)); fi
+        unrec+=("$CPV_VMID ts=$CPV_TS")
+    done <<<"$only"
+    (( ${#unrec[@]} )) || return 0
+    local list; list="$(printf '%s, ' "${unrec[@]:0:5}")"; list="${list%, }"
+    (( ${#unrec[@]} > 5 )) && list+=", ..."
+    if (( fixed )); then
+        DCP_LINES+=("$warn  ${#unrec[@]} snapshot(s) were in the cache only, newer than their guest's newest offsite snapshot ($list): recorded now, the next run-schedule or 'pbo ingest --pending' copies them"); DCP_WARNS=$((DCP_WARNS+1))
+    else
+        DCP_LINES+=("$warn  ${#unrec[@]} snapshot(s) are in the cache only, newer than their guest's newest offsite snapshot, and no copy is recorded for them ($list): 'pbo doctor --fix' records them for the next run-schedule or 'pbo ingest --pending'"); DCP_WARNS=$((DCP_WARNS+1))
+    fi
+}
+
+# --- the dead man's switch on the host -----------------------------------------
+# A host that stops backing up makes no run fail: pbo.timer disabled, the node
+# off at night, the PVE job that owns the guests (integrated mode) disabled, a
+# pbo-skip tag set by mistake, a run that hangs. Doctor only warns, and on a
+# host no timer runs doctor; run-schedule alerts only about the backups it
+# tried. So two timers that run apart from the backup check every guest of
+# this node's backup set (_backup_set, as doctor): `verify --scheduled`
+# (pbo-verify.timer, from the repo backups are read from) and, with the
+# Proxmox integration on, `catalog refresh --alert-stale` (pbo-catalog.timer,
+# from the index it has just written: no extra repo read). A guest whose newest
+# snapshot is older than DOCTOR_MAX_AGE, or that has none once doctor's grace
+# for a new setup is over, is named in one failure alert: the janitor's doctor
+# does the same for an append-only setup. The same list alerts once a day
+# (STATE_DIR/freshness-alert holds the day and the vmids); a guest that turns
+# stale alerts at once; all fresh again clears it. FRESHNESS_ALERT=false turns
+# it off; the janitor (its doctor alerts) and a dry run never alert here.
+# HEARTBEAT_URL (lib/notify.sh) covers what no check on this host can: a node
+# that is down.
+
+# _freshness_newest_r <restic snapshots JSON> → FN_R: {vmid: epoch of its
+# newest snapshot}; {} for anything that is no snapshot list.
+FN_R='{}'
+_freshness_newest_r() {
+    FN_R="$(jq -c '
+        def ts: (capture("^(?<d>[0-9-]+T[0-9:]+)(\\.[0-9]+)?(?<z>Z|(?<s>[+-])(?<h>[0-9]{2}):(?<m>[0-9]{2}))$")
+                 | ((.d + "Z") | fromdateiso8601)
+                   - (if .z == "Z" then 0 else ((if .s == "+" then 1 else -1 end) * ((.h|tonumber)*3600 + (.m|tonumber)*60)) end))? // null;
+        if type != "array" then {} else
+        [ .[] | {v: ((.tags // []) | map(select(type == "string" and startswith("vmid="))) | .[0] // "" | sub("^vmid="; "")),
+                 t: ((.time // "") | ts)}
+          | select((.v | test("^[0-9]{1,9}$")) and .t != null) ]
+        | group_by(.v) | map({key: .[0].v, value: (map(.t) | max | floor)}) | from_entries end' <<<"$1" 2>/dev/null)" || FN_R='{}'
+    [[ -n "$FN_R" ]] || FN_R='{}'
+}
+
+# _freshness_alert <caller> <newest>: <newest> as _freshness_newest_r gives
+# it. 0: every guest is fresh (or the check is off), 1: stale guests (logged,
+# and alerted as above).
+_freshness_alert() {
+    local caller="$1" newest="$2" now max id t ids stamp day line
+    local -a stale=()
+    [[ "${FRESHNESS_ALERT:-true}" == true && "${DRY_RUN:-0}" != 1 ]] || return 0
+    { declare -F _is_janitor >/dev/null && _is_janitor; } && return 0
+    jq -e 'type == "object"' >/dev/null 2>&1 <<<"$newest" || return 0
+    now="$(date +%s)"; max="${DOCTOR_MAX_AGE:-172800}"; [[ "$max" =~ ^[0-9]+$ ]] || max=172800
+    _guest_meta_load; _pve_jobs_load
+    _doctor_grace_init
+    while read -r id; do
+        [[ "$id" =~ ^[0-9]{1,9}$ ]] || continue
+        t="$(jq -r --arg v "$id" '.[$v] // empty' <<<"$newest" 2>/dev/null)"
+        if [[ ! "$t" =~ ^[0-9]+$ ]]; then
+            # a guest of a new setup whose first backup is not due yet
+            _doctor_grace_r "$id" && continue
+            stale+=("$id (no snapshot)")
+        elif (( now - t > max )); then
+            stale+=("$id ($(( (now - t) / 3600 ))h)")
+        fi
+    done < <(_backup_set)
+    stamp="${STATE_DIR%/}/freshness-alert"
+    if (( ${#stale[@]} == 0 )); then
+        rm -f -- "$stamp" 2>/dev/null || true
+        return 0
+    fi
+    ids="$(printf '%s\n' "${stale[@]%% *}" | sort -n | paste -sd' ' -)"
+    day="$(date +%F)"
+    log_warn "$caller: no backup newer than DOCTOR_MAX_AGE ($(( max / 3600 ))h) for guest(s) ${stale[*]}"
+    line="$(cat -- "$stamp" 2>/dev/null || true)"
+    if [[ "$line" != "$day $ids" ]]; then
+        notify_failure "$(_local_node): no backup newer than $(( max / 3600 ))h for guest(s) ${stale[*]}. Is pbo.timer enabled and running, the node up, the PVE backup job enabled? ('pbo guests', 'pbo doctor')"
+        # a check run by hand on a terminal sends nothing: the next timer run alerts
+        _notify_attended || { printf '%s\n' "$day $ids" > "$stamp"; } 2>/dev/null || true
+    fi
+    return 1
+}
+
+# _freshness_check <caller>: _freshness_alert on the snapshots of the repo
+# backups are read from (--no-lock). A repo that does not answer is left to
+# whatever reads it (verify fails and alerts on it): no freshness verdict.
+_freshness_check() {
+    local repo snaps
+    [[ "${FRESHNESS_ALERT:-true}" == true && "${DRY_RUN:-0}" != 1 ]] || return 0
+    { declare -F _is_janitor >/dev/null && _is_janitor; } && return 0
+    repo="$(_restic_read_repo)"
+    snaps="$(_restic "$repo" --no-lock snapshots --json 2>/dev/null)" \
+        && jq -e 'type == "array"' >/dev/null 2>&1 <<<"$snaps" \
+        || { log_warn "$1: the freshness check could not read $(_mask_url "$repo")"; return 0; }
+    _freshness_newest_r "$snaps"
+    _freshness_alert "$1" "$FN_R" || true
+    return 0
+}
+
+# _doctor_prune_owner <ok> <warn> → DPO_LINE, DPO_WARN: PRUNE_OWNER against
+# pmxcfs' member list (lib/cluster.sh _prune_owner_known). A name no node has
+# makes every node's prune timer skip, so no retention runs anywhere: a WARN
+# here (the prune timer itself fails with 78 and alerts). Nothing to say when
+# it is empty.
+_doctor_prune_owner() {
+    DPO_LINE='' DPO_WARN=0
+    [[ -n "${PRUNE_OWNER:-}" ]] || return 0
+    if ! _prune_owner_known; then
+        DPO_LINE="$2  PRUNE_OWNER=$PRUNE_OWNER is not a node of this cluster (nodes: $(_cluster_node_names | paste -sd' ' -)): no node applies retention, the repos grow without end ('pbo config set PRUNE_OWNER <node>', or unset it)"
+        DPO_WARN=1
+    elif _is_prune_owner; then DPO_LINE="$1  PRUNE_OWNER=$PRUNE_OWNER: this node applies retention"
+    else DPO_LINE="$1  PRUNE_OWNER=$PRUNE_OWNER: that node applies retention, this one skips it"; fi
+}
+
+# _doctor_sftp_keepalive <ok> <warn> → DSK_LINE, DSK_WARN: an sftp offsite
+# whose ssh has no keepalive (ServerAliveInterval) or may prompt (BatchMode):
+# a connection that dies mid-upload hangs restic, the run and the next nights'
+# runs for hours, without an alert. What ssh would use comes from `ssh -G`
+# with the command's own options (the user's ssh config counts, as it does
+# when restic runs it), else from the command's words. `pbo init` writes both
+# options since this pbo; an older command gets them by hand.
+_doctor_sftp_keepalive() {
+    local scmd="${RESTIC_SFTP_COMMAND:-}" g=() t=() i n w dest='' out sai='' bm='' miss=()
+    DSK_LINE='' DSK_WARN=0
+    [[ "${OFFSITE_ENABLED:-true}" == true && "${RESTIC_OFFSITE_REPO:-}" == sftp:* ]] || return 0
+    declare -F _setup_sftp_parse >/dev/null || return 0
+    _setup_sftp_parse "$RESTIC_OFFSITE_REPO" "$scmd"
+    if [[ -n "$scmd" ]]; then
+        read -r -a t <<<"$scmd"
+        [[ "${t[0]##*/}" == ssh ]] || return 0   # another program: nothing to tell
+        # the options up to the destination and after it, never -s, the
+        # remote command or -E (a log file -G would open)
+        n="${#t[@]}"; i=1
+        while (( i < n )); do
+            w="${t[i]}"
+            if [[ "$w" != -* ]]; then [[ -z "$dest" ]] || break; dest="$w"; g+=("$w"); i=$((i+1)); continue; fi
+            case "$w" in
+                -s|-G|-V|-E?*) ;;
+                -E) i=$((i+2)); continue ;;
+                -[BbcDeFIiJLlmOopQRSWw]) g+=("$w" "${t[i+1]-}"); i=$((i+2)); continue ;;
+                *) g+=("$w") ;;
+            esac
+            i=$((i+1))
+        done
+    elif [[ -n "$_SP_HOST" ]]; then
+        [[ -z "$_SP_USER" ]] || g+=(-l "$_SP_USER")
+        [[ -z "$_SP_PORT" ]] || g+=(-p "$_SP_PORT")
+        g+=("$_SP_HOST")
+    fi
+    if (( ${#g[@]} )) && command -v ssh >/dev/null 2>&1 && out="$(ssh -G "${g[@]}" </dev/null 2>/dev/null)"; then
+        sai="$(awk '$1 == "serveraliveinterval" {print $2; exit}' <<<"$out")"
+        bm="$(awk '$1 == "batchmode" {print $2; exit}' <<<"$out")"
+    else
+        if [[ "${scmd,,}" =~ serveraliveinterval[=[:space:]]+([0-9]+) ]]; then sai="${BASH_REMATCH[1]}"; fi
+        if [[ "${scmd,,}" =~ batchmode[=[:space:]]+yes ]]; then bm=yes; fi
+    fi
+    [[ "$sai" =~ ^[1-9][0-9]*$ ]] || miss+=("-o ServerAliveInterval=30 -o ServerAliveCountMax=4")
+    [[ "$bm" == yes ]] || miss+=("-o BatchMode=yes")
+    if (( ${#miss[@]} == 0 )); then DSK_LINE="$1  the sftp connection has keepalives and BatchMode"; return 0; fi
+    local what="no keepalive (ServerAliveInterval)" none=''
+    [[ ! "$sai" =~ ^[1-9] ]] || what="keepalives but no BatchMode"
+    [[ -n "$scmd" ]] || none=" (none is set and restic runs plain ssh: set one, or the options for this host in root's ~/.ssh/config)"
+    DSK_LINE="$2  the sftp connection to the offsite repo has $what: a connection that dies mid-upload can hang the nightly run for hours. Add ${miss[*]} to RESTIC_SFTP_COMMAND$none"
+    DSK_WARN=1
+    return 0
+}
+
+# _doctor_key_export <ok> <warn> → DKE_LINE, DKE_WARN: when and where `pbo key
+# export` last wrote the DR export (STATE_DIR/key-export.json, lib/key.sh). No
+# export at all, or a DR key file that changed after it (rotate-key installs
+# a new one), is a WARN: the copy kept off the host is the only way back to
+# the offsite backups once the host is lost, and one with an old key opens
+# nothing. Nothing to say without a DR key file.
+_doctor_key_export() {
+    local f kf="${RESTIC_PASSWORD_FILE:-}" st when to mt cur
+    DKE_LINE='' DKE_WARN=0
+    [[ -n "$kf" && -f "$kf" ]] || return 0
+    f="$(_key_export_stamp_file)"
+    if ! st="$(cat -- "$f" 2>/dev/null)" || ! jq -e 'type == "object"' >/dev/null 2>&1 <<<"$st"; then
+        DKE_LINE="$2  the DR key was never exported ('pbo key export --to <file>', keep it off this host): without it the backups cannot be read once this host is lost"
+        DKE_WARN=1; return 0
+    fi
+    when="$(jq -r '.time // "?"' <<<"$st")"; to="$(jq -r '.to // "?"' <<<"$st")"
+    mt="$(jq -r '.key_mtime // empty' <<<"$st")"
+    cur="$(stat -c %Y -- "$kf" 2>/dev/null || true)"
+    if [[ -n "$cur" && "$mt" != "$cur" ]]; then
+        DKE_LINE="$2  the DR key file $kf changed after its last export ($when, to $to): rotate-key? Export it again ('pbo key export --to <file>') and replace the copy kept off this host, which no longer opens the repos"
+        DKE_WARN=1; return 0
+    fi
+    DKE_LINE="$1  DR key exported $when (to $to)"
+}
+
 rdo_doctor() {
     command -v jq >/dev/null 2>&1 || die "$EX_UNAVAILABLE" "jq required for doctor"
     _guest_meta_load    # once, in this shell: the $(...) calls below inherit it
@@ -1594,6 +2414,17 @@ rdo_doctor() {
     _doctor_append_only "$ok" "$bad" "$warn"
     lines+=("${AO_LINES[@]+"${AO_LINES[@]}"}"); problems=$((problems+AO_PROBLEMS)); warns=$((warns+AO_WARNS))
 
+    # Host only: PRUNE_OWNER names a node, the sftp connection cannot hang
+    # for hours, the DR key was exported since it last changed
+    if ! _is_janitor; then
+        _doctor_prune_owner "$ok" "$warn"
+        [[ -z "$DPO_LINE" ]] || lines+=("$DPO_LINE"); warns=$((warns+DPO_WARN))
+        _doctor_sftp_keepalive "$ok" "$warn"
+        [[ -z "$DSK_LINE" ]] || lines+=("$DSK_LINE"); warns=$((warns+DSK_WARN))
+        _doctor_key_export "$ok" "$warn"
+        [[ -z "$DKE_LINE" ]] || lines+=("$DKE_LINE"); warns=$((warns+DKE_WARN))
+    fi
+
     # Ransomware backstop: a verified append-only server, or provider snapshots.
     if _is_janitor; then :
     elif (( AO_VERIFIED )); then :
@@ -1613,6 +2444,9 @@ rdo_doctor() {
     # A CACHE_DIR that does not exist (no rule above checks a missing path)
     _doctor_cache_dir "$warn"
     [[ -z "$DCD_LINE" ]] || { lines+=("$DCD_LINE"); warns=$((warns+1)); }
+    # Archives a fetch left on purpose, or a killed restore could not remove
+    DSC_SCRATCH_LINE=''; _is_janitor || _doctor_scratch "$warn"
+    [[ -z "$DSC_SCRATCH_LINE" ]] || { lines+=("$DSC_SCRATCH_LINE"); warns=$((warns+1)); }
 
     # Config: unknown keys (typos) and a config newer than this pbo. Before
     # the ntfy blocks below: _ntfy_configured fills NTFY_URL, NTFY_TOKEN and
@@ -1671,6 +2505,14 @@ rdo_doctor() {
     # to take over the retention buckets. The janitor refuses to prune while any exist.
     local fut; fut="$(_future_snapshots "$snaps")"
     if [[ -n "$fut" ]]; then lines+=("$bad  snapshots dated in the future: $fut$(_is_janitor && echo ' (janitor prune is blocked until they are gone)')"); problems=$((problems+1)); fi
+    # the repos are the ones pbo backs up to; offsite copies that wait, ingests
+    # that were cut off, snapshots that are in the cache only
+    if ! _is_janitor; then
+        _doctor_repo_ids "$ok" "$bad"
+        lines+=("${DRI_LINES[@]+"${DRI_LINES[@]}"}"); problems=$((problems+DRI_PROBLEMS))
+        _doctor_copies "$ok" "$bad" "$warn" "$repo" "$snaps"
+        lines+=("${DCP_LINES[@]+"${DCP_LINES[@]}"}"); problems=$((problems+DCP_PROBLEMS)); warns=$((warns+DCP_WARNS))
+    fi
     # Guests with snapshots under several path sets (CACHE_DIR moved, host paths
     # changed): retention keeps each as one guest (lib/policy.sh _split_guests).
     # From the list just loaded, no extra round-trip. Informational, unless
@@ -1707,6 +2549,14 @@ rdo_doctor() {
     else
         guests="$(_backup_set || true)"
         local sk; for sk in $(_backup_set_skipped); do lines+=("$warn  guest $sk is not backed up (Proxmox tag pbo-skip)"); warns=$((warns+1)); done
+        # a guest of this node that nothing backs up: BACKUP_ORDER is a list
+        # that does not name it (a guest created after the list was written),
+        # no PVE job owns it, and no pbo-skip tag says it is meant to be so
+        local unc; unc="$(_backup_set_uncovered | paste -sd' ' -)"
+        if [[ -n "$unc" ]]; then
+            lines+=("$warn  guest(s) $unc NOT COVERED: on this node, but not in BACKUP_ORDER, owned by no PVE job and not tagged pbo-skip; add them to BACKUP_ORDER (or BACKUP_ORDER=auto), or tag them pbo-skip if that is meant (pbo guests)")
+            warns=$((warns+1))
+        fi
         # own retention below the default: visible, since anyone who can edit the
         # guest's tags can set it (the floor is KEEP_OVERRIDE_MIN_LAST snapshots)
         local g kt p n def low
@@ -1742,6 +2592,31 @@ rdo_doctor() {
     done <<<"$guests"
     _doctor_grace_note
     [[ -z "$DG_NOTE" ]] || lines+=("$ok  $DG_NOTE")
+    # the host's own configuration (pbo backup-host): its age is checked only
+    # when pbo-host-backup.timer is enabled (a host that backs itself up by
+    # hand, or not at all, gets an OK line that says so)
+    if ! _is_janitor; then
+        local hid hnew hage hb_on=0 hmax="${HOST_BACKUP_MAX_AGE:-259200}"
+        [[ "$hmax" =~ ^[0-9]+$ ]] && (( 10#$hmax > 0 )) || hmax=259200
+        hmax=$((10#$hmax))
+        hid="$(_host_id)"; _sched_ensure
+        _sched_systemctl is-enabled --quiet pbo-host-backup.timer </dev/null >/dev/null 2>&1 && hb_on=1
+        hnew="$(printf '%s' "$snaps" | jq -r --arg v "$hid" '[ .[] | select((.tags//[])|any(.=="vmid=\($v)")) | .time ] | sort | last // empty' 2>/dev/null)"
+        hage=''; [[ -z "$hnew" ]] || hage=$(( now - $(date -d "$hnew" +%s 2>/dev/null || echo "$now") ))
+        if (( hb_on )); then
+            if [[ -z "$hage" ]]; then
+                lines+=("$warn  host backup: pbo-host-backup.timer is enabled, but there is no host snapshot ($hid) in the repo yet ($(_sched_next_text pbo-host-backup.timer host-backup 'pbo backup-host'); a failed run: journalctl -u pbo-host-backup.service)"); warns=$((warns+1))
+            elif (( hage > hmax )); then
+                lines+=("$warn  host backup: newest host snapshot ($hid) $(( hage/3600 ))h old (> $(( hmax/3600 ))h, HOST_BACKUP_MAX_AGE): see 'journalctl -u pbo-host-backup.service'"); warns=$((warns+1))
+            else
+                lines+=("$ok  host backup: newest host snapshot ($hid) $(( hage/3600 ))h old (pbo-host-backup.timer)")
+            fi
+        elif [[ -n "$hage" ]]; then
+            lines+=("$ok  host backup: by hand only, newest host snapshot $(( hage/3600 ))h old ('pbo timers enable host-backup' schedules it)")
+        else
+            lines+=("$ok  host backup: none yet, by hand only ('pbo backup-host'; 'pbo timers enable host-backup' schedules it)")
+        fi
+    fi
 
     if [[ "${JSON_OUTPUT:-0}" == 1 ]]; then
         _doctor_json "$problems" "$warns" "${lines[@]}"
@@ -1759,39 +2634,7 @@ rdo_doctor() {
 # Falls back to stream if the dumps don't fit in CACHE_DIR.
 # ---------------------------------------------------------------------------
 
-# Estimated tar size for a guest (ZFS used if possible, otherwise config size).
-_guest_bytes() {
-    local vmid="$1" spec volid ds used szg gt total=0 line
-    gt="$(_guest_type "$vmid")" || gt="lxc"
-    if [[ "$gt" == qemu ]]; then                 # sum VM disk sizes (skip cdrom/cloudinit)
-        while IFS= read -r line; do
-            [[ "$line" =~ ^(scsi|virtio|sata|ide|efidisk|tpmstate)[0-9]*: ]] || continue
-            [[ "$line" == *media=cdrom* || "$line" == *cloudinit* ]] && continue
-            szg="$(sed -n 's/.*size=\([0-9]\+\)G.*/\1/p' <<<"$line")"
-            [[ "$szg" =~ ^[0-9]+$ ]] && total=$(( total + szg * 1073741824 ))
-        done < <(qm config "$vmid" 2>/dev/null)
-        (( total > 0 )) || total=$(( 8 * 1073741824 ))
-        printf '%s' "$total"; return
-    fi
-    # LXC: sum rootfs + every mpN that is actually backed up (skip bind mounts and
-    # backup=0). A big data mountpoint on mp0 counts, so batch-fit doesn't undershoot.
-    while IFS= read -r line; do
-        [[ "$line" =~ ^(rootfs|mp[0-9]+): ]] || continue
-        spec="${line#*: }"; volid="${spec%%,*}"
-        [[ "$volid" == /* ]] && continue                       # bind mount, never in the archive
-        [[ ",${spec#*,}," == *",backup=0,"* ]] && continue     # excluded volume
-        ds="${volid/:/\/}"                                     # storeid:volume → storeid/volume
-        used="$(zfs list -Hpo used "$ds" 2>/dev/null)"
-        if [[ "$used" =~ ^[0-9]+$ ]]; then
-            total=$(( total + used ))
-        else
-            szg="$(sed -n 's/.*size=\([0-9]\+\)G.*/\1/p' <<<"$spec")"
-            total=$(( total + ${szg:-4} * 1073741824 ))
-        fi
-    done < <(pct config "$vmid" 2>/dev/null)
-    (( total > 0 )) || total=$(( 4 * 1073741824 ))
-    printf '%s' "$total"
-}
+# The estimate of a guest's dump: _guest_bytes (lib/preflight.sh).
 
 # Do all dumps fit in the cache? They may use BATCH_FIT_PCT % of its free space
 # (85 by default: the estimate is rough, and the cache repo grows meanwhile).
@@ -1822,9 +2665,10 @@ _batch_vmid_unlock() { local fd="${1:-}"; [[ "$fd" =~ ^[0-9]+$ ]] && exec {fd}>&
 # rdo_run_batch <vmid...> → 0 ok/partial, 2 = doesn't fit (ask caller to run stream).
 rdo_run_batch() {
     local vmids=("$@")
-    # before the fit check, which measures the free space of CACHE_DIR's filesystem
+    # the repo must be there (a batch never creates one, _restic_require); then
+    # CACHE_DIR, before the fit check, which measures its filesystem's free space
+    _restic_require batch
     _cache_dir_ensure batch
-    restic_init
     if ! _batch_fits "${vmids[@]}"; then
         log_warn "batch: dumps don't fit in CACHE_DIR ($CACHE_DIR) → falling back to stream (one-by-one)"
         return 2
@@ -1835,30 +2679,52 @@ rdo_run_batch() {
 
     # --- PHASE 1: dump all → cache ---
     log_info "batch: PHASE 1, dumping ${#vmids[@]} guests to cache…"
-    local dumped=() v mode dumpdir base ts jobfile gt p1fail=()
+    local dumped=() v mode dumpdir base ts jobfile gt p1fail=() deferred=()
     declare -A TS_OF=() GT_OF=() BASE_OF=() LK_OF=()
     for v in "${vmids[@]}"; do
         [[ -n "$v" ]] || continue
+        # the backup window (lib/schedule.sh): no new dump once it ended; the
+        # dumps made are still uploaded
+        if (( ${#deferred[@]} )) || _window_closed "${RS_WINDOW_END:-}"; then deferred+=("$v"); continue; fi
         if ! run_preflight "$v"; then log_warn "batch: preflight failed for $v, skipping"; p1fail+=("$v"); continue; fi
         if ! _batch_vmid_lock "$v"; then
             log_warn "batch: vmid $v is busy (a backup or ingest of it runs), skipping"; p1fail+=("$v"); continue
         fi
         LK_OF[$v]="$BL_FD"
         mode="$(_effective_mode "$v")"; dumpdir="${CACHE_DIR}/${v}"
-        gt="$(_guest_type "$v")" || gt="lxc"
+        gt="$(_guest_type "$v")" || gt=""
+        # an ingest of this guest cut off after its move: back to the spool
+        # first. When that fails the archive is the only copy of a dump that
+        # never reached a repo, so the guest is skipped and nothing is removed.
+        if ! _ingest_inflight_recover "$v"; then
+            log_warn "batch: $v: an interrupted ingest left an archive in $dumpdir that cannot go back to the spool, skipping (it is not removed)"
+            p1fail+=("$v"); _batch_vmid_unlock "${LK_OF[$v]}"; unset 'LK_OF[$v]'; continue
+        fi
         rm -f "$dumpdir"/vzdump-* 2>/dev/null; mkdir -p "$dumpdir" "$JOBS_DIR"
         jobfile="${JOBS_DIR}/batch-dump-${v}-$(date +%Y%m%d-%H%M%S).log"
-        log_info "batch: vzdump $v ($mode, $gt)…"
-        if run_stream "$jobfile" "vzdump[$v]" -- vzdump "$v" --mode "$mode" --compress 0 --dumpdir "$dumpdir"; then
+        if ! _chain_hook_script_r; then
+            log_warn "batch: $v: VZDUMP_CHAIN_HOOK refused: $CHK_WHY, skipping"
+            p1fail+=("$v"); _batch_vmid_unlock "${LK_OF[$v]}"; unset 'LK_OF[$v]'; continue
+        fi
+        log_info "batch: vzdump $v ($mode${gt:+, $gt})…"
+        _stopmode_begin "${gt:-lxc}" "$v" "$mode"
+        if run_stream "$jobfile" "vzdump[$v]" -- vzdump "$v" --mode "$mode" --compress 0 --dumpdir "$dumpdir" "${VZS_R[@]+"${VZS_R[@]}"}"; then
+            _stopmode_end "batch" || true
             base="$(_newest_dump "$dumpdir" "$v")"
             if [[ -n "$base" && -f "$base" ]]; then
                 ts="$(_archive_ts "$(basename "$base")")"; [[ -n "$ts" ]] || ts="$(date +%Y_%m_%d-%H_%M_%S)"
+                # the type is the archive's (lib/guest.sh _archive_gtype_r)
+                _archive_gtype_r "$v" "$(basename -- "$base")" "$gt" "batch: $v"; gt="$AGT_R"
                 _g_config "$gt" "$v" > "${base}.conf" 2>/dev/null || true
                 dumped+=("$v"); TS_OF[$v]="$ts"; GT_OF[$v]="$gt"; BASE_OF[$v]="$(basename -- "$base")"
             else
-                log_warn "batch: no tar found for $v after vzdump, skipping"; p1fail+=("$v")
+                rm -f "$dumpdir"/vzdump-* 2>/dev/null
+                log_warn "batch: no archive found for $v after vzdump, skipping"; p1fail+=("$v")
             fi
         else
+            _stopmode_end "batch" || true
+            # a partial dump is plaintext and no use: it goes
+            rm -f "$dumpdir"/vzdump-* 2>/dev/null
             log_warn "batch: vzdump $v FAILED, skipping"; p1fail+=("$v")
         fi
         [[ -n "${BASE_OF[$v]:-}" ]] || { _batch_vmid_unlock "${LK_OF[$v]}"; unset 'LK_OF[$v]'; }
@@ -1876,8 +2742,11 @@ rdo_run_batch() {
         # an empty snapshot
         if ! _upload_dumpdir "$v" "${GT_OF[$v]:-lxc}" "$dumpdir" "${BASE_OF[$v]}" "$ts" "$jobfile"; then
             failc=$((failc+1)); failed+=("$v")
-            if [[ "$UD_STAGE" == backup ]]; then log_warn "batch: restic backup $v FAILED${UD_LOCK:+: repo locked ($UD_LOCK)}"
-            else log_warn "batch: copy→offsite $v FAILED${UD_LOCK:+: repo locked ($UD_LOCK)}"; fi
+            if [[ "$UD_STAGE" == backup ]]; then
+                # nothing reached a repo: the plaintext dump goes, the next run makes a new one
+                rm -f "$dumpdir"/vzdump-* 2>/dev/null
+                log_warn "batch: restic backup $v FAILED${UD_LOCK:+: repo locked ($UD_LOCK)}${UD_MSG:+: $UD_MSG}"
+            else log_warn "batch: copy→offsite $v FAILED${UD_LOCK:+: repo locked ($UD_LOCK)}${UD_MSG:+: $UD_MSG}; ts=$ts is in the cache, recorded for the retry ('pbo ingest --pending', the next run-schedule)"; fi
             _batch_vmid_unlock "${LK_OF[$v]:-}"
             continue
         fi
@@ -1885,15 +2754,26 @@ rdo_run_batch() {
         okc=$((okc+1))
     done
     local dur=$(( $(date +%s) - start ))
+    # the run's warnings (lib/schedule.sh: guests no backup covers), and the
+    # guests the window left
+    local wtext="${RS_WARN_TEXT:-}"
+    if (( ${#deferred[@]} )); then
+        local dtext="${#deferred[@]} deferred by the backup window (BACKUP_WINDOW_END=${BACKUP_WINDOW_END:-}): ${deferred[*]}"
+        log_warn "batch: $dtext; the next run takes them"
+        wtext="$dtext${wtext:+; $wtext}"
+    fi
 
-    if (( failc > 0 )); then notify_failure "batch: ${failc} failed (${failed[*]}) in ${dur}s"
+    if (( failc > 0 )); then notify_failure "batch: ${failc} failed (${failed[*]}) in ${dur}s${wtext:+. Also: $wtext.}"
+    elif [[ -n "$wtext" ]]; then notify_warning "batch: ${okc} backups OK in ${dur}s, but: $wtext"
     else notify_success "batch: ${okc} backups OK in ${dur}s"; fi
     if [[ "${JSON_OUTPUT:-0}" == 1 ]]; then
         json_result "$( ((failc==0)) && echo ok || echo partial )" "$( ((failc==0)) && echo true || echo false )" \
-            "mode" "batch" "backups_ok:n" "$okc" "backups_failed:n" "$failc" "duration_s:n" "$dur" "failed_vmids" "${failed[*]:-}"
+            "mode" "batch" "backups_ok:n" "$okc" "backups_failed:n" "$failc" "duration_s:n" "$dur" "failed_vmids" "${failed[*]:-}" \
+            "backups_deferred:n" "${#deferred[@]}" "deferred_vmids" "${deferred[*]:-}"
     else
-        log_info "batch: done, ${okc} ok, ${failc} failed, ${dur}s (all in one repo)"
+        log_info "batch: done, ${okc} ok, ${failc} failed, ${#deferred[@]} deferred, ${dur}s (all in one repo)"
     fi
+    RS_FAILED="$failc" RS_DEFERRED="${#deferred[@]}"
     (( failc == 0 )) || return "$EX_SOFTWARE"
     return "$EX_OK"
 }

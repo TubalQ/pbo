@@ -6,6 +6,21 @@ on:
     tags: [ 'v*' ]
   pull_request:
 
+# the token every job gets: read the repository, nothing else. Only the
+# release job (tags) writes, and only there.
+permissions:
+  contents: read
+
+# restic and rest-server are downloaded from their GitHub releases and checked
+# against these sha256 sums before they run (a release asset that changed
+# fails the job). One per version a job uses.
+env:
+  RESTIC_SHA256_0_14_0: c8da7350dc334cd5eaf13b2c9d6e689d51e7377ba1784cc6d65977bd44ee1165
+  RESTIC_SHA256_0_16_1: 68200563fb40d6ba3b6f744c919867bfc6fd6106b6317e55853d37f797b783b5
+  RESTIC_SHA256_0_18_0: 98f6dd8bf5b59058d04bfd8dab58e196cc2a680666ccee90275a3b722374438e
+  REST_SERVER_VER: 0.15.0
+  REST_SERVER_SHA256: 822e3d7211077305ec358a8c6548ef46307ae53f71bc6a4a6da72ac53e35e007
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -17,26 +32,41 @@ jobs:
           # 0.6.1 plugin with the tagged file (the check itself needs no git)
           fetch-depth: 0
 
-      - name: Install dependencies (shellcheck, jq, zstd, restic)
+      - name: Install dependencies (shellcheck, jq, zstd, acl, restic)
+        # zstd: only for the vzdump mock, which writes a compressed archive the
+        # way a PVE job set to zstd does (pbo itself never runs zstd). acl:
+        # setfacl, which the cache move and permission suites need (a suite
+        # that skips fails this job: PBO_TEST_STRICT=1 below)
         run: |
           set -eux
           sudo apt-get update -qq
-          sudo apt-get install -y shellcheck jq zstd
+          sudo apt-get install -y shellcheck jq zstd acl
           # Pin restic to match the version the tool is developed against.
           RESTIC_VER=0.18.0
           curl -fsSL -o /tmp/restic.bz2 \
             "https://github.com/restic/restic/releases/download/v${RESTIC_VER}/restic_${RESTIC_VER}_linux_amd64.bz2"
+          printf '%s  %s\n' "$RESTIC_SHA256_0_18_0" /tmp/restic.bz2 | sha256sum -c
           bunzip2 /tmp/restic.bz2
           sudo install -m 0755 /tmp/restic /usr/local/bin/restic
           restic version
 
       - name: ShellCheck
-        run: shellcheck --severity=warning -x pbo install.sh lib/*.sh lib/vzdump-hook tests/*.sh tests/container/*.sh tests/mocks/* tests/integration/pve-storage.sh tests/integration/sftp.sh tests/integration/sftp-server.sh packaging/build-deb.sh packaging/gen-man.sh packaging/build-apt-repo.sh packaging/publish-apt-repo.sh packaging/check-release-debs.sh
+        # every shell script of the tree (tests/fixtures/shell_files.sh: each
+        # *.sh and each file that starts with a sh or bash line), so a new
+        # script is checked without being added here
+        run: |
+          set -o pipefail
+          mapfile -t files < <(bash tests/fixtures/shell_files.sh)
+          echo "${#files[@]} shell scripts"
+          shellcheck --severity=warning -x "${files[@]}"
 
       - name: Syntax check
         run: |
-          for f in pbo install.sh lib/*.sh; do bash -n "$f"; done
-          sh -n lib/vzdump-hook
+          set -o pipefail
+          mapfile -t files < <(bash tests/fixtures/shell_files.sh)
+          for f in "${files[@]}"; do
+            if head -n1 "$f" | grep -qE '^#!.*[/ ]sh([[:space:]]|$)'; then sh -n "$f"; else bash -n "$f"; fi
+          done
 
       - name: Generated config example is current
         # etc/config.example is generated from lib/config_schema.sh (the annotated
@@ -62,11 +92,31 @@ jobs:
           prove -I tests/perl/lib tests/perl/
 
       - name: Tests
-        # every FAIL line also becomes an annotation, readable without a log download
+        # every FAIL line also becomes an annotation, readable without a log
+        # download. PBO_TEST_STRICT=1: a suite that skips as a whole (a tool
+        # missing on the runner) fails the job instead of passing unseen
         run: |
           set -o pipefail
-          rc=0; bash tests/all.sh 2>&1 | tee /tmp/tests.log || rc=$?
+          rc=0; PBO_TEST_STRICT=1 bash tests/all.sh 2>&1 | tee /tmp/tests.log || rc=$?
           sed 's/\x1b\[[0-9;]*m//g' /tmp/tests.log | grep -E '^(=== |  FAIL )' | awk '/^=== /{s=$2; next} {sub(/^  FAIL /,""); print "::error title=" s "::" substr($0,1,900)}' || true
+          exit $rc
+
+  test-root:
+    # the suites as root, in a Debian trixie container: the checks that need
+    # root (owners of another user, setpriv, runuser, the janitor's drop to
+    # JANITOR_USER, the permission fixes) skip in the job above, which runs as
+    # a plain user (tests/container/root-suite.sh, restic's sha256 pinned there)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: tests/all.sh as root
+        run: |
+          set -o pipefail
+          rc=0; docker run --rm -v "$PWD:/src:ro" debian:trixie bash /src/tests/container/root-suite.sh /src 2>&1 | tee /tmp/tests.log || rc=$?
+          sed 's/\x1b\[[0-9;]*m//g' /tmp/tests.log | grep -E '^(=== |  FAIL )' | awk '/^=== /{s=$2; next} {sub(/^  FAIL /,""); print "::error title=root " s "::" substr($0,1,900)}' || true
           exit $rc
 
   sftp:
@@ -82,13 +132,16 @@ jobs:
     name: sftp (restic ${{ matrix.restic }})
     steps:
       - uses: actions/checkout@v4
-      - name: Install dependencies (openssh-server, jq, zstd, acl, restic)
+      - name: Install dependencies (openssh-server, jq, acl, restic)
         run: |
           set -eux
           sudo apt-get update -qq
-          sudo apt-get install -y openssh-server openssh-client jq zstd acl
+          sudo apt-get install -y openssh-server openssh-client jq acl
+          v='${{ matrix.restic }}'; sumvar="RESTIC_SHA256_${v//./_}"
+          [[ -n "${!sumvar:-}" ]] || { echo "::error::no pinned sha256 for restic $v ($sumvar)"; exit 1; }
           curl -fsSL -o /tmp/restic.bz2 \
-            "https://github.com/restic/restic/releases/download/v${{ matrix.restic }}/restic_${{ matrix.restic }}_linux_amd64.bz2"
+            "https://github.com/restic/restic/releases/download/v${v}/restic_${v}_linux_amd64.bz2"
+          printf '%s  %s\n' "${!sumvar}" /tmp/restic.bz2 | sha256sum -c
           bunzip2 /tmp/restic.bz2
           sudo install -m 0755 /tmp/restic /usr/local/bin/restic
           restic version
@@ -97,11 +150,51 @@ jobs:
       - name: pbo against it
         run: bash tests/integration/sftp.sh "$RUNNER_TEMP/sftp"
 
+  rest-server:
+    # the append-only setup (ADR 0004) against a real rest-server
+    # --append-only: a host's backup, its deletes refused, the janitor's prune
+    # as the server's own user (tests/integration/rest-server.sh), with the
+    # oldest restic a rest-server login runs with (0.16.1) and the one the
+    # suites pin
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        restic: ['0.16.1', '0.18.0']
+    name: rest-server (restic ${{ matrix.restic }})
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies (rest-server, restic, jq, apache2-utils)
+        run: |
+          set -eux
+          sudo apt-get update -qq
+          sudo apt-get install -y jq acl apache2-utils
+          v='${{ matrix.restic }}'; sumvar="RESTIC_SHA256_${v//./_}"
+          [[ -n "${!sumvar:-}" ]] || { echo "::error::no pinned sha256 for restic $v ($sumvar)"; exit 1; }
+          curl -fsSL -o /tmp/restic.bz2 \
+            "https://github.com/restic/restic/releases/download/v${v}/restic_${v}_linux_amd64.bz2"
+          printf '%s  %s\n' "${!sumvar}" /tmp/restic.bz2 | sha256sum -c
+          bunzip2 /tmp/restic.bz2
+          sudo install -m 0755 /tmp/restic /usr/local/bin/restic
+          rs="rest-server_${REST_SERVER_VER}_linux_amd64"
+          curl -fsSL -o "/tmp/$rs.tar.gz" \
+            "https://github.com/restic/rest-server/releases/download/v${REST_SERVER_VER}/$rs.tar.gz"
+          printf '%s  %s\n' "$REST_SERVER_SHA256" "/tmp/$rs.tar.gz" | sha256sum -c
+          tar -C /tmp -xzf "/tmp/$rs.tar.gz"
+          sudo install -m 0755 "/tmp/$rs/rest-server" /usr/local/bin/rest-server
+          restic version; rest-server --version
+      - name: Start rest-server --append-only
+        run: sudo bash tests/integration/rest-server.sh setup "$RUNNER_TEMP/rest"
+      - name: pbo against it
+        run: bash tests/integration/rest-server.sh test "$RUNNER_TEMP/rest"
+      - name: Stop rest-server
+        if: always()
+        run: sudo bash tests/integration/rest-server.sh stop "$RUNNER_TEMP/rest"
+
   deb:
     needs: [test]
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v4
       - name: Build .deb
@@ -139,18 +232,24 @@ jobs:
         # remove (the timers disabled) and purge (only pbo's own files go);
         # both packages on a fresh image without a terminal (the status block,
         # no live config, no timer enabled, pbo init --plan writes nothing,
-        # pbo setup without answers refused), and the upgrade from the 0.6.0
+        # pbo setup without answers refused; a janitor's logrotate file, and
+        # its upgrade to a changed logrotate template with no conffile
+        # prompt), and the upgrade from the 0.6.0
         # packages with a config 0.6.0 wrote (kept byte for byte, no timer
-        # enabled); tests/container/deb-lifecycle.sh pins their sha256
+        # enabled), and the upgrade from the latest 0.7 release on a node in
+        # use (timers enabled, drop-ins, the Proxmox integration on: all kept);
+        # tests/container/deb-lifecycle.sh pins their sha256
         run: |
           set -eux
-          mkdir -p old
+          mkdir -p old old07
           for p in pbo pbo-pve-storage; do
             curl -fsSL -o "old/${p}_0.6.0_all.deb" "https://github.com/TubalQ/pbo/releases/download/v0.6.0/${p}_0.6.0_all.deb"
+            curl -fsSL -o "old07/${p}_0.7.5_all.deb" "https://github.com/TubalQ/pbo/releases/download/v0.7.5/${p}_0.7.5_all.deb"
           done
           for m in fresh upgrade remove; do
             docker run --rm -v "$PWD:/src:ro" debian:trixie bash /src/tests/container/deb-lifecycle.sh "$m" /src/dist /src/old
           done
+          docker run --rm -v "$PWD:/src:ro" debian:trixie bash /src/tests/container/deb-lifecycle.sh upgrade07 /src/dist /src/old07
       - name: The apt repository in a Debian trixie container
         # built and signed from these packages with a throwaway key (the real
         # one signs only in the apt workflow); apt installs pbo from it and
@@ -161,8 +260,24 @@ jobs:
         with:
           name: pbo-deb
           path: dist/*
-      - name: Attach to release (tags only)
-        if: startsWith(github.ref, 'refs/tags/v')
+
+  release:
+    # tags only, and the only job whose token may write: it creates the
+    # GitHub release from the packages the deb job built and tested. Every
+    # test job gates it: a tag whose root suites, SFTP or append-only checks
+    # fail gets no release (and apt.yml publishes nothing)
+    needs: [deb, test-root, sftp, rest-server]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: pbo-deb
+          path: dist
+      - name: Attach to release
         env:
           GH_TOKEN: ${{ github.token }}
         # vX.Y.Z-rcN → a pre-release (not "latest"). GitHub stores a "~" in

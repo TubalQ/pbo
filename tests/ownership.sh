@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export PBO_TESTING=1   # the test hooks count (lib/config_schema.sh CS_TEST_HOOKS)
 export PBO_NO_NOTIFY=1   # tests must never reach a real ntfy server
 # tests/ownership.sh: guest ownership between PVE backup jobs and pbo.timer
 # (ADR 0007, lib/ownership.sh). PVE is mocked (tests/mocks/pvesh answers
@@ -170,7 +171,8 @@ jq -e '(.guests[] | select(.vmid=="101") | .owner == "pve" and .owner_job == "j1
     && ok "guests --json: owner and owner_job" || bad "guests owner: $(head -c 600 <<<"$out")"
 cfg "PBO_INTEGRATION=both" "BACKUP_ORDER=102"
 out="$($BIN --json guests 2>/dev/null)"
-jq -e '[.guests[].vmid] == ["102","101","104"]' >/dev/null 2>&1 <<<"$out" && ok "guests --json: PVE-owned guests outside BACKUP_ORDER are listed" || bad "guests ids: $(jq -c '[.guests[].vmid]' <<<"$out")"
+jq -e '[.guests[].vmid] == ["102","101","104","103"] and ([.guests[] | select(.covered == false) | .vmid] == ["103"])' >/dev/null 2>&1 <<<"$out" \
+    && ok "guests --json: PVE-owned guests outside BACKUP_ORDER are listed (covered), and 103, which nothing backs up, as not covered" || bad "guests ids: $(jq -c '[.guests[] | [.vmid, .covered]]' <<<"$out")"
 out="$($BIN --json status 2>/dev/null)"
 jq -e '.integration == "both"' >/dev/null 2>&1 <<<"$out" && ok "status --json: integration" || bad "status: $out"
 cfg

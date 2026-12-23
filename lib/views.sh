@@ -4,7 +4,8 @@
 
 # --- guests -----------------------------------------------------------------
 # One entry per guest: identity, policy, newest snapshot, last restore test.
-# Host: every guest on this node (pbo-skip ones included, flagged). Janitor: every
+# Host: every guest on this node (pbo-skip ones included, flagged; one that no
+# backup covers, _backup_set_uncovered, flagged covered:false). Janitor: every
 # vmid seen in the repo. The repo is read once.
 
 # _guest_meta <vmid> → {vmid,name,type,exists,policy:{skip,stop,keep}}
@@ -35,7 +36,7 @@ _guest_meta() {
 }
 
 rdo_guests() {
-    local repo snaps repo_ok=true ids
+    local repo snaps repo_ok=true ids unc=''
     repo="$(_restic_read_repo)"
     snaps="$(_restic "$repo" --no-lock snapshots --json 2>/dev/null)" || snaps=""
     jq -e 'type=="array"' >/dev/null 2>&1 <<<"$snaps" || { snaps='[]'; repo_ok=false; }
@@ -47,6 +48,10 @@ rdo_guests() {
         # plus guests a PVE job owns that BACKUP_ORDER leaves out (none in standalone)
         if _integration_standalone; then ids="$(_backup_set_all || true)"
         else ids="$( { _backup_set_all; _pve_owned_guests; } | awk 'NF && !seen[$0]++' || true)"; fi
+        # and the guests of this node that nothing backs up (an explicit
+        # BACKUP_ORDER that leaves them out): listed, flagged "not covered"
+        unc="$(_backup_set_uncovered || true)"
+        [[ -z "$unc" ]] || ids+=$'\n'"$unc"
     fi
     local meta='' id
     _guest_meta_load
@@ -65,21 +70,24 @@ rdo_guests() {
     local out
     local trf; trf="$(mktemp)"; printf '%s' "$tr" > "$trf"
     out="$(printf '%s' "$snaps" | jq -c --arg meta "$meta" --slurpfile trs "$trf" --argjson now "$(date +%s)" \
-        --argjson max "${DOCTOR_MAX_AGE:-172800}" --argjson repo_ok "$repo_ok" \
+        --argjson max "${DOCTOR_MAX_AGE:-172800}" --argjson repo_ok "$repo_ok" --arg unc "$unc" \
         --arg node "$(_local_node)" --arg role "${PBO_ROLE:-host}" --arg tier "$( [[ "$repo" == "${RESTIC_CACHE_REPO:-}" ]] && echo cache || echo offsite )" '
         def ts: (capture("^(?<d>[0-9-]+T[0-9:]+)(\\.[0-9]+)?(?<z>Z|(?<s>[+-])(?<h>[0-9]{2}):(?<m>[0-9]{2}))$")
                  | ((.d + "Z") | fromdateiso8601)
                    - (if .z == "Z" then 0 else ((if .s == "+" then 1 else -1 end) * ((.h|tonumber)*3600 + (.m|tonumber)*60)) end))? // null;
         . as $s | ($trs[0] // {}) as $tr
         | ($meta | split("\n") | map(select(length > 0) | fromjson)) as $guests
+        | ($unc | split("\n") | map(select(length > 0))) as $uncl
         | { status: (if $repo_ok then "ok" else "repo_unreachable" end), ok: $repo_ok,
             node: $node, role: $role, repo_tier: $tier, max_age_s: $max,
             guests: [ $guests[] | . as $g
               | [ $s[] | select((.tags // []) | index("vmid=\($g.vmid)")) ] as $mine
               | ($mine | max_by(.time | ts) // null) as $n
               | ($tr[$g.vmid] // null) as $t
+              | ($uncl | index($g.vmid) != null) as $unc
               | $g + {
-                  in_backup_set: (if $g.policy == null then null else (($g.policy.skip | not) or $g.owner == "pve") end),
+                  covered: (if $g.policy == null then null else ($unc | not) end),
+                  in_backup_set: (if $g.policy == null then null else ((($g.policy.skip | not) or $g.owner == "pve") and ($unc | not)) end),
                   snapshots: ($mine | length),
                   newest: (if $n == null then null else
                     { id: $n.id, short_id: $n.short_id, time: $n.time,
@@ -88,7 +96,7 @@ rdo_guests() {
                       processed_bytes: ($n.summary.total_bytes_processed // null),
                       duration_s: ((($n.summary.backup_end // "") | ts) as $b | (($n.summary.backup_start // "") | ts) as $a
                                    | if $a and $b then $b - $a else null end) } end),
-                  stale: ($repo_ok and ($g.policy == null or ($g.policy.skip | not) or $g.owner == "pve")
+                  stale: ($repo_ok and ($unc | not) and ($g.policy == null or ($g.policy.skip | not) or $g.owner == "pve")
                           and ($n == null or ((($n.time | ts) // 0) < $now - $max))),
                   last_restore_test: (if $t == null then null else
                     { time: $t.time, ok: $t.ok, failed_stage: $t.failed_stage, duration_s: $t.duration_s,
@@ -97,7 +105,7 @@ rdo_guests() {
     if [[ "${JSON_OUTPUT:-0}" == 1 ]]; then json_emit "$out"; return "$EX_OK"; fi
     { printf 'VMID\tNAME\tTYPE\tPOLICY\tSNAPS\tNEWEST\tRESTORE TEST\n'
       jq -r '.guests[] | [ .vmid, (.name // "-"), (.type // "-"),
-            (if .policy == null then "-" else ([ (if .policy.skip then "skip" else empty end), (if .policy.stop then "stop" else empty end),
+            (if .policy == null then "-" elif .covered == false then "NOT COVERED" else ([ (if .policy.skip then "skip" else empty end), (if .policy.stop then "stop" else empty end),
               (.policy.keep // empty) ] | if length == 0 then "-" else join(",") end) end),
             (.snapshots | tostring),
             (if .newest == null then "none" else "\(.newest.time[0:16] | sub("T";" "))\(if .stale then " STALE" else "" end)" end),
@@ -105,6 +113,7 @@ rdo_guests() {
              else "FAILED at \(.last_restore_test.failed_stage) \(.last_restore_test.time[0:10])" end) ] | @tsv' <<<"$out"
     } | { column -t -s $'\t' 2>/dev/null || cat; }
     [[ "$(jq -r .ok <<<"$out")" == true ]] || log_warn "guests: repo $repo not reachable, snapshot columns are empty"
+    [[ -z "$unc" ]] || log_warn "guests: $(paste -sd' ' - <<<"$unc") NOT COVERED: guests of this node that no backup takes (not in BACKUP_ORDER, no PVE job, not tagged pbo-skip)"
 }
 
 # --- timers -----------------------------------------------------------------

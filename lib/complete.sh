@@ -12,6 +12,7 @@
 #   - commands, subcommands and their flags: pbo's own help text (usage()),
 #     the one list of what pbo takes;
 #   - config keys and their values: the schema (bool, enum);
+#   - timer names: the timer catalogue (lib/timers.sh, TIMER_NAMES);
 #   - vmids: the guest config directories of this node (PBO_PVE_LXC_DIR,
 #     PBO_PVE_QEMU_DIR); storage ids: storage.cfg (PVE_STORAGE_CFG);
 #   - snapshot times and archives: the catalogue (PBO_CATALOG), which exists
@@ -120,6 +121,7 @@ _pbo_complete() {
         --role) c=(host janitor) ;;
         --storage) mapfile -t c < <(_cmp_storages) ;;
         --skip|--stop) c=(on off) ;;
+        --tier) c=(cache offsite) ;;
         --keep) c=(default) ;;
         --to|--answers|--password-file|--rest-pass-file|--env-file|--ssh-key|--file|--out|--from|--limit|--days|--path|--set) return 0 ;;
     esac
@@ -141,8 +143,9 @@ _pbo_complete() {
         "config get"|"config unset") mapfile -t c < <(_cmp_keys) ;;
         "config set")
             if (( n % 2 == 0 )); then mapfile -t c < <(_cmp_keys); else mapfile -t c < <(_cmp_values "${p[n-1]}"); fi ;;
-        "timers enable") c=(default backup prune verify test-restore catalog janitor) ;;
-        "timers disable") c=(all default backup prune verify test-restore catalog janitor) ;;
+        # the timer names from the catalogue (lib/timers.sh), never a copy
+        "timers enable") mapfile -t c < <(printf 'default\n'; cut -d'|' -f1 <<<"$TIMER_NAMES") ;;
+        "timers disable") mapfile -t c < <(printf 'all\ndefault\n'; cut -d'|' -f1 <<<"$TIMER_NAMES") ;;
         "integrate prepare"|"integrate enable") (( n == 0 )) && c=(both integrated) ;;
         "job start") (( n == 0 )) && mapfile -t c < <(_cmp_usage_entries | awk '$1 != "pbo" && $1 !~ /^(job|menu|help)$/ { print $1 }' | sort -u) ;;
         "job show"|"job log"|"job cancel") (( n == 0 )) && mapfile -t c < <(_cmp_jobs) ;;

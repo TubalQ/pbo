@@ -34,13 +34,44 @@
 # timespan types, _cs_validate) is never written: that timer's drop-in stays as
 # it is and the run fails with 78.
 
-# unit|calendar key|delay key (empty: the unit has no RandomizedDelaySec)|role
-SCHED_TIMERS='pbo.timer|SCHEDULE_BACKUP||host
-pbo-prune.timer|SCHEDULE_PRUNE|SCHEDULE_PRUNE_DELAY|host
-pbo-verify.timer|SCHEDULE_VERIFY|SCHEDULE_VERIFY_DELAY|host
-pbo-test-restore.timer|SCHEDULE_TEST_RESTORE|SCHEDULE_TEST_RESTORE_DELAY|host
-pbo-catalog.timer|SCHEDULE_CATALOG|SCHEDULE_CATALOG_DELAY|host
-pbo-janitor.timer|SCHEDULE_JANITOR|SCHEDULE_JANITOR_DELAY|janitor'
+# The timer catalogue: every timer pbo ships, once, in the order pbo lists
+# them. Everything else is derived from it: the schedule table below
+# (SCHED_TIMERS), the short names of `pbo timers enable|disable`
+# (TIMER_NAMES), the `default` set (_timers_default_units), the timers `pbo
+# timers` shows (_pbo_timer_units), the timers init offers, the ones a PVE
+# job's window is compared with (lib/integrate.sh), the list install.sh
+# closes with and the package's fallback in prerm (packaging/build-deb.sh).
+# Fields:
+#   unit | short name | calendar key | delay key (empty: no RandomizedDelaySec)
+#   | role | how it is enabled | what it does
+# How it is enabled: `default` (in `pbo timers enable default`, and offered
+# together by init), `name` (only by its name, or by its own question in init:
+# the restore test boots a copy of a guest, the host backup is opt-in), or
+# `integration` (`pbo integrate` enables it with the Proxmox integration).
+readonly PBO_TIMER_CATALOG='pbo.timer|backup|SCHEDULE_BACKUP||host|default|backups, nightly
+pbo-prune.timer|prune|SCHEDULE_PRUNE|SCHEDULE_PRUNE_DELAY|host|default|prune, weekly
+pbo-verify.timer|verify|SCHEDULE_VERIFY|SCHEDULE_VERIFY_DELAY|host|default|integrity, weekly, 1/12 of the data per run
+pbo-test-restore.timer|test-restore|SCHEDULE_TEST_RESTORE|SCHEDULE_TEST_RESTORE_DELAY|host|name|restore test, weekly, one guest per run
+pbo-host-backup.timer|host-backup|SCHEDULE_HOST_BACKUP|SCHEDULE_HOST_BACKUP_DELAY|host|name|this host'"'"'s configuration, daily
+pbo-catalog.timer|catalog|SCHEDULE_CATALOG|SCHEDULE_CATALOG_DELAY|host|integration|the catalogue of the PVE storage, every 15 minutes
+pbo-janitor.timer|janitor|SCHEDULE_JANITOR|SCHEDULE_JANITOR_DELAY|janitor|default|retention, verify and the freshness check of the repos'
+
+# _timer_catalog [ROLE [HOW]] → the catalogue rows (of ROLE, enabled HOW), one per line
+_timer_catalog() {
+    local u n c d ro h w
+    while IFS='|' read -r u n c d ro h w; do
+        [[ -z "${1:-}" || "$ro" == "$1" ]] || continue
+        [[ -z "${2:-}" || "$h" == "$2" ]] || continue
+        printf '%s|%s|%s|%s|%s|%s|%s\n' "$u" "$n" "$c" "$d" "$ro" "$h" "$w"
+    done <<<"$PBO_TIMER_CATALOG"
+    return 0
+}
+
+# _timer_units [ROLE [HOW]] → the units of the catalogue (of ROLE, enabled HOW)
+_timer_units() { local r; while IFS= read -r r; do printf '%s\n' "${r%%|*}"; done < <(_timer_catalog "$@"); }
+
+# the schedule table: unit|calendar key|delay key|role (the role last)
+SCHED_TIMERS="$(while IFS='|' read -r _u _n _c _d _ro _; do printf '%s|%s|%s|%s\n' "$_u" "$_c" "$_d" "$_ro"; done <<<"$PBO_TIMER_CATALOG")"
 SCHED_DROPIN=schedule.conf
 # the values a config change is about to give (the apply-schedule hook: the
 # shell still holds the ones load_config read)
@@ -112,19 +143,16 @@ _sched_file_is() {
     [[ "$cur" == "$2" ]]
 }
 
-# _sched_write FILE CONTENT: replace FILE atomically (a temp file next to it,
-# 0644 as systemd's own files, renamed over it); its directory is created
-# 0755. A symlink in either place is refused: root writes here, and a link
-# would let the write land somewhere else. → _SCHED_ERR on failure.
+# _sched_write FILE CONTENT: replace FILE atomically (_atomic_write, 0644 as
+# systemd's own files); its directory is created 0755. A symlink in either
+# place is refused: root writes here, and a link would let the write land
+# somewhere else. → _SCHED_ERR on failure.
 _sched_write() {
-    local f="$1" dir tmp
+    local f="$1" dir
     dir="${f%/*}"; _SCHED_ERR=''
     if [[ -L "$dir" || -L "$f" ]]; then _SCHED_ERR="$( [[ -L "$dir" ]] && echo "$dir" || echo "$f") is a symlink: not written"; return 1; fi
     [[ -d "${dir%/*}" ]] || { _SCHED_ERR="${dir%/*} does not exist (are the units installed?)"; return 1; }
-    ( umask 022; mkdir -p -- "$dir" ) 2>/dev/null || { _SCHED_ERR="cannot create $dir"; return 1; }
-    tmp="$(mktemp "$dir/.${f##*/}.pbo.XXXXXX" 2>/dev/null)" || { _SCHED_ERR="cannot write in $dir"; return 1; }
-    if printf '%s' "$2" > "$tmp" && chmod 0644 -- "$tmp" && mv -f -- "$tmp" "$f"; then return 0; fi
-    rm -f -- "$tmp"; _SCHED_ERR="cannot replace $f"; return 1
+    _atomic_write --no-symlink --mkdir 0755 "$f" 0644 < <(printf '%s' "$2") || { _SCHED_ERR="$_AW_ERR"; return 1; }
 }
 
 # _sched_remove FILE: the drop-in goes, and its directory when it is empty then.
@@ -414,12 +442,16 @@ _sched_next_text() {
 }
 
 # --- pbo timers [apply] ----------------------------------------------------------
-# _pbo_timer_units → the timers of this role; with the Proxmox integration on
-# (PBO_INTEGRATION both|integrated) also pbo-catalog.timer.
+# _pbo_timer_units → the timers of this role (the catalogue); the ones of the
+# Proxmox integration (pbo-catalog.timer) only with it on (PBO_INTEGRATION
+# both|integrated).
 _pbo_timer_units() {
-    if _is_janitor; then printf '%s\n' pbo-janitor.timer; return 0; fi
-    printf '%s\n' pbo.timer pbo-prune.timer pbo-verify.timer pbo-test-restore.timer
-    _integration_standalone || printf '%s\n' pbo-catalog.timer
+    local u n c d ro h w
+    while IFS='|' read -r u n c d ro h w; do
+        [[ "$h" != integration ]] || ! _integration_standalone || continue
+        printf '%s\n' "$u"
+    done < <(_timer_catalog "${PBO_ROLE:-host}")
+    return 0
 }
 
 # _sd_prop <unit> <property> → the value (systemctl show), empty if none
@@ -607,7 +639,9 @@ _timers_apply_cmd() {
 # --pending` and the catalogue refresh after it), pbo-janitor.timer on a
 # janitor. pbo-test-restore.timer is in no implicit set: it boots a copy of a
 # guest, so it is enabled only by its name (`all` names it to disable it,
-# which is always safe).
+# which is always safe). Neither is pbo-host-backup.timer (the daily
+# `backup-host`): an upgrade must not start backing up the host's
+# configuration on its own, so it is enabled by its name or by pbo init.
 # enable: on a janitor the User=/Group= drop-in of pbo-janitor.service from
 # JANITOR_USER first (the manual `systemctl edit` a .deb janitor needed), then
 # the drop-in sync of `timers apply` (a timer starts on the schedule the
@@ -629,13 +663,9 @@ _timers_apply_cmd() {
 # reach the janitor's own audit log through JANITOR_USER, tagged "(as root)"
 # (_janitor_audit_flush). Every systemctl call goes through _sched_systemctl.
 
-# the short names, and the unit each one names
-readonly TIMER_NAMES='backup|pbo.timer
-prune|pbo-prune.timer
-verify|pbo-verify.timer
-test-restore|pbo-test-restore.timer
-catalog|pbo-catalog.timer
-janitor|pbo-janitor.timer'
+# the short names, and the unit each one names (from the catalogue)
+TIMER_NAMES="$(while IFS='|' read -r _u _n _; do printf '%s|%s\n' "$_n" "$_u"; done <<<"$PBO_TIMER_CATALOG")"
+readonly TIMER_NAMES
 # the service the janitor's timer starts, and its drop-in with User= and Group=
 readonly TIMER_JANITOR_SERVICE=pbo-janitor.service
 readonly TIMER_USER_DROPIN=user.conf
@@ -649,11 +679,9 @@ _timers_unit_of() {
     return 0
 }
 
-# _timers_default_units → the timers of this role's `default` set
-_timers_default_units() {
-    if _is_janitor; then printf '%s\n' pbo-janitor.timer; return 0; fi
-    printf '%s\n' pbo.timer pbo-prune.timer pbo-verify.timer
-}
+# _timers_default_units [ROLE] → the timers of the `default` set of ROLE (this
+# machine's role without one), from the catalogue
+_timers_default_units() { _timer_units "${1:-${PBO_ROLE:-host}}" default; }
 
 # _timers_set VERB WORD... → TM_SET: the units the words name, each once, in
 # the order of SCHED_TIMERS. Exits 64 for a word that names no timer of this
@@ -667,7 +695,7 @@ _timers_set() {
     (( $# )) || die "$EX_USAGE" "timers $verb <set>: $sets, or one or more of $names (or the unit names)"
     for w in "$@"; do
         case "$w" in
-            default) while IFS= read -r u; do want[$u]=1; done < <(_timers_default_units) ;;
+            default) while IFS= read -r u; do want[$u]=1; done < <(_timers_default_units "$role") ;;
             all)
                 [[ "$verb" == disable ]] || die "$EX_USAGE" "timers enable all: there is no such set: pbo-test-restore.timer boots a copy of a guest, so it is enabled only by its name (timers enable default, or name the timers)"
                 while IFS='|' read -r u _; do want[$u]=1; done < <(_sched_rows "$role") ;;

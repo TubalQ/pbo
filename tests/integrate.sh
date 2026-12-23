@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export PBO_TESTING=1   # the test hooks count (lib/config_schema.sh CS_TEST_HOOKS)
 export PBO_NO_NOTIFY=1   # tests must never reach a real ntfy server
 # tests/integrate.sh: `pbo integrate status|prepare|register|enable|disable`
 # and doctor's integration checks (lib/integrate.sh, ADR 0006/0007). The order
@@ -30,7 +31,7 @@ pass=0; fail=0
 ok()  { printf '  \033[32mPASS\033[0m %s\n' "$1"; pass=$((pass+1)); }
 bad() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; fail=$((fail+1)); }
 skip() { printf '  SKIP %s\n' "$1"; }
-command -v restic >/dev/null 2>&1 || { echo "restic not installed, skipping integrate tests"; exit 0; }
+command -v restic >/dev/null 2>&1 || { echo "restic not installed, skipping integrate tests"; exit 77; }
 
 printf 'pbo: integrate tests\n'
 RUN="$ROOT/run/integrate"; rm -rf "$RUN"
@@ -67,7 +68,7 @@ MARK="# pbo: added by 'pbo integrate enable' (remove with 'pbo integrate disable
 # the PVE side as it is before pbo: one dir storage, a vzdump.conf with defaults
 printf 'dir: local\n\tpath /var/lib/vz\n\tcontent iso,vztmpl,backup\n' > "$RUN/storage.cfg.orig"
 printf '# vzdump default settings\n\n#tmpdir: DIR\nmode: snapshot\n' > "$RUN/vzdump.conf.orig"
-reset_pve() { cp "$RUN/storage.cfg.orig" "$RUN/storage.cfg"; cp "$RUN/vzdump.conf.orig" "$RUN/vzdump.conf"; rm -f "$RUN"/sysd/* "$RUN"/state/pve-ready.*; }
+reset_pve() { cp "$RUN/storage.cfg.orig" "$RUN/storage.cfg"; cp "$RUN/vzdump.conf.orig" "$RUN/vzdump.conf"; rm -f "$RUN"/sysd/* "$RUN"/state/pve-ready.* "$RUN/state/integrate.chained-hook"; }
 reset_pve
 
 mkcfg() { { cat <<EOF
@@ -184,6 +185,17 @@ PBO_VZDUMP_HOOK="$RUN/nohook" P integrate enable both --yes
 [[ $rc == 69 ]] && grep -q "the vzdump hook $RUN/nohook is missing or not executable" "$RUN/err" && ok "hook missing: refused (a script: line to nothing fails every vzdump)" || bad "hook missing: rc=$rc $(tail -1 "$RUN/err")"
 TEST_ALLOW=/proc/pbo-spool PVE_SPOOL_DIR=/proc/pbo-spool P integrate enable both --yes
 [[ $rc == 69 ]] && grep -q 'PVE_SPOOL_DIR /proc/pbo-spool is not on the filesystem of CACHE_DIR' "$RUN/err" && ok "spool on another filesystem: refused" || bad "spool fs: rc=$rc $(tail -1 "$RUN/err")"
+# the spool on the cache's filesystem, but through another mount (a bind
+# mount: st_dev and stat's %m are the same, yet rename(2) gives EXDEV and
+# ingest's mv would copy the archive): refused too (the mount is a test hook;
+# the spool exists for it, since a path that does not is judged by its parent)
+spool_made=0; [[ -d "$RUN/cache/spool" ]] || { mkdir "$RUN/cache/spool"; spool_made=1; }
+PBO_TEST_MOUNT_OF="$RUN/cache/spool=$RUN/bind" P integrate enable both --yes
+[[ $rc == 69 ]] && grep -q "PVE_SPOOL_DIR $RUN/cache/spool is not on the filesystem of CACHE_DIR $RUN/cache: the same filesystem through another mount" "$RUN/err" \
+    && ok "spool on another mount of the cache's filesystem (a bind mount: rename fails there): refused" || bad "spool bind mount: rc=$rc $(tail -1 "$RUN/err")"
+PBO_TEST_MOUNT_OF="$RUN/cache/spool=$RUN/bind" PJ integrate status
+[[ "$(jq -r '.spool.same_fs_as_cache' <<<"$out")" == false ]] && ok "integrate status: a spool on another mount is not same_fs_as_cache" || bad "status bind mount: $(jq -c .spool <<<"$out")"
+(( ! spool_made )) || rmdir "$RUN/cache/spool"
 cp "$RUN/config" "$RUN/config.good"; sed -i "s#^RESTIC_CACHE_REPO=.*#RESTIC_CACHE_REPO=$RUN/norepo#" "$RUN/config"
 P integrate enable both --yes
 cp "$RUN/config.good" "$RUN/config"
@@ -282,7 +294,10 @@ doctor_lacks "doctor: prune-backups keep-all=1 (object form) is no problem" "PVE
 doctor_has "doctor FAIL: job protected" fail "PVE job job-a: protected"
 doctor_has "doctor FAIL: fuse guest in a snapshot-mode job" fail "PVE job job-a: guest\\(s\\) 102 must be backed up in stop mode"
 doctor_has "doctor FAIL: spool archive older than 24 h" fail "1 archive\\(s\\) in the spool, the oldest 4[0-9]h old"
-doctor_has "doctor FAIL: an ingested snapshot without its offsite copy for more than 24 h" fail "1 ingested snapshot\\(s\\) are in the cache repo but not offsite, 1 for more than 24h"
+# this suite runs with offsite off: a copy record left from before is inert (a
+# WARN, never the FAIL it is with an offsite tier: tests/backup_paths.sh)
+doctor_has "doctor WARN: a copy record while offsite copying is off" warn "1 copy record\\(s\\) in .* but offsite copying is off: they are ignored"
+doctor_lacks "doctor: no FAIL for a copy record while offsite copying is off" "are in the cache repo but not offsite"
 doctor_has "doctor WARN: disabled pbo job" warn "PVE job job-off: disabled"
 doctor_has "doctor WARN: a stop-mode job needs more spool than is free" warn "PVE job job-ka runs in stop mode: its archives wait in the spool until job-end, about 4000000000000000000 bytes for guest\\(s\\) 103"
 doctor_has "doctor WARN: notification-mode none" warn "PVE job job-a: notification-mode none"
@@ -789,6 +804,81 @@ doctor_has "cluster: doctor names this node's unfinished prepare though another 
     warn "pbo's hook line in .* and the readiness stamp .*pve-ready.pbo-pve2, but no pbo storage for this node in .*: an unfinished 'pbo integrate prepare' or 'enable'; finish it with 'pbo integrate register'"
 doctor_lacks "cluster: ... and says nothing of the other node's storage" "storage.cfg has a pbo storage \\(pbo-pve1\\)"
 P integrate disable --yes
+NODE=pve1; members 3
+reset_pve; mkcfg
+
+# --- a vzdump.conf with its own hook: moved into the chain (VZDUMP_CHAIN_HOOK) ---------------------------
+members 1; reset_pve; mkcfg
+mkdir -p "$RUN/hooks"; chmod 0755 "$RUN" "$RUN/hooks"; SH="$RUN/hooks/site-hook"
+printf '%s\n' '#!/bin/sh' "echo \"\$1 \${3:-} STOREID=\${STOREID:-}\" >> $RUN/chain.log" 'exit 0' > "$SH"; chmod 0755 "$SH"
+printf 'script: %s\n' "$SH" >> "$RUN/vzdump.conf"; snap
+P integrate prepare both --yes </dev/null
+[[ $rc == 69 ]] && grep -q "already runs a hook script (script: $SH)" "$RUN/err" && grep -q -- '--chain-hook' "$RUN/err" \
+    && ok "chain: a foreign script without --chain-hook off a terminal: refused, the refusal names --chain-hook" || bad "chain no flag: rc=$rc $(tail -1 "$RUN/err")"
+unchanged "chain: ... nothing changed"
+chmod 0775 "$SH"
+P integrate prepare both --chain-hook --yes </dev/null
+[[ $rc == 69 ]] && grep -q "which pbo will not chain: .*writable by group or others" "$RUN/err" && ok "chain: --chain-hook refuses a script others can write" || bad "chain unsafe: rc=$rc $(tail -1 "$RUN/err")"
+unchanged "chain: ... nothing changed"
+chmod 0755 "$SH"
+PJ --dry-run integrate enable both --chain-hook --yes
+has "chain: the dry run plans VZDUMP_CHAIN_HOOK" '.ok and any(.steps[]; test("^config: VZDUMP_CHAIN_HOOK=.*site-hook"))'
+unchanged "chain: ... the dry run changes nothing"
+P integrate enable both --chain-hook --yes </dev/null
+[[ $rc == 0 ]] && grep -qx "VZDUMP_CHAIN_HOOK=$SH" "$RUN/config" && grep -qx "script: $HOOK" "$RUN/vzdump.conf" && ! grep -q "site-hook" "$RUN/vzdump.conf" \
+    && ok "chain: enable --chain-hook: VZDUMP_CHAIN_HOOK in the config, pbo's hook line in place of the script" || bad "chain enable: rc=$rc $(tail -2 "$RUN/err") $(cat "$RUN/vzdump.conf")"
+PJ doctor
+doctor_has "chain: doctor OK names the chained hook" ok "chained vzdump hook .*site-hook: pbo's hook runs it in every phase"
+# a PVE job to the pbo storage: the chained hook runs in every phase, pbo still ingests
+: > "$RUN/chain.log"
+n0="$(RESTIC_PASSWORD_FILE="$RUN/pass" RESTIC_CACHE_DIR="$RUN/rcache" restic --repo "$RUN/cache/repo" snapshots --json --tag vmid=8101 2>/dev/null | jq length)"
+printf 'arch: amd64\nhostname: c8101\nrootfs: local:vm-8101-disk-0,size=1G\n' > "$RUN/conf/8101.conf"
+PBO_HOOK_BIN="$BIN" MOCK_VZDUMP_HOOK_ENV="PBO_CONFIG PBO_HOOK_BIN PBO_PVE_STORAGE_CFG PBO_NO_NOTIFY MOCK_CONF_DIR MOCK_LOG TEST_RUN RESTIC_ENV_FILE NTFY_CREDS_FILE PBO_PVE_TEMPLATE_DIR PBO_PVE_PLUGIN_PATH PBO_PVE_PLUGIN_CHECK" \
+    PBO_PVE_STORAGE_CFG="$RUN/storage.cfg" MOCK_SPOOL="$RUN/cache/spool" MOCK_VZDUMP_HOOK=1 MOCK_VZDUMP_SCRIPT="$HOOK" \
+    vzdump 8101 --storage pbo --compress 0 --mode snapshot >"$RUN/v.out" 2>&1; rc=$?
+n1="$(RESTIC_PASSWORD_FILE="$RUN/pass" RESTIC_CACHE_DIR="$RUN/rcache" restic --repo "$RUN/cache/repo" snapshots --json --tag vmid=8101 2>/dev/null | jq length)"
+[[ $rc == 0 && "$(cut -d' ' -f1 "$RUN/chain.log" | paste -sd' ' -)" == "job-init job-start backup-start pre-stop pre-restart post-restart backup-end log-end job-end" ]] \
+    && grep -q '^backup-end 8101 STOREID=pbo$' "$RUN/chain.log" && [[ "$n1" == $((n0+1)) ]] \
+    && ok "chain: a job to the pbo storage runs the chained hook in every phase and is ingested" || bad "chain pbo storage: rc=$rc n0=$n0 n1=$n1 $(cat "$RUN/chain.log") $(tail -4 "$RUN/v.out")"
+rm -f "$RUN/conf/8101.conf"
+P integrate disable --yes </dev/null
+[[ $rc == 0 ]] && grep -qx "script: $SH" "$RUN/vzdump.conf" && ! grep -qxF "script: $HOOK" "$RUN/vzdump.conf" \
+    && ok "chain: disable gives vzdump.conf its own script back (PVE jobs keep running it)" || bad "chain disable: rc=$rc $(cat "$RUN/vzdump.conf") $(tail -2 "$RUN/err")"
+[[ ! -e "$RUN/state/integrate.chained-hook" ]] && ok "chain: ... and removes the record of the moved line" || bad "chain marker left: $(cat "$RUN/state/integrate.chained-hook")"
+# a hook prepare moved that has become unsafe since: not made root's hookscript again
+reset_pve; mkcfg
+printf 'script: %s\n' "$SH" >> "$RUN/vzdump.conf"
+P integrate enable both --chain-hook --yes </dev/null
+[[ $rc == 0 && "$(cat "$RUN/state/integrate.chained-hook" 2>/dev/null)" == "$SH" ]] \
+    && ok "chain: prepare records the script: line it moved" || bad "chain marker: rc=$rc $(ls "$RUN/state") $(tail -2 "$RUN/err")"
+chmod 0775 "$SH"
+P integrate disable --yes </dev/null
+[[ $rc == 0 ]] && ! grep -q '^script:' "$RUN/vzdump.conf" && grep -q "gets no script: line for the chained hook (pbo refuses the hook .*writable by group or others" "$RUN/err" \
+    && [[ ! -e "$RUN/state/integrate.chained-hook" ]] \
+    && ok "chain: disable does not write back a moved hook pbo now refuses, and says why" || bad "chain disable refused hook: rc=$rc $(cat "$RUN/vzdump.conf") $(tail -2 "$RUN/err")"
+chmod 0755 "$SH"
+# VZDUMP_CHAIN_HOOK set by hand (prepare moved nothing): disable never adds it to vzdump.conf
+reset_pve; mkcfg "VZDUMP_CHAIN_HOOK=$SH"
+P integrate enable both --yes </dev/null
+[[ $rc == 0 && ! -e "$RUN/state/integrate.chained-hook" ]] || bad "chain by hand, enable: rc=$rc $(tail -2 "$RUN/err")"
+P integrate disable --yes </dev/null
+[[ $rc == 0 ]] && cmp -s "$RUN/vzdump.conf" "$RUN/vzdump.conf.orig" && grep -q "was not moved there by 'pbo integrate prepare --chain-hook'" "$RUN/err" \
+    && ok "chain: a key set by hand: disable leaves vzdump.conf as before enable (no script: line) and warns" || bad "chain by hand, disable: rc=$rc $(diff "$RUN/vzdump.conf.orig" "$RUN/vzdump.conf") $(tail -2 "$RUN/err")"
+reset_pve; mkcfg "VZDUMP_CHAIN_HOOK=$SH"; rm -f "$RUN/vzdump.conf"
+P integrate enable both --catalog-only --yes </dev/null
+[[ $rc == 0 && ! -e "$RUN/vzdump.conf" ]] || bad "chain by hand, catalog-only enable: rc=$rc $(tail -2 "$RUN/err")"
+P integrate disable --yes </dev/null
+[[ $rc == 0 && ! -e "$RUN/vzdump.conf" ]] && ok "chain: a key set by hand and no vzdump.conf: disable creates none" || bad "chain no conf: rc=$rc $(cat "$RUN/vzdump.conf" 2>&1) $(tail -2 "$RUN/err")"
+# standalone: vzdump.conf's own hook differs from the key, so pbo's own runs drop it
+reset_pve; mkcfg "VZDUMP_CHAIN_HOOK=$SH"
+printf 'script: /usr/local/bin/other-hook\n' >> "$RUN/vzdump.conf"
+PJ doctor
+doctor_has "chain: standalone, vzdump.conf runs another hook than VZDUMP_CHAIN_HOOK: doctor warns" warn \
+    "runs the hook script /usr/local/bin/other-hook, but pbo's own backups run VZDUMP_CHAIN_HOOK=.*site-hook instead"
+reset_pve; mkcfg "VZDUMP_CHAIN_HOOK=$SH"
+printf 'script: %s\n' "$SH" >> "$RUN/vzdump.conf"
+PJ doctor
+doctor_has "chain: standalone, vzdump.conf runs the same hook: doctor OK" ok "chained vzdump hook .*site-hook: pbo's own backups run it"
 NODE=pve1; members 3
 reset_pve; mkcfg
 

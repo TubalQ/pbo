@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
+export PBO_TESTING=1   # the test hooks count (lib/config_schema.sh CS_TEST_HOOKS)
 export PBO_NO_NOTIFY=1
 # tests/menu.sh: unit tests for the interactive menu's building blocks, the
 # numbered pickers (_pick_index) and their formatters (_ago/_hsize), the jq
 # pipelines menu_restore uses to turn `list --json` into a guest list and a
 # per-guest snapshot list, and the guide of `pbo init` (ADR 0009, "Wizard";
-# lib/menu.sh holds its step bodies): its checks and parsers, its cache and
+# lib/init_steps.sh holds its step bodies): its checks and parsers, its cache and
 # integration steps against a fake pbo, and the guide end to end with scripted
 # answers on a terminal stood in for (TEST_INIT_TTY=1 in a copy of the entry
 # point that stops on any path outside run-menu/; mocks for findmnt,
@@ -29,12 +30,14 @@ ok()  { printf '  \033[32mPASS\033[0m %s\n' "$1"; pass=$((pass+1)); }
 bad() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; fail=$((fail+1)); }
 eq()  { [[ "$2" == "$3" ]] && ok "$1" || bad "$1 (got '$2', wanted '$3')"; }
 
-command -v jq >/dev/null 2>&1 || { echo "jq not installed, skipping menu tests"; exit 0; }
+command -v jq >/dev/null 2>&1 || { echo "jq not installed, skipping menu tests"; exit 77; }
 
 # Source the menu helpers. Not a tty here → colors are empty, so labels compare cleanly.
 export PBO_SELF_BIN=/bin/true
 # shellcheck source=lib/menu.sh
 source lib/menu.sh
+# shellcheck source=lib/init_steps.sh
+source lib/init_steps.sh
 
 printf 'pbo: menu tests\n'
 mkdir -p run; PICK_ERR="$PWD/run/menu-pick.err"
@@ -170,6 +173,86 @@ dtier="$(_menu_guests_tsv() { :; }; PBO_BIN="$PWD/run/menu-detail/pbo" _menu_sta
 [[ "$(grep -c 'prunes next' <<<"$dtier")" == 1 && "$(grep 'bbbb2222' <<<"$dtier")" == *"[?]"*"(prunes next)"* && "$(grep 'aaaa1111' <<<"$dtier")" == *"[d]"* && "$(grep 'aaaa1111' <<<"$dtier")" != *"prunes next"* ]] \
     && ok "detail: a snapshot no rule keeps (empty code) still says (prunes next), its code [?]; a kept one does not" || bad "detail prunes next: $dtier"
 
+# --- menu_guests: the guest selection as BACKUP_ORDER makes it ---
+# auto (the default) backs up every guest of the node, an empty list means
+# auto, a guest tagged pbo-skip is out either way. The cluster's guests and
+# the node's set are stubs, _cfg_set records what it is asked to write and
+# returns gs_rc; the answers come on stdin (choice, vmid, [yes/no], Enter, back).
+gs() {   # gs ORDER ANSWERS [WRITER_RC] → out
+    out="$(printf '%b' "$2" | gs_order="$1" gs_rc="${3:-0}" bash -c 'source lib/menu.sh
+        BACKUP_ORDER="$gs_order"
+        _menu_guest_rows() { printf "101\tweb\tlxc\tpve1\trunning\t\n102\tdb\tqemu\tpve1\trunning\tprod;pbo-skip\n103\tci\tlxc\tpve1\tstopped\t\n"; }
+        _backup_set_all() { printf "%s\n" 101 102 103; }
+        _menu_header() { :; }
+        _cfg_set() { echo "WRITE $*"; [[ "$gs_rc" == 0 ]] && BACKUP_ORDER="$2"; return "$gs_rc"; }
+        menu_guests' 2>&1)"
+}
+errs=''
+gs auto '0\n'
+[[ "$(grep -c 'yes (auto)' <<<"$out")" == 2 && "$(grep -E '^ +102 ' <<<"$out")" == *"pbo-skip"* && "$out" != *"(new)"* ]] || errs+="list auto: $out; "
+gs '' '0\n'
+[[ "$(grep -c 'yes (auto)' <<<"$out")" == 2 && "$out" != *"(new)"* ]] || errs+="list empty: $out; "
+gs 101 '0\n'
+[[ "$(grep -E '^ +101 ' <<<"$out")" == *"✓ yes"* && "$(grep -E '^ +103 ' <<<"$out")" == *"(new)"* && "$out" != *"(auto)"* ]] || errs+="list explicit: $out; "
+gs auto 'a\n101\n\n0\n'
+[[ "$out" == *"already protected: BACKUP_ORDER=auto"* && "$out" != *WRITE* && "$out" != *"protected: 101"* ]] || errs+="auto add: $out; "
+gs auto 'd\n103\ny\n\n0\n'
+grep -qx 'WRITE BACKUP_ORDER 101,102' <<<"$out" && [[ "$out" == *"removed from backup: 103"* ]] || errs+="auto remove yes: $out; "
+gs auto 'd\n103\nn\n\n0\n'
+[[ "$out" != *WRITE* && "$out" != *"removed from backup"* && "$out" == *"Nothing changed"* ]] || errs+="auto remove no: $out; "
+gs 101 'd\n101\n\n0\n'
+[[ "$out" != *WRITE* && "$out" == *"the last guest in BACKUP_ORDER"* && "$out" != *"removed from backup"* ]] || errs+="last: $out; "
+gs 101,103 'd\n103\n\n0\n'
+grep -qx 'WRITE BACKUP_ORDER 101' <<<"$out" && [[ "$out" == *"removed from backup: 103"* ]] || errs+="remove: $out; "
+gs 101 'd\n103\n\n0\n'
+[[ "$out" != *WRITE* && "$out" == *"not in BACKUP_ORDER"* ]] || errs+="remove unlisted: $out; "
+gs 101 'a\n103\n\n0\n'
+grep -qx 'WRITE BACKUP_ORDER 101,103' <<<"$out" && [[ "$out" == *"protected: 103"* ]] || errs+="add: $out; "
+gs 101 'a\n103\n\n0\n' 75
+grep -qx 'WRITE BACKUP_ORDER 101,103' <<<"$out" && [[ "$out" != *"protected: 103"* && "$out" == *"not changed: BACKUP_ORDER could not be written"* ]] || errs+="add fails: $out; "
+gs 101 'a\n102\n\n0\n'
+[[ "$out" != *WRITE* && "$out" == *"tagged pbo-skip"* ]] || errs+="add skipped: $out; "
+[[ -z "$errs" ]] && ok "menu guests: auto (or empty) shows every guest as backed up and adds nothing; leaving one out of auto asks before it writes the list of the others; the last listed guest is never removed (empty means auto); a pbo-skip guest is not added; nothing is reported done that the writer did not write" \
+    || bad "menu guests: $errs"
+
+# --- menu_restore: the tier it lists, and the cache when offsite is down ---
+# A fake pbo: `list` fails (69) for the offsite tier when menu_offsite_down=1
+# and lists one snapshot for either tier otherwise; every call is logged with
+# the PBO_REPO it saw. pvesh and the tier helpers of lib/restic.sh are
+# stand-ins, so nothing reads the host.
+mr="$PWD/run/menu-restore"; rm -rf "$mr"; mkdir -p "$mr"
+printf '%s\n' '#!/usr/bin/env bash' \
+    'printf "PBO_REPO=%s %s\n" "${PBO_REPO:-}" "$*" >> "$menu_calls"' \
+    'case " $* " in *" list "*)' \
+    '  [[ "${menu_offsite_down:-0}" == 1 && "${PBO_REPO:-}" != cache ]] && exit 69' \
+    '  printf "%s\n" "{\"archives\":[{\"vmid\":\"8202\",\"archive\":\"vzdump-lxc-8202-2026_01_15-05_00_00.tar\",\"size_bytes\":1000,\"modtime\":\"2026-01-15T05:00:00Z\",\"snapshot\":\"aaaa\",\"age_seconds\":60}]}" ;;' \
+    'esac' 'exit 0' > "$mr/pbo"
+chmod +x "$mr/pbo"
+# menu_rst <offsite down 0|1> <cache tier on 0|1>: guest 1, snapshot 1, the
+# default vmid and storage, yes, Enter (no terminal: read shows no prompt,
+# so the confirmation text is not in the output)
+menu_rst() {
+    : > "$mr/calls"
+    ( pvesh() { :; }; clear() { :; }
+      _tier_on() { [[ "$1" == offsite || ( "$1" == cache && "$menu_cache_on" == 1 ) ]]; }
+      _tier_repo() { printf '/srv/%s' "$1"; }
+      export menu_calls="$mr/calls" menu_offsite_down="$1"; menu_cache_on="$2"; PBO_BIN="$mr/pbo"; unset PBO_REPO
+      printf '1\n1\n\n\ny\n\n' | menu_restore 2>&1 )
+}
+out="$(menu_rst 1 1)"
+[[ "$(grep -c '^PBO_REPO=cache --json list --reasons$' "$mr/calls")" == 1 ]] \
+    && grep -qx 'PBO_REPO= restore 8202 2026_01_15-05_00_00 --to 9100 --storage  --yes --tier cache' "$mr/calls" \
+    && grep -q 'The offsite tier could not be read (exit 69); listing the cache tier instead' <<<"$out" \
+    && ok "menu restore, offsite unreadable: lists the cache tier, says so, restores with --tier cache" \
+    || bad "menu restore cache fallback: $(cat "$mr/calls") $out"
+out="$(menu_rst 0 1)"
+[[ "$(grep -c 'list' "$mr/calls")" == 1 ]] && grep -qx 'PBO_REPO= restore 8202 2026_01_15-05_00_00 --to 9100 --storage  --yes' "$mr/calls" \
+    && ok "menu restore, offsite readable: one listing, the restore without --tier" || bad "menu restore offsite: $(cat "$mr/calls") $out"
+out="$(menu_rst 1 0)"
+[[ "$(grep -c 'list' "$mr/calls")" == 1 ]] && ! grep -q ' restore ' "$mr/calls" && grep -q 'The offsite tier could not be read (exit 69)\.' <<<"$out" \
+    && ok "menu restore, offsite unreadable and no cache tier: says the offsite tier could not be read, restores nothing" \
+    || bad "menu restore no cache: $(cat "$mr/calls") $out"
+
 # --- detailed view: reasons -> policy letter code (d/w/m/y/L) ---
 polcode() {
     jq -r '(.reasons//[]) as $r
@@ -187,10 +270,10 @@ eq "polcode: empty reasons"        "$(polcode '{"reasons":[]}')" ""
 # --- _pbo_sftp_command: assembles restic's sftp.command, pins host key when asked ---
 eq "sftp cmd: accept-new when no known_hosts" \
    "$(_pbo_sftp_command user host.example 23 /root/.ssh/id_ed25519)" \
-   "ssh user@host.example -p 23 -i /root/.ssh/id_ed25519 -o StrictHostKeyChecking=accept-new -s sftp"
+   "ssh user@host.example -p 23 -i /root/.ssh/id_ed25519 -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 -o ServerAliveCountMax=4 -o BatchMode=yes -s sftp"
 eq "sftp cmd: pinned when known_hosts given" \
    "$(_pbo_sftp_command user host.example 23 /root/.ssh/id_ed25519 /etc/pbo/known_hosts)" \
-   "ssh user@host.example -p 23 -i /root/.ssh/id_ed25519 -o UserKnownHostsFile=/etc/pbo/known_hosts -o StrictHostKeyChecking=yes -s sftp"
+   "ssh user@host.example -p 23 -i /root/.ssh/id_ed25519 -o UserKnownHostsFile=/etc/pbo/known_hosts -o StrictHostKeyChecking=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=4 -o BatchMode=yes -s sftp"
 
 # --- menu_help renders and covers the key actions ---
 help="$(printf '\n' | menu_help 2>&1)"
@@ -211,8 +294,8 @@ printf '#!/usr/bin/env bash\necho "$*" >> "%s/calls"\ncase " $* " in *" --dry-ru
 I() { : > "$W/calls"; printf '%b' "$3" | SELF_DIR="${ISELF:-$PWD}" FAKE_FAIL="${IFAIL:-0}" PBO_SELF_BIN="$W/fakepbo" PBO_INTEGRATION="$1" PBO_PVE_PLUGIN_PATH="$2" \
         PBO_PVE_CFS_DIR="$W/pve" PVE_STORAGE_ID=pbo PVE_STORAGE_CFG="$W/storage.cfg" STATE_DIR="$W/state" VZDUMP_CONF="$W/vzdump.conf" \
         PVE_SPOOL_DIR="$W/spool" PVE_STAGING_DIR="$W/staging" PBO_CATALOG="$W/state/index.json" IRERUN="${IRERUN:-0}" bash -c '
-        source lib/cluster.sh; source lib/ownership.sh; source lib/integrate.sh; source lib/menu.sh; SETUP_RERUN="$IRERUN"
-        _setup_integration_step; echo "rc=$? mode=$PBO_INTEGRATION"' 2>&1; }
+        source lib/cluster.sh; source lib/ownership.sh; source lib/integrate.sh; source lib/menu.sh; source lib/init_steps.sh
+        _setup_integration_step "$IRERUN"; echo "rc=$? mode=$PBO_INTEGRATION"' 2>&1; }
 out="$(I standalone "$W/none.pm" '2\n')"
 [[ "$out" == *"plugin is not installed"* && "$out" == *"$PWD/install.sh --integration both"* && "$out" != *"apt install"* \
    && "$out" == *"rc=0 mode=standalone" && ! -s "$W/calls" ]] && ok "guide integration: no plugin (a checkout): no question, this tree's install.sh named, standalone stays" || bad "guide no plugin: $out"
@@ -264,7 +347,7 @@ out="$(IRERUN=1 I both "$W/plugin.pm" '\n\n\n')"
 [[ "$(cat "$W/calls")" == '--dry-run integrate prepare both' && "$out" == *"both (current)"* && "$out" == *"Not prepared: still both."* ]] \
     && ok "guide integration: a rerun keeps the current mode, and a node not prepared yet is prepared only on a yes (no by default)" || bad "guide current default: $(cat "$W/calls") $out"
 
-# --- the setup wizard's building blocks (lib/menu.sh, sourced above) ------------------------
+# --- the setup wizard's building blocks (lib/init_steps.sh, sourced above) ------------------------
 # shellcheck source=lib/config_schema.sh
 source lib/config_schema.sh; _cs_load
 fx="$PWD/run/menu-fx"; rm -rf "$fx"; mkdir -p "$fx/bin"
@@ -291,9 +374,9 @@ _setup_sftp_parse "sftp:pbo@[2001:db8::5:pbo" ""
 eq "sftp parse: a bracket that does not close: no host or path is guessed" "$_SP_HOST|$_SP_PATH" "|"
 _setup_sftp_parse "sftp:pbo@backup.example:pbo" "ssh pbo@backup.example -p 2222 -i /k/id -o ProxyJump=bastion.example -oServerAliveInterval=30 -C -J jump.example -o UserKnownHostsFile=/k/kh -o StrictHostKeyChecking=yes -s sftp"
 eq "sftp parse: the options the wizard does not ask about are kept as words (_SP_EXTRA)" "$_SP_HOST|$_SP_PORT|$_SP_KH|${_SP_EXTRA[*]}" \
-   "backup.example|2222|/k/kh|-o ProxyJump=bastion.example -o ServerAliveInterval=30 -C -J jump.example"
+   "backup.example|2222|/k/kh|-o ProxyJump=bastion.example -C -J jump.example"
 eq "sftp cmd: kept options go in before the remote command" "$(_pbo_sftp_command pbo backup.example 2222 /k/id /k/kh "${_SP_EXTRA[@]}")" \
-   "ssh pbo@backup.example -p 2222 -i /k/id -o UserKnownHostsFile=/k/kh -o StrictHostKeyChecking=yes -o ProxyJump=bastion.example -o ServerAliveInterval=30 -C -J jump.example -s sftp"
+   "ssh pbo@backup.example -p 2222 -i /k/id -o UserKnownHostsFile=/k/kh -o StrictHostKeyChecking=yes -o ProxyJump=bastion.example -C -J jump.example -o ServerAliveInterval=30 -o ServerAliveCountMax=4 -o BatchMode=yes -s sftp"
 _setup_sftp_parse "sftp:box:pbo" "ssh -F /k/ssh_config box -s sftp"
 eq "sftp parse: -F with a host alias: the alias is the host, -F is kept" "$_SP_HOST|$_SP_PORT|$_SP_USER|${_SP_EXTRA[*]}" "box|||-F /k/ssh_config"
 _setup_sftp_parse "sftp:pbo@backup.example:pbo" "$(_pbo_sftp_command pbo backup.example 2222 /k/id_ed25519 /k/known_hosts)"
@@ -390,23 +473,23 @@ _setup_root_small 20000000000 16000000000 && ok "cache: a 20 GB root filesystem 
     && ok "cache: no root warning at 1.5 x and above, without a guest, or without the sizes" || bad "root small: quiet cases"
 
 # _setup_ask_key: a number or an enum value is asked again until the schema takes it
-out="$(printf '%s\n' abc 0 -3 4 | { _setup_ask_key KEEP_LOCAL "keep" 2; echo "rc=$? v=$_SV"; })"
+out="$(printf '%s\n' abc 0 -3 4 | { _setup_ask_key v KEEP_LOCAL "keep" 2; echo "rc=$? v=$v"; })"
 [[ "$(grep -c 'try again' <<<"$out")" == 3 && "$out" == *"rc=0 v=4"* && "$out" == *"KEEP_LOCAL='abc' is not a whole number"* && "$out" == *"KEEP_LOCAL=0 is below the minimum 1"* ]] \
     && ok "wizard: an invalid number is asked again (three refusals, then 4)" || bad "ask_key int: $out"
-out="$(printf '%s\n' fast batch | { _setup_ask_key BACKUP_MODE "mode" stream; echo "rc=$? v=$_SV"; })"
+out="$(printf '%s\n' fast batch | { _setup_ask_key v BACKUP_MODE "mode" stream; echo "rc=$? v=$v"; })"
 [[ "$out" == *"BACKUP_MODE='fast' is not stream|batch"* && "$out" == *"rc=0 v=batch"* ]] && ok "wizard: an enum value outside the schema is asked again" || bad "ask_key enum: $out"
-out="$(printf '\n' | { _setup_ask_key KEEP_LOCAL "keep" 5; echo "rc=$? v=$_SV"; })"
+out="$(printf '\n' | { _setup_ask_key v KEEP_LOCAL "keep" 5; echo "rc=$? v=$v"; })"
 [[ "$out" == *"rc=0 v=5"* ]] && ok "wizard: Enter keeps the default" || bad "ask_key default: $out"
-out="$(printf '' | { _setup_ask_key KEEP_LOCAL "keep" 5; echo "rc=$? v=$_SV"; })"; rc=$?
+out="$(printf '' | { _setup_ask_key v KEEP_LOCAL "keep" 5; echo "rc=$? v=${v-}"; })"; rc=$?
 [[ $rc == 64 && "$out" == *'The input ended at the question "keep"'* && "$out" != *"v=5"* ]] \
     && ok "wizard: the end of the input is no Enter: the default is not taken, the wizard stops (64)" || bad "ask_key eof default: rc=$rc $out"
-out="$(printf 'abc\n' | { _setup_ask_key KEEP_LOCAL "keep" xyz; echo "rc=$?"; })"; rc=$?
+out="$(printf 'abc\n' | { _setup_ask_key v KEEP_LOCAL "keep" xyz; echo "rc=$?"; })"; rc=$?
 [[ $rc == 64 && "$out" == *"try again"* && "$out" == *"The input ended"* && "$out" != *"rc="* ]] \
     && ok "wizard: the end of the input on an invalid answer stops the wizard (no endless loop)" || bad "ask_key eof: rc=$rc $out"
-out="$(printf '7' | { _setup_ask_key KEEP_LOCAL "keep" 5; echo "rc=$? v=$_SV"; _setup_yn INIT_X "next" y; echo "WENT-ON"; })"; rc=$?
+out="$(printf '7' | { _setup_ask_key v KEEP_LOCAL "keep" 5; echo "rc=$? v=${v-}"; _setup_yn INIT_X "next" y; echo "WENT-ON"; })"; rc=$?
 [[ "$out" == *"rc=0 v=7"* && "$out" == *'The input ended at the question "next (y/n)"'* && "$out" != *WENT-ON* ]] \
     && ok "wizard: a last answer without a newline is taken; the question after it stops" || bad "ask partial line: rc=$rc $out"
-for q in '_setup_yn INIT_X "q" y' '_setup_pick INIT_X "q" 1 "a|a" "b|b"' '_setup_askpw INIT_X "q"' '_setup_ask_keep INIT_X "q" cur _setup_chk_set'; do
+for q in '_setup_yn INIT_X "q" y' '_setup_pick INIT_X "q" 1 "a|a" "b|b"' '_setup_askpw INIT_X "q"' '_setup_ask_keep v INIT_X "q" cur _setup_chk_set'; do
     out="$(printf '' | { eval "$q"; echo "went on"; })"; rc=$?
     [[ $rc == 64 && "$out" == *"The input ended"* && "$out" != *"went on"* ]] || { bad "wizard eof: $q went on (rc=$rc): $out"; continue; }
 done
@@ -422,7 +505,7 @@ printf '%s\n' '#!/usr/bin/env bash' "echo \"\$*\" >> \"$fx/calls\"" \
     'exit 0' > "$fx/fakepbo"; chmod 755 "$fx/fakepbo"
 CS() {   # CS <current> <default> <answers>: _setup_cache_dir with the fake pbo; output in $out
     : > "$fx/calls"
-    out="$(printf '%b' "$3" | PBO_SELF_BIN="$fx/fakepbo" bash -c 'source lib/menu.sh; _setup_cache_dir "$1" "$2"; echo "fp=$SETUP_FIX_PARENTS"' _ "$1" "$2" 2>&1)"
+    out="$(printf '%b' "$3" | PBO_SELF_BIN="$fx/fakepbo" bash -c 'source lib/menu.sh; source lib/init_steps.sh; _setup_cache_dir "$1" "$2"; echo "fp=$SETUP_FIX_PARENTS"' _ "$1" "$2" 2>&1)"
 }
 CS "$fx/old" "$fx/old" '\n'
 [[ ! -s "$fx/calls" && "$out" == *"CACHE_DIR stays $fx/old"* ]] \
@@ -433,11 +516,11 @@ eq "cache step: another directory shows the dry run, then config set on a yes" "
 CS "$fx/old" "$fx/old" "$fx/new\nn\n"
 [[ "$(cat "$fx/calls")" == "--dry-run config set CACHE_DIR $fx/new --yes" && "$out" == *"CACHE_DIR stays $fx/old"* ]] \
     && ok "cache step: a no after the dry run changes nothing" || bad "cache no: $(cat "$fx/calls") $out"
-out="$(: > "$fx/calls"; printf '%b' "$fx/new\ny\n\n" | FAKE_PARENTS=1 PBO_SELF_BIN="$fx/fakepbo" bash -c 'source lib/menu.sh; _setup_cache_dir "$1" "$1"; echo "fp=$SETUP_FIX_PARENTS"' _ "$fx/old" 2>&1)"
+out="$(: > "$fx/calls"; printf '%b' "$fx/new\ny\n\n" | FAKE_PARENTS=1 PBO_SELF_BIN="$fx/fakepbo" bash -c 'source lib/menu.sh; source lib/init_steps.sh; _setup_cache_dir "$1" "$1"; echo "fp=$SETUP_FIX_PARENTS"' _ "$fx/old" 2>&1)"
 eq "cache step: a CT that cannot pass offers --fix-parents: the dry run again with it, then the move with it" "$(paste -sd'|' "$fx/calls")" \
    "--dry-run config set CACHE_DIR $fx/new --yes|--dry-run config set CACHE_DIR $fx/new --yes --fix-parents|config set CACHE_DIR $fx/new --yes --fix-parents|--json config list --all"
 [[ "$out" == *"fp=1"* ]] && ok "cache step: --fix-parents is remembered for doctor --fix" || bad "cache fp: $out"
-out="$(: > "$fx/calls"; printf '%b' "$fx/new\ny\nn\n" | FAKE_PARENTS=1 PBO_SELF_BIN="$fx/fakepbo" bash -c 'source lib/menu.sh; _setup_cache_dir "$1" "$1"; echo "fp=$SETUP_FIX_PARENTS"' _ "$fx/old" 2>&1)"
+out="$(: > "$fx/calls"; printf '%b' "$fx/new\ny\nn\n" | FAKE_PARENTS=1 PBO_SELF_BIN="$fx/fakepbo" bash -c 'source lib/menu.sh; source lib/init_steps.sh; _setup_cache_dir "$1" "$1"; echo "fp=$SETUP_FIX_PARENTS"' _ "$fx/old" 2>&1)"
 [[ "$(paste -sd'|' "$fx/calls")" == "--dry-run config set CACHE_DIR $fx/new --yes|--dry-run config set CACHE_DIR $fx/new --yes --fix-parents" \
    && "$out" == *"CACHE_DIR stays $fx/old"* && "$out" == *"fp=0"* ]] \
     && ok "cache step: --fix-parents agreed to for a move then declined is not handed to doctor (the kept CACHE_DIR's parents)" || bad "cache fp declined: $(cat "$fx/calls") $out"
@@ -572,7 +655,7 @@ FIRST=(1 backup.example 2222 pbo "$wr/keys/id_ed25519" "" ""
        ""
        y "" y abc 0 3 "" "" x 12 "" ""
        y nightly "*-*-* 03:30:00" "" "" ""
-       y n
+       y n y
        3
        n)
 cfgw; : > "$wr/calls"; chmod 644 "$wr/config"
@@ -590,7 +673,7 @@ noguard && ok "guide: a first setup writes nothing outside the run directory (th
     || bad "guide cache: CACHE_DIR=$(rdw CACHE_DIR) $(grep CACHE "$wr/config") $out"
 eq "guide sftp: repo sftp:<user>@<host>:<path>" "$(rdw RESTIC_OFFSITE_REPO)" "sftp:pbo@backup.example:pbo"
 eq "guide sftp: RESTIC_SFTP_COMMAND with the port, the key and the pinned host key" "$(rdw RESTIC_SFTP_COMMAND)" \
-   "ssh pbo@backup.example -p 2222 -i $wr/keys/id_ed25519 -o UserKnownHostsFile=$wr/known_hosts -o StrictHostKeyChecking=yes -s sftp"
+   "ssh pbo@backup.example -p 2222 -i $wr/keys/id_ed25519 -o UserKnownHostsFile=$wr/known_hosts -o StrictHostKeyChecking=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=4 -o BatchMode=yes -s sftp"
 grep -q '^\[backup.example\]:2222 ssh-ed25519 ' "$wr/known_hosts" && [[ "$(stat -c %a "$wr/known_hosts")" == 644 ]] \
     && ok "guide sftp: the host key is pinned in PBO_KNOWN_HOSTS" || bad "guide known_hosts: $(cat "$wr/known_hosts" 2>&1)"
 [[ "$out" != *"Does the Storage Box take automatic snapshots"* && "$out" != *"A Storage Box:"* && -z "$(rdw STORAGE_BOX_SNAPSHOTS_CONFIRMED)" ]] \
@@ -662,12 +745,12 @@ WIZ 2 "" "" "" "" "" ""
 c="$(rdw RESTIC_SFTP_COMMAND)"
 [[ "$c" == *" -o ProxyJump=bastion.example "* && "$c" == *" -o ServerAliveInterval=30 "* && "$c" == *"-o UserKnownHostsFile=$wr/known_hosts -o StrictHostKeyChecking=yes"* ]] \
     && [[ "$c" == "ssh pbo@backup.example -p 2222 "*" -s sftp" && "$(rdw RESTIC_OFFSITE_REPO)" == "sftp:pbo@backup.example:pbo" && "$out" != *"The offsite repo changes"* ]] \
-    && grep -q '^sftp .*-o ProxyJump=bastion.example' "$wr/calls" && [[ "$out" == *"also has: -o ProxyJump=bastion.example -o ServerAliveInterval=30 (kept)"* ]] && noguard \
-    && ok "guide sftp: change + Enter keeps the other ssh options of the command (ProxyJump, ServerAliveInterval), the connection test uses them" \
+    && grep -q '^sftp .*-o ProxyJump=bastion.example' "$wr/calls" && [[ "$out" == *"also has: -o ProxyJump=bastion.example (kept)"* && "$c" == *" -o ServerAliveCountMax=4 -o BatchMode=yes -s sftp" ]] && noguard \
+    && ok "guide sftp: change + Enter keeps the other ssh options of the command (ProxyJump, ServerAliveInterval), the connection test uses them, keepalive and BatchMode are added" \
     || bad "guide sftp extra: $c; $(grep '^sftp' "$wr/calls") $out"
 # an IPv6 server: the repo has it in brackets, the command's destination bare
 cfgw "RESTIC_OFFSITE_REPO=\"sftp:pbo@[2001:db8::5]:pbo\"" \
-     "RESTIC_SFTP_COMMAND=\"ssh pbo@2001:db8::5 -p 2222 -i $wr/keys/id_ed25519 -o UserKnownHostsFile=$wr/known_hosts -o StrictHostKeyChecking=yes -s sftp\""
+     "RESTIC_SFTP_COMMAND=\"ssh pbo@2001:db8::5 -p 2222 -i $wr/keys/id_ed25519 -o UserKnownHostsFile=$wr/known_hosts -o StrictHostKeyChecking=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=4 -o BatchMode=yes -s sftp\""
 cp "$wr/config" "$wr/config.v6"; : > "$wr/calls"
 WIZ 2 "" "" "" "" "" ""
 cmp -s "$wr/config" "$wr/config.v6" && [[ "$out" == *"Configured: SFTP 2001:db8::5, user pbo, port 2222, key $wr/keys/id_ed25519, path pbo"* ]] \
@@ -676,7 +759,7 @@ cmp -s "$wr/config" "$wr/config.v6" && [[ "$out" == *"Configured: SFTP 2001:db8:
     && ok "guide sftp: an IPv6 repo is read, kept on change + Enter, pinned and tested ([v6]:port)" || bad "guide sftp v6: $(diff "$wr/config.v6" "$wr/config"); $(grep '^sftp' "$wr/calls") $out"
 WIZ 2 "" "[2001:db8::9]" 2222 pbo "" "" y
 eq "guide sftp: a new IPv6 server (given in brackets) is written as sftp:<user>@[<v6>]:<path>" "$(rdw RESTIC_OFFSITE_REPO)|$(rdw RESTIC_SFTP_COMMAND)" \
-   "sftp:pbo@[2001:db8::9]:pbo|ssh pbo@2001:db8::9 -p 2222 -i $wr/keys/id_ed25519 -o UserKnownHostsFile=$wr/known_hosts -o StrictHostKeyChecking=yes -s sftp"
+   "sftp:pbo@[2001:db8::9]:pbo|ssh pbo@2001:db8::9 -p 2222 -i $wr/keys/id_ed25519 -o UserKnownHostsFile=$wr/known_hosts -o StrictHostKeyChecking=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=4 -o BatchMode=yes -s sftp"
 # a cache move re-reads the values from pbo's JSON, which masks a login: the
 # sftp user must come back as it is, not as ***
 mkdir -p "$wr/home/.ssh"; cp "$wr/keys/id_ed25519" "$wr/keys/id_ed25519.pub" "$wr/home/.ssh/"
@@ -799,7 +882,7 @@ cmp -s "$wr/config" "$wr/config.nocd" && [[ "$out" == *"CACHE_DIR stays $wr/cach
 cfgw
 WIZ 1 uXXXXX-sub1.your-storagebox.de "" "" "$wr/keys/id_ed25519" "" "" y
 [[ "$(rdw RESTIC_OFFSITE_REPO)" == "sftp:uXXXXX-sub1@uXXXXX-sub1.your-storagebox.de:pbo" && "$(rdw STORAGE_BOX_SNAPSHOTS_CONFIRMED)" == true ]] \
-    && [[ "$(rdw RESTIC_SFTP_COMMAND)" == "ssh uXXXXX-sub1@uXXXXX-sub1.your-storagebox.de -p 23 -i $wr/keys/id_ed25519 -o UserKnownHostsFile=$wr/known_hosts -o StrictHostKeyChecking=yes -s sftp" ]] \
+    && [[ "$(rdw RESTIC_SFTP_COMMAND)" == "ssh uXXXXX-sub1@uXXXXX-sub1.your-storagebox.de -p 23 -i $wr/keys/id_ed25519 -o UserKnownHostsFile=$wr/known_hosts -o StrictHostKeyChecking=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=4 -o BatchMode=yes -s sftp" ]] \
     && [[ "$out" == *"A Storage Box:"* && "$out" == *"ssh-copy-id -s -p 23"* ]] && noguard \
     && ok "guide sftp: a Storage Box gets port 23, the account as the user, its hints and the snapshot question" || bad "guide storagebox: $(grep -E 'OFFSITE|SFTP|STORAGE' "$wr/config") $out"
 # port 22, a key ssh tries by itself, a host key ssh recorded, no pinning: no
@@ -815,7 +898,7 @@ WIZ 2 "" "" 22 "" "$wr/home/.ssh/id_ed25519" "" n
 : > "$wr/home/.ssh/known_hosts"
 cfgw "RESTIC_OFFSITE_REPO=sftp:old@h.example:pbo"
 WIZ 2 "" "" "" "" "" "" n
-[[ "$(rdw RESTIC_SFTP_COMMAND)" == "ssh old@h.example -p 22 -i $wr/home/.ssh/id_ed25519 -o StrictHostKeyChecking=accept-new -s sftp" ]] \
+[[ "$(rdw RESTIC_SFTP_COMMAND)" == "ssh old@h.example -p 22 -i $wr/home/.ssh/id_ed25519 -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 -o ServerAliveCountMax=4 -o BatchMode=yes -s sftp" ]] \
     && [[ "$out" == *"trusted on first use (accept-new)"* ]] && noguard \
     && ok "guide sftp: not pinned, a host key ssh never recorded: RESTIC_SFTP_COMMAND with StrictHostKeyChecking=accept-new" || bad "guide sftp accept-new: $(grep SFTP "$wr/config") $out"
 # a login that fails stops init (69) before the repo or its command is written
@@ -889,8 +972,9 @@ eofat 29 timers && [[ -z "$(rdw SCHEDULE_BACKUP)" ]] || errs+="29: rc=$rc $(tail
 eofat 30 timers && [[ "$(rdw SCHEDULE_BACKUP)" == "*-*-* 03:30:00" ]] && ! grep -q 'systemctl enable' "$wr/calls" || errs+="30: rc=$rc $(tail -3 <<<"$out"); "
 eofat 31 timers && grep -qx 'systemctl enable --now pbo.timer' "$wr/calls" && ! grep -q 'enable --now pbo-test-restore.timer' "$wr/calls" \
     && [[ "$out" != *"Health check"* ]] || errs+="31: rc=$rc $(tail -3 <<<"$out"); "
-eofat 32 export && [[ "$out" != *"Health check"* ]] || errs+="32: rc=$rc $(tail -3 <<<"$out"); "
-eofat 33 first-backup && ! grep -q 'start --no-block pbo.service' "$wr/calls" && [[ ! -e "$wr/state/init_completed_at" ]] || errs+="33: rc=$rc $(tail -3 <<<"$out"); "
+eofat 32 timers && ! grep -q 'enable --now pbo-host-backup.timer' "$wr/calls" && [[ "$out" != *"Health check"* ]] || errs+="32: rc=$rc $(tail -3 <<<"$out"); "
+eofat 33 export && grep -qx 'systemctl enable --now pbo-host-backup.timer' "$wr/calls" && [[ "$out" != *"Health check"* ]] || errs+="33: rc=$rc $(tail -3 <<<"$out"); "
+eofat 34 first-backup && ! grep -q 'start --no-block pbo.service' "$wr/calls" && [[ ! -e "$wr/state/init_completed_at" ]] || errs+="34: rc=$rc $(tail -3 <<<"$out"); "
 [[ -z "$errs" ]] && ok "guide: short input in each step (target, DR key, cache, guests, advanced, timers, export, first backup) exits 64, names the step, writes nothing after it, never 'Setup complete'" \
     || bad "guide short input: $errs"
 fresh; WIZE "${FIRST[@]}"
@@ -952,7 +1036,7 @@ printf 'wrong-key\n' > "$wr/k-wrong"; printf '# exported\nRESTIC_OFFSITE_REPO=%s
 # an edited export whose last line, the key, has no newline: the key alone
 printf '# exported\nRESTIC_OFFSITE_REPO=%s\nRESTIC_PASSWORD=right-key' "$KREPO" > "$wr/k-export-nonl"
 printf 'plain-key\n' > "$wr/k-plain"
-kf="$(bash -c 'source lib/menu.sh; _setup_key_from_file "$1"; printf "|"; _setup_key_from_file "$2"; printf "|"; _setup_key_from_file "$3"' _ \
+kf="$(bash -c 'source lib/menu.sh; source lib/init_steps.sh; _setup_key_from_file "$1"; printf "|"; _setup_key_from_file "$2"; printf "|"; _setup_key_from_file "$3"' _ \
       "$wr/k-export-nonl" "$wr/k-export" "$wr/k-plain" 2>&1)"
 [[ "$kf" == 'right-key|right-key|plain-key' ]] && ok "guide DR key file: the RESTIC_PASSWORD= line of an export (with or without a final newline), else the whole file" \
     || bad "key from file: $kf"
@@ -1060,7 +1144,7 @@ _, st = os.waitpid(pid, 0)
 sys.stdout.write(out.decode("utf-8", "replace"))
 sys.exit(os.WEXITSTATUS(st) if os.WIFEXITED(st) else 128 + os.WTERMSIG(st))
 EOF
-    printf '%s\n' 'source "$1/lib/menu.sh"' '_setup_askpw INIT_X "q"' 'printf "len=%s\n" "${#_A}"' > "$wr/askpw.sh"
+    printf '%s\n' 'source "$1/lib/menu.sh"' 'source "$1/lib/init_steps.sh"' '_setup_askpw INIT_X "q"' 'printf "len=%s\n" "${#_A}"' > "$wr/askpw.sh"
     out="$(PTY_WAIT='q: ' PTY_SEND=$'Echo-Secret-42\n' timeout 90 python3 -I "$wr/pty-helper.py" "$(command -v bash)" "$wr/askpw.sh" "$PWD" 2>&1)"; rc=$?
     [[ $rc == 0 && "$out" == *"len=14"* && "$out" != *Echo-Secret-42* ]] \
         && ok "a secret question on a real terminal: what is typed is read (14 characters) and never echoed" || bad "askpw pty: rc=$rc $out"

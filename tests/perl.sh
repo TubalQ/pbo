@@ -19,7 +19,7 @@ pass=0; fail=0
 ok()  { printf '  \033[32mPASS\033[0m %s\n' "$1"; pass=$((pass+1)); }
 bad() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; fail=$((fail+1)); }
 if ! command -v perl >/dev/null 2>&1 || ! command -v prove >/dev/null 2>&1; then
-    echo "perl or prove not installed, skipping the plugin tests (SKIP)"; exit 0
+    echo "perl or prove not installed, skipping the plugin tests (SKIP)"; exit 77
 fi
 
 printf 'pbo: PVE storage plugin tests\n'
