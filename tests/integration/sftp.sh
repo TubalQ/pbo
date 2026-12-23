@@ -145,7 +145,7 @@ PBO_CONFIG="$I/config" "$BIN" init --set INIT_TARGET_TYPE=sftp --set "INIT_SFTP_
     --set "CACHE_DIR=$I/w/cache" --set BACKUP_ORDER=8001 --set INIT_TIMERS=n --set INIT_EXPORT=done --set INIT_FIRST_BACKUP=n \
     --yes </dev/null > "$RUN/i.out" 2>&1; rc=$?
 rd() { env -i bash -c 'source "$1" >/dev/null 2>&1; printf %s "${!2-}"' _ "$I/config" "$1"; }
-want="ssh $U@$H -p $P -i $KEY -o UserKnownHostsFile=$I/w/known_hosts -o StrictHostKeyChecking=yes -s sftp"
+want="ssh $U@$H -p $P -i $KEY -o UserKnownHostsFile=$I/w/known_hosts -o StrictHostKeyChecking=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=4 -o BatchMode=yes -s sftp"
 # the pin (hashed, as ssh-keyscan -H writes it): the server's key, and only keys
 pinned="$(ssh-keygen -F "[$H]:$P" -f "$I/w/known_hosts" 2>/dev/null | grep -v '^#' | cut -d' ' -f2,3)"
 [[ "$(rd RESTIC_OFFSITE_REPO)" == "sftp:$U@$H:pbo/init" && "$(rd RESTIC_SFTP_COMMAND)" == "$want" ]] \

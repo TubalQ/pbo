@@ -120,6 +120,15 @@ if [[ "$(id -u)" == 0 ]]; then
     [[ $rc == 0 && $rc2 == 78 && -z "$(ls -A "$RUN/jlog")" ]] \
         && ok "janitor as root: no audit.jsonl, pbo.log or audit.log in the janitor user's LOG_DIR (config check, a die before the re-exec, the re-exec)" \
         || bad "root wrote into the janitor LOG_DIR: rc=$rc rc2=$rc2 $(ls -la "$RUN/jlog")"
+    # ... and no directory either: STATE_DIR, its jobs and LOCK_DIR made as root
+    # before the re-exec would be root's, and the janitor user could then not
+    # open its own locks (the prune after it: "cannot open schedule lock file")
+    mkdir -p "$RUN/jhome"; chown nobody "$RUN/jhome"
+    sed -e "s#^STATE_DIR=.*#STATE_DIR=$RUN/jhome/state#" -e "s#^LOCK_DIR=.*#LOCK_DIR=$RUN/jhome/state/lock#" "$RUN/jlog.cfg" > "$RUN/jhome.cfg"; chmod 600 "$RUN/jhome.cfg"
+    PBO_JANITOR_ALLOW_ROOT=0 PBO_RUNUSER_BIN="$RUN/bin/fake-runuser" PBO_CONFIG="$RUN/jhome.cfg" JANITOR_USER=nobody $BIN --json prune >/dev/null 2>&1
+    grep -q -- "-u nobody -- .*/pbo --json prune" "$RUN/runuser.argv" 2>/dev/null && [[ -z "$(ls -A "$RUN/jhome")" ]] \
+        && ok "janitor as root: no STATE_DIR, jobs or LOCK_DIR made before the re-exec (the janitor user makes its own)" \
+        || bad "root made janitor directories: $(find "$RUN/jhome" -mindepth 1 -printf '%p %u\n')"
     out="$(PBO_JANITOR_ALLOW_ROOT=0 PBO_RUNUSER_BIN="$RUN/bin/fake-runuser" PBO_CONFIG="$RUN/jlog.cfg" JANITOR_USER=pbo-no-such-user $BIN config check 2>&1)"; rc=$?
     [[ $rc == 78 && "$out" == *"JANITOR_USER 'pbo-no-such-user' does not exist: every other janitor command stops on it"* && "$out" == *"pbo stops on this config"* ]] \
         && ok "janitor as root: config check names a JANITOR_USER that does not exist (78)" || bad "check missing janitor user: rc=$rc $out"

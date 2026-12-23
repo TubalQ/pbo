@@ -370,6 +370,14 @@ _config_check() {
 # only by a command that writes below it (_cache_dir_ensure), never by one that
 # merely started before anyone chose.
 ensure_dirs() {
+    # A janitor started as root makes no directory: STATE_DIR, the jobs and
+    # LOCK_DIR belong to the janitor user, and root re-execs as that user
+    # (_role_check), which makes them. Made here they would be root's and lock
+    # the janitor user out of its own locks; a command that stays root (config
+    # check|set, timers apply) needs none of them.
+    if [[ "$EUID" == 0 && "${PBO_ROLE:-host}" == janitor && "${PBO_JANITOR_ALLOW_ROOT:-0}" != 1 ]]; then
+        return 0
+    fi
     if ! [[ -d "$STATE_DIR" && -d "$JOBS_DIR" ]]; then
         mkdir -p "$STATE_DIR" "$JOBS_DIR" 2>/dev/null || true
     fi
