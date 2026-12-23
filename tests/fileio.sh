@@ -55,6 +55,11 @@ out="$(printf 'x\n' | aw "$run/isdir" 0600)"
 out="$(printf 'x\n' | aw "$run/missing/f" 0600)"
 [[ "$out" == "rc=1 err=$run/missing does not exist" && ! -e "$run/missing" ]] \
     && ok "_atomic_write: a missing directory is an error without --mkdir" || bad "no mkdir: $out"
+# a refusal before the content is read still reads it: a writer that is slower
+# than the refusal (a pipe, < <(printf ...)) gets no broken pipe (exit 141)
+out="$({ sleep 0.3; printf 'x\n'; } | bash -c 'set -u; source lib/common.sh; _atomic_write "$1" 0644; printf "rc=%s " "$?"' _ "$run/nodir/f" 2>&1; printf 'writer=%s' "${PIPESTATUS[0]}")"
+[[ "$out" == "rc=1 writer=0" ]] \
+    && ok "_atomic_write: a refusal still reads its input, so the writer gets no broken pipe" || bad "refusal drain: $out"
 out="$(printf 'x\n' | aw --mkdir 0750 "$run/made/sub/f" 0600)"
 [[ "$out" == "rc=0 err=" && "$(stat -c %a "$run/made/sub")" == 750 && "$(cat "$run/made/sub/f")" == x ]] \
     && ok "_atomic_write --mkdir: the directory is made with the mode asked for" || bad "mkdir: $out $(stat -c %a "$run/made/sub" 2>&1)"

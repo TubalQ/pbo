@@ -27,7 +27,11 @@ for u in systemd/*.service systemd/*.timer; do
 done
 n="$(find "$RUN/u" -name 'pbo*' | wc -l)"
 if command -v systemd-analyze >/dev/null 2>&1; then
+    # lines about the system's own units (a dependency it loads, such as a
+    # CI image's xfs_scrub_all.service with a directive this systemd dropped)
+    # are not pbo's to fix
     out="$(cd "$RUN/u" && systemd-analyze verify --man=no ./*.service ./*.timer 2>&1)"; rc=$?
+    out="$(grep -vE '^/(usr/lib|lib|etc|run)/systemd/' <<<"$out")"
     [[ $rc == 0 && -z "$out" ]] && ok "systemd-analyze verify: all $n units (syntax, known directives, each timer's service)" \
         || bad "systemd-analyze verify (exit $rc): $out"
     # the check works: a unit with a typo is refused

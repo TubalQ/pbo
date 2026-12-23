@@ -139,6 +139,9 @@ EOF
         case "$line" in
             "ok "*)     ok "${line#ok }" ;;
             "not ok "*) bad "${line#not ok }" ;;
+            # PVE's Rust bindings say so when there is no /dev/log (a container
+            # without a syslog daemon): the environment, not the plugin
+            "Unable to open syslog: "*) printf '  note: %s\n' "$line" ;;
             *)          bad "unexpected output: $line" ;;
         esac
     done <<<"$out"

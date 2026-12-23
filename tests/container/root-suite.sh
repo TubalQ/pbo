@@ -26,7 +26,7 @@ apt-get update -qq
 # (setpriv, runuser, script), perl (the plugin and the docs checks), groff-base
 # (the manual pages), systemd (systemd-analyze for the units), python3,
 # openssl, git, procps, bzip2 and curl (restic's download)
-apt-get install -y -qq --no-install-recommends jq zstd acl util-linux bsdutils perl groff-base systemd python3 \
+apt-get install -y -qq --no-install-recommends jq zstd acl util-linux bsdutils bsdextrautils perl groff-base systemd python3 \
     openssl git procps bzip2 curl ca-certificates openssh-client file >/dev/null
 curl -fsSL -o /tmp/restic.bz2 "https://github.com/restic/restic/releases/download/v${RESTIC_VER}/restic_${RESTIC_VER}_linux_amd64.bz2"
 printf '%s  %s\n' "$RESTIC_SHA" /tmp/restic.bz2 | sha256sum -c --quiet

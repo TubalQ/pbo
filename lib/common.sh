@@ -692,6 +692,15 @@ _same_mount() {
 # init_steps.sh) nothing is written: the plan's steps record rows instead, so
 # a write that reaches this point from a plan is refused.
 _atomic_write() {
+    _atomic_write_do "$@" && return 0
+    local rc=$?
+    # refused before the content was read (a link, no directory, a plan):
+    # read it anyway, so a writer feeding it (a pipe, < <(printf ...)) never
+    # gets a broken pipe, whose error would land in the caller's output
+    [[ -t 0 ]] || cat >/dev/null 2>&1 || true
+    return "$rc"
+}
+_atomic_write_do() {
     local keepa=0 nolink=0 mkd='' chk='' f mode d tmp st u g msg
     _AW_ERR=''
     if declare -F _init_planning >/dev/null && _init_planning; then

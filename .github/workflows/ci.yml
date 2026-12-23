@@ -146,7 +146,7 @@ jobs:
           sudo install -m 0755 /tmp/restic /usr/local/bin/restic
           restic version
       - name: Start the SFTP server
-        run: sudo bash tests/integration/sftp-server.sh setup "$RUNNER_TEMP/sftp"
+        run: sudo --preserve-env=GITHUB_ACTIONS bash tests/integration/sftp-server.sh setup "$RUNNER_TEMP/sftp"
       - name: pbo against it
         run: bash tests/integration/sftp.sh "$RUNNER_TEMP/sftp"
 
@@ -185,12 +185,12 @@ jobs:
           sudo install -m 0755 "/tmp/$rs/rest-server" /usr/local/bin/rest-server
           restic version; rest-server --version
       - name: Start rest-server --append-only
-        run: sudo bash tests/integration/rest-server.sh setup "$RUNNER_TEMP/rest"
+        run: sudo --preserve-env=GITHUB_ACTIONS bash tests/integration/rest-server.sh setup "$RUNNER_TEMP/rest"
       - name: pbo against it
         run: bash tests/integration/rest-server.sh test "$RUNNER_TEMP/rest"
       - name: Stop rest-server
         if: always()
-        run: sudo bash tests/integration/rest-server.sh stop "$RUNNER_TEMP/rest"
+        run: sudo --preserve-env=GITHUB_ACTIONS bash tests/integration/rest-server.sh stop "$RUNNER_TEMP/rest"
 
   deb:
     needs: [test]
