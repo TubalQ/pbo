@@ -10,4 +10,4 @@
 # Plain assignments (sourced by several scripts, more than once in a test).
 PVE_MIN_MANAGER=9.2.29
 PVE_MIN_STORAGE=9.1.18
-PVE_TESTED="pve-manager=9.3.1 libpve-storage-perl=9.1.26 qemu-server=9.2.24 pve-container=6.1.29"
+PVE_TESTED="pve-manager=9.3.1 libpve-storage-perl=9.1.26 qemu-server=9.2.26 pve-container=6.1.30"

@@ -74,8 +74,8 @@ our $DRIFT_STAMP = '/var/lib/pbo/plugin-version-drift';
 our %TESTED = (
     'pve-manager' => '9.3.1',
     'libpve-storage-perl' => '9.1.26',
-    'qemu-server' => '9.2.24',
-    'pve-container' => '6.1.29',
+    'qemu-server' => '9.2.26',
+    'pve-container' => '6.1.30',
 );
 
 # pbo's archive names (lib/catalog.sh CATALOG_BASENAME_RE): uncompressed vzdump

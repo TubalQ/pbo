@@ -352,6 +352,12 @@ behaviour; the entry says so when it does.
 
 ### Changed
 
+- **The storage plugin is tested with qemu-server 9.2.26 and pve-container
+  6.1.30** (Proxmox VE 9.3.1, libpve-storage-perl 9.1.26 as before): the
+  plugin's `%TESTED` and `INTEG_TESTED` say so, after
+  `tests/integration/pve-storage.sh --load-only` and `--full` on such a
+  host. doctor and the task log no longer warn about them there.
+
 - **`/etc/logrotate.d/pbo` is no longer a conffile of the `pbo` package**: a
   janitor's `pbo doctor --fix` (which the postinst runs) rewrites it, which a
   maintainer script must not do to a conffile, and dpkg then stopped every
