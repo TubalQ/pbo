@@ -25,15 +25,16 @@ STATE_DIR=/var/lib/pbo                       # jobs, lock holders, restore-test 
 # Add extra vmids here to force stop mode for them too (comma-separated).
 VZDUMP_MODE=snapshot                         # vzdump --mode for every guest not forced to stop
 VZDUMP_STOP_VMIDS=                           # these vmids are also backed up with --mode stop (comma-separated)
-#PREFLIGHT_POOL_FREE_PCT=150                 # preflight: the ZFS pool of a guest needs this much free space, in percent of what its backed-up volumes use
+#PREFLIGHT_POOL_FREE_PCT=150                 # preflight: the ZFS dataset of the storage of a guest (its storage.cfg pool, e.g. rpool/data) needs this much available space (zfs get available: a quota or reservation counts), in percent of what its backed-up volumes use
 #PREFLIGHT_CACHE_FREE_PCT=110                # preflight: CACHE_DIR needs this much free space, in percent of the estimated uncompressed dump of the guest (from ZFS; a guess from disk sizes, or a CACHE_DIR on a compressing filesystem, only warns); 0 = no check
 #VZDUMP_CHAIN_HOOK=                          # your own vzdump hook script, run by the vzdump hook of pbo in every phase of every backup on this node (the runs of pbo, PVE jobs, any storage), with the arguments and environment vzdump gives a hookscript; a path, never a command line; a regular file owned by root, not writable by group or others, in directories that are not either; empty = none
 
 # --- schedule ---
 # auto  = back up every guest ON THIS NODE (LXC + VM), auto-discovering new ones.
 # or a comma-separated vmid list for explicit order/exclusions (critical first).
-# In a cluster: put the SAME config on every node, each node backs up only its
-# own guests into the shared repo (an explicit list is filtered to local guests).
+# In a cluster: the same config on every node (the non-secret part can live once in
+# /etc/pve/pbo/config), each node backs up only its own guests into the shared
+# repo (an explicit list is filtered to local guests).
 # PRUNE_OWNER, cluster only: restrict `prune` to one node (prune needs an exclusive
 # repo lock). Empty = any node may prune (restic's lock keeps concurrent attempts safe).
 # A name that is no node of the cluster fails the prune timer (78) and doctor warns.
@@ -66,7 +67,7 @@ PRUNE_OWNER=                                 # cluster: the node that prunes; em
 # --- retention (applied by the pbo-prune.timer, or `pbo prune`) ---
 # Per guest, set Proxmox tags instead: pbo-keep-daily-N / -weekly-N / -monthly-N / -yearly-N,
 # pbo-skip (not scheduled), pbo-stop (vzdump --mode stop). See README "Per-guest policy".
-KEEP_LOCAL=2                                 # local cache repo: snapshots kept per guest
+KEEP_LOCAL=2                                 # local cache repo: snapshots kept per guest (one still waiting for its offsite copy is kept on top of these)
 #RESTIC_KEEP_LAST=2                          # local cache repo: keep-last per guest (follows KEEP_LOCAL)
 KEEP_OFFSITE_DAILY=7                         # offsite: daily snapshots kept per guest
 KEEP_OFFSITE_WEEKLY=4                        # offsite: weekly snapshots kept per guest
@@ -80,6 +81,9 @@ KEEP_OFFSITE_YEARLY=0                        # 0 = no yearly bucket
 # NOTIFY_PVE is Proxmox's own notification system (Datacenter → Notifications): auto =
 # use it when no ntfy is configured, true = in addition to ntfy, false = never. Events
 # carry the fields type=pbo and hostname=<node> for matchers. `pbo notify-test` sends a test.
+# Alerts come from timers, jobs, a PVE backup job's hook, cron and scripts: a command
+# run on a terminal (and menu, init, setup) shows its error instead of alerting, a
+# usage error (exit 64) never alerts, and run-schedule sends one alert per run.
 # HEARTBEAT_URL: a monitor outside this host that expects a check-in after every
 # nightly run, and reports when one does not come (a node that is down sends no
 # alert of its own). Per node: one check URL per node, set in the node's local
@@ -90,7 +94,7 @@ NTFY_TOPIC=                                  # on a public ntfy server the topic
 #NTFY_TOKEN=                                 # access token (sent to curl on stdin, never on its command line)
 #NTFY_CREDS_FILE=/etc/pbo/ntfy.creds         # alternative: NTFY_URL / NTFY_TOKEN / NTFY_TOPIC in that file (KEY=VALUE, nothing run); the config wins
 #NTFY_CREDS_TOPIC_KEY=NTFY_TOPIC             # the key in NTFY_CREDS_FILE that holds the topic (for a file shared with other tools)
-NOTIFY_LEVEL=fail                            # fail: failures only | warn: + warnings | all: + every successful run
+NOTIFY_LEVEL=fail                            # fail: failures only | warn: + warnings | all: + every successful run; empty = fail (all while the deprecated NTFY_ON_SUCCESS=true)
 NOTIFY_PVE=auto                              # Proxmox notifications: auto | true | false
 #HEARTBEAT_URL=                              # pinged (HTTP GET) after each run-schedule of this node that succeeded, for a monitor outside this host that reports a missed check-in (a healthchecks.io check, an Uptime Kuma push monitor); one check URL per node, set in the local config of each node; empty = none
 
@@ -168,12 +172,12 @@ DOCTOR_MAX_AGE=172800                        # 48h, `pbo doctor` flags a guest w
 #RESTIC_REST_USERNAME=                       # basic auth user (= first path segment with --private-repos)
 #RESTIC_REST_PASSWORD_FILE=                  # the HTTP password of that user, 0600
 #RESTIC_CACERT=                              # the self-signed cert of the server, pinned (restic --cacert)
-#PBO_ROLE=host                               # host | janitor (install.sh --janitor; see etc/config.janitor.example)
+#PBO_ROLE=host                               # host | janitor (install.sh --janitor; see config.janitor.example in /usr/share/doc/pbo/examples or etc/ of the source)
 
 # --- scheduled restore tests (pbo-test-restore.timer, `pbo restore-report`) ---
 # Each run restores the next guest (latest test failed first, then never tested, then
 # the oldest test) to a throwaway vmid (9000-9099, isolated), boots it, waits for it to
-# answer, destroys it, and records the result in STATE_DIR/restore-tests.jsonl +
+# answer, runs its TR_CHECK checks (if any), destroys it, and records the result in STATE_DIR/restore-tests.jsonl +
 # restore-report.{json,txt}. A test reads one tier: offsite when it is enabled, or
 # the one `pbo test-restore --tier cache|offsite` names (no fallback; the record
 # says which).
@@ -196,7 +200,7 @@ DOCTOR_MAX_AGE=172800                        # 48h, `pbo doctor` flags a guest w
 # Switch with `pbo integrate`, not by hand. A janitor is always standalone.
 #PBO_INTEGRATION=standalone                  # standalone | both | integrated
 #PVE_STORAGE_ID=pbo                          # the pbo storage in PVE: pbo on a single node, pbo-<node> in a cluster (an entry pbo made for this node keeps its id)
-#PVE_SPOOL_DIR=/var/cache/pbo/spool          # PVE jobs write here (same filesystem and mount as CACHE_DIR: ingest renames into it); the default follows CACHE_DIR
+#PVE_SPOOL_DIR=/var/cache/pbo/spool          # PVE jobs write here (same filesystem and mount as CACHE_DIR: ingest renames the archives from here into CACHE_DIR); the default follows CACHE_DIR
 #PVE_STAGING_DIR=/var/cache/pbo/staging      # archives staged for a restore from the PVE GUI; the default follows CACHE_DIR
 #PVE_STAGING_TTL=21600                       # seconds a staged archive is kept (6 h)
 #PVE_STAGING_LINK_TTL=900                    # seconds a staged symlink into the mount is kept while nothing reads through it (15 min)
@@ -213,11 +217,11 @@ DOCTOR_MAX_AGE=172800                        # 48h, `pbo doctor` flags a guest w
 #PVE_JOB_WINDOW_MIN=60                       # doctor warns about a PVE backup job to pbo that starts within this many minutes of a pbo timer
 #VZDUMP_CONF=/etc/vzdump.conf                # its storage: line is the default for jobs without one
 #PVE_STORAGE_CFG=/etc/pve/storage.cfg        # read when `pvesh get /storage` fails
-#VZDUMP_LOCK=/var/run/vzdump.lock            # the vzdump node lock: `ingest --pending` waits for no running vzdump
+#VZDUMP_LOCK=/var/run/vzdump.lock            # the vzdump node lock: while vzdump holds it, `ingest --pending` leaves the spool archives for its next run and a cache move does not start
 #PBO_PVE_PLUGIN_PATH=/usr/share/perl5/PVE/Storage/Custom/PboPlugin.pm  # where `pbo integrate` and doctor look for the plugin
 #PBO_VZDUMP_HOOK=                            # the `script:` pbo puts in vzdump.conf; empty: the vzdump-hook next to pbo
 
-# --- host backup (`pbo backup-host`, manual only, tagged type=host) ---
+# --- host backup (`pbo backup-host`, by hand or daily with pbo-host-backup.timer once enabled; tagged type=host) ---
 # Space-separated. Missing paths are skipped silently (not an error).
 # SSH keys and the DR key are excluded by default: secrets never go in the repo
 # they protect, and the host must keep its own offline copy of its keys.

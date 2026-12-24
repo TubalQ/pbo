@@ -74,7 +74,7 @@ LOCK_DIR|dir|@fn|paths|host,janitor|advanced|default /run/pbo as root (STATE_DIR
 CACHEMOVE_SPACE_FACTOR|decimal:1:|1.1|paths|host|advanced|moving CACHE_DIR to another filesystem needs this many times the cache size free there
 VZDUMP_MODE|enum:snapshot,suspend,stop|snapshot|vzdump|host||vzdump --mode for every guest not forced to stop
 VZDUMP_STOP_VMIDS|vmids-csv||vzdump|host||these vmids are also backed up with --mode stop (comma-separated)
-PREFLIGHT_POOL_FREE_PCT|int:0:|150|vzdump|host|advanced|preflight: the ZFS pool of a guest needs this much free space, in percent of what its backed-up volumes use
+PREFLIGHT_POOL_FREE_PCT|int:0:|150|vzdump|host|advanced|preflight: the ZFS dataset of the storage of a guest (its storage.cfg pool, e.g. rpool/data) needs this much available space (zfs get available: a quota or reservation counts), in percent of what its backed-up volumes use
 PREFLIGHT_CACHE_FREE_PCT|int:0:|110|vzdump|host|advanced|preflight: CACHE_DIR needs this much free space, in percent of the estimated uncompressed dump of the guest (from ZFS; a guess from disk sizes, or a CACHE_DIR on a compressing filesystem, only warns); 0 = no check
 VZDUMP_CHAIN_HOOK|path||vzdump|host|exec,local-only,advanced|your own vzdump hook script, run by the vzdump hook of pbo in every phase of every backup on this node (the runs of pbo, PVE jobs, any storage), with the arguments and environment vzdump gives a hookscript; a path, never a command line; a regular file owned by root, not writable by group or others, in directories that are not either; empty = none
 BACKUP_ORDER|vmids|auto|schedule|host||auto | a comma-separated vmid list (critical first)
@@ -98,7 +98,7 @@ SCHEDULE_HOST_BACKUP|calendar|*-*-* 04:30:00|schedule|host|advanced,on_change=ap
 SCHEDULE_HOST_BACKUP_DELAY|timespan|15m|schedule|host|advanced,on_change=apply-schedule|RandomizedDelaySec= of pbo-host-backup.timer
 SCHEDULE_JANITOR|calendar|*-*-* 12:30:00|schedule|janitor|advanced,on_change=apply-schedule|janitor: when pbo-janitor.timer runs retention, verify and the freshness check
 SCHEDULE_JANITOR_DELAY|timespan|15m|schedule|janitor|advanced,on_change=apply-schedule|RandomizedDelaySec= of pbo-janitor.timer
-KEEP_LOCAL|int:1:|2|retention|host||local cache repo: snapshots kept per guest
+KEEP_LOCAL|int:1:|2|retention|host||local cache repo: snapshots kept per guest (one still waiting for its offsite copy is kept on top of these)
 RESTIC_KEEP_LAST|int:1:|${KEEP_LOCAL}|retention|host|advanced|local cache repo: keep-last per guest (follows KEEP_LOCAL)
 KEEP_OFFSITE_DAILY|int:0:|7|retention|host,janitor||offsite: daily snapshots kept per guest
 KEEP_OFFSITE_WEEKLY|int:0:|4|retention|host,janitor||offsite: weekly snapshots kept per guest
@@ -113,7 +113,7 @@ NTFY_TOKEN|string||notifications|host,janitor|secret,advanced|access token (sent
 NTFY_CREDS_FILE|path|/etc/pbo/ntfy.creds|notifications|host,janitor|advanced|alternative: NTFY_URL / NTFY_TOKEN / NTFY_TOPIC in that file (KEY=VALUE, nothing run); the config wins
 NTFY_CREDS_TOPIC_KEY|name|NTFY_TOPIC|notifications|host,janitor|advanced|the key in NTFY_CREDS_FILE that holds the topic (for a file shared with other tools)
 NTFY_ON_SUCCESS|bool|false|notifications|host,janitor|deprecated=NOTIFY_LEVEL|true still means NOTIFY_LEVEL=all when NOTIFY_LEVEL is empty
-NOTIFY_LEVEL|enum:,fail,warn,all||notifications|host,janitor|template=fail|fail: failures only | warn: + warnings | all: + every successful run
+NOTIFY_LEVEL|enum:,fail,warn,all||notifications|host,janitor|template=fail|fail: failures only | warn: + warnings | all: + every successful run; empty = fail (all while the deprecated NTFY_ON_SUCCESS=true)
 NOTIFY_PVE|enum:auto,true,false|auto|notifications|host,janitor||Proxmox notifications: auto | true | false
 HEARTBEAT_URL|url||notifications|host|secret,local-only,advanced|pinged (HTTP GET) after each run-schedule of this node that succeeded, for a monitor outside this host that reports a missed check-in (a healthchecks.io check, an Uptime Kuma push monitor); one check URL per node, set in the local config of each node; empty = none
 METRICS_ENABLED|bool|true|metrics|host,janitor|advanced|write the Prometheus textfile
@@ -150,7 +150,7 @@ OFFSITE_APPEND_ONLY|bool|false|appendonly|host|advanced|host never forgets/prune
 RESTIC_REST_USERNAME|string||appendonly|host|advanced|basic auth user (= first path segment with --private-repos)
 RESTIC_REST_PASSWORD_FILE|path||appendonly|host|advanced|the HTTP password of that user, 0600
 RESTIC_CACERT|path||appendonly|host|advanced|the self-signed cert of the server, pinned (restic --cacert)
-PBO_ROLE|enum:host,janitor|host|appendonly|host,janitor|advanced,managed=install,template_janitor=janitor|host | janitor (install.sh --janitor; see etc/config.janitor.example)
+PBO_ROLE|enum:host,janitor|host|appendonly|host,janitor|advanced,managed=install,template_janitor=janitor|host | janitor (install.sh --janitor; see config.janitor.example in /usr/share/doc/pbo/examples or etc/ of the source)
 JANITOR_USER|string|restic|appendonly|janitor||janitor: the user rest-server runs as; root re-execs pbo as this user
 TR_PER_RUN|int:1:|1|testrestore|host|advanced|guests per scheduled run
 TR_MAX_AGE|int:1:|1814400|testrestore|host|advanced|doctor warns when the last test is older (21 days)
@@ -163,7 +163,7 @@ TR_CHECK|list||testrestore|host|advanced|checks run in the booted copy after it 
 TR_CHECK_TIMEOUT|int:1:|60|testrestore|host|advanced|seconds one try of a TR_CHECK command may run in the copy before it counts as failed (timed out)
 PBO_INTEGRATION|enum:standalone,both,integrated|standalone|integration|host|advanced,managed=integrate|standalone | both | integrated
 PVE_STORAGE_ID|string|@fn|integration|host|advanced,local-only|the pbo storage in PVE: pbo on a single node, pbo-<node> in a cluster (an entry pbo made for this node keeps its id)
-PVE_SPOOL_DIR|dir|${CACHE_DIR}/spool|integration|host|advanced,follows=CACHE_DIR,samefs=CACHE_DIR|PVE jobs write here (same filesystem and mount as CACHE_DIR: ingest renames into it)
+PVE_SPOOL_DIR|dir|${CACHE_DIR}/spool|integration|host|advanced,follows=CACHE_DIR,samefs=CACHE_DIR|PVE jobs write here (same filesystem and mount as CACHE_DIR: ingest renames the archives from here into CACHE_DIR)
 PVE_STAGING_DIR|dir|${CACHE_DIR}/staging|integration|host|advanced,follows=CACHE_DIR|archives staged for a restore from the PVE GUI
 PVE_STAGING_TTL|int:0:|21600|integration|host|advanced|seconds a staged archive is kept (6 h)
 PVE_STAGING_LINK_TTL|int:0:|900|integration|host|advanced|seconds a staged symlink into the mount is kept while nothing reads through it (15 min)
@@ -180,7 +180,7 @@ PVE_SPOOL_MAX_AGE|int:1:|86400|integration|host|advanced|doctor FAIL: spool arch
 PVE_JOB_WINDOW_MIN|int:0:|60|integration|host|advanced|doctor warns about a PVE backup job to pbo that starts within this many minutes of a pbo timer
 VZDUMP_CONF|path|/etc/vzdump.conf|integration|host|advanced|its storage: line is the default for jobs without one
 PVE_STORAGE_CFG|path|/etc/pve/storage.cfg|integration|host|advanced|read when `pvesh get /storage` fails
-VZDUMP_LOCK|path|/var/run/vzdump.lock|integration|host|advanced|the vzdump node lock: `ingest --pending` waits for no running vzdump
+VZDUMP_LOCK|path|/var/run/vzdump.lock|integration|host|advanced|the vzdump node lock: while vzdump holds it, `ingest --pending` leaves the spool archives for its next run and a cache move does not start
 PBO_PVE_PLUGIN_PATH|path|/usr/share/perl5/PVE/Storage/Custom/PboPlugin.pm|integration|host|advanced|where `pbo integrate` and doctor look for the plugin
 PBO_VZDUMP_HOOK|command||integration|host|exec,advanced|the `script:` pbo puts in vzdump.conf; empty: the vzdump-hook next to pbo
 PBO_CATALOG|path|/var/lib/pbo/catalog/index.json|integration|host|internal|fixed path the storage plugin reads; override only in tests
@@ -414,7 +414,7 @@ _cfg_section_title() {
         appendonly)    printf 'append-only offsite (restic rest-server --append-only), see ADR 0004' ;;
         testrestore)   printf 'scheduled restore tests (pbo-test-restore.timer, `pbo restore-report`)' ;;
         integration)   printf 'Proxmox integration' ;;
-        hostbackup)    printf 'host backup (`pbo backup-host`, manual only, tagged type=host)' ;;
+        hostbackup)    printf 'host backup (`pbo backup-host`, by hand or daily with pbo-host-backup.timer once enabled; tagged type=host)' ;;
         internal)      printf 'test hooks' ;;
         *)             printf '%s' "$1" ;;
     esac
@@ -430,8 +430,9 @@ EOF
         schedule) cat <<'EOF'
 auto  = back up every guest ON THIS NODE (LXC + VM), auto-discovering new ones.
 or a comma-separated vmid list for explicit order/exclusions (critical first).
-In a cluster: put the SAME config on every node, each node backs up only its
-own guests into the shared repo (an explicit list is filtered to local guests).
+In a cluster: the same config on every node (the non-secret part can live once in
+/etc/pve/pbo/config), each node backs up only its own guests into the shared
+repo (an explicit list is filtered to local guests).
 PRUNE_OWNER, cluster only: restrict `prune` to one node (prune needs an exclusive
 repo lock). Empty = any node may prune (restic's lock keeps concurrent attempts safe).
 A name that is no node of the cluster fails the prune timer (78) and doctor warns.
@@ -452,6 +453,9 @@ EOF
 NOTIFY_PVE is Proxmox's own notification system (Datacenter → Notifications): auto =
 use it when no ntfy is configured, true = in addition to ntfy, false = never. Events
 carry the fields type=pbo and hostname=<node> for matchers. `pbo notify-test` sends a test.
+Alerts come from timers, jobs, a PVE backup job's hook, cron and scripts: a command
+run on a terminal (and menu, init, setup) shows its error instead of alerting, a
+usage error (exit 64) never alerts, and run-schedule sends one alert per run.
 HEARTBEAT_URL: a monitor outside this host that expects a check-in after every
 nightly run, and reports when one does not come (a node that is down sends no
 alert of its own). Per node: one check URL per node, set in the node's local
@@ -500,7 +504,7 @@ EOF
         testrestore) cat <<'EOF'
 Each run restores the next guest (latest test failed first, then never tested, then
 the oldest test) to a throwaway vmid (9000-9099, isolated), boots it, waits for it to
-answer, destroys it, and records the result in STATE_DIR/restore-tests.jsonl +
+answer, runs its TR_CHECK checks (if any), destroys it, and records the result in STATE_DIR/restore-tests.jsonl +
 restore-report.{json,txt}. A test reads one tier: offsite when it is enabled, or
 the one `pbo test-restore --tier cache|offsite` names (no fallback; the record
 says which).

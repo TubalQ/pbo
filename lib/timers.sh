@@ -50,7 +50,7 @@
 # `integration` (`pbo integrate` enables it with the Proxmox integration).
 readonly PBO_TIMER_CATALOG='pbo.timer|backup|SCHEDULE_BACKUP||host|default|backups, nightly
 pbo-prune.timer|prune|SCHEDULE_PRUNE|SCHEDULE_PRUNE_DELAY|host|default|prune, weekly
-pbo-verify.timer|verify|SCHEDULE_VERIFY|SCHEDULE_VERIFY_DELAY|host|default|integrity, weekly, 1/12 of the data per run
+pbo-verify.timer|verify|SCHEDULE_VERIFY|SCHEDULE_VERIFY_DELAY|host|default|integrity, weekly, 1/VERIFY_ROTATE of the data per run
 pbo-test-restore.timer|test-restore|SCHEDULE_TEST_RESTORE|SCHEDULE_TEST_RESTORE_DELAY|host|name|restore test, weekly, one guest per run
 pbo-host-backup.timer|host-backup|SCHEDULE_HOST_BACKUP|SCHEDULE_HOST_BACKUP_DELAY|host|name|this host'"'"'s configuration, daily
 pbo-catalog.timer|catalog|SCHEDULE_CATALOG|SCHEDULE_CATALOG_DELAY|host|integration|the catalogue of the PVE storage, every 15 minutes

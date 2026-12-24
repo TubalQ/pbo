@@ -142,6 +142,9 @@ nothing, writes nothing of its own, never enables a timer, never touches the
 integration and always exits 0, so it cannot fail a package's configure. install.sh
 no longer asks for the integration mode: `--integration` installs the files of a
 mode, init's integration step chooses it.
+(0.7.6: on a package install it writes one file, `/etc/logrotate.d/pbo` from the
+template `/usr/share/pbo/logrotate`, and only when there is none; see ADR 0004's
+later additions.)
 
 ### 8. The integration in two steps
 
@@ -190,7 +193,8 @@ gets no stamp and sees no change.
 Backup, batch, ingest and the host backup used to run `restic init` when the
 repo did not open. A cache disk that was not mounted then got a new, empty repo
 on the mount point. Creating a repo is a setup step, like the timers: `pbo init`
-(and the cache move) create repos; everything else opens the one that is there
+creates repos (a cache move moves the existing cache repo, it creates none);
+everything else opens the one that is there
 and stops when it is missing (69). init records each repo's id
 (`STATE_DIR/repo-id/<tier>`); a host upgraded from before records it on its
 first backup, so it goes on working. A repo with another id at the same place is

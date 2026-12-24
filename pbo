@@ -87,7 +87,7 @@ source "${SELF_DIR}/lib/complete.sh"
 # shellcheck source=lib/manpage.sh
 source "${SELF_DIR}/lib/manpage.sh"
 
-readonly VERSION="0.7.5"
+readonly VERSION="0.7.6-dev"
 
 # ---------------------------------------------------------------------------
 # Global flags (before the subcommand). --json and --dry-run are global and
@@ -139,29 +139,43 @@ Commands:
                               without answers it is refused (64): answers on stdin, one per line,
                               are not read any more
   menu                        interactive prompt-CLI, guests/backup/restore/status
-  backup <vmid>               dump → restic backup → copy offsite (global lock)
+  backup [--queue] <vmid>     dump → restic backup → copy offsite (global lock); --queue: wait for
+                              a running backup. Never creates a repo (pbo init does: 69 when it
+                              does not open, 78 when another repo is there); a failed offsite copy
+                              is recorded and retried
   preflight <vmid>            run the preflight checks only (exists/space/cache/repo)
-  run-schedule [--stream|--batch]  back up this node's guests → the SAME repo
+  run-schedule [--stream|--batch]
+                              back up this node's guests → the SAME repo
                               --stream: dump→upload one at a time (low disk, default)
-                              --batch:  dump all to cache→upload (if there is room)
-  status                      running jobs, queue length, who holds the global lock
+                              --batch:  dump all to cache→upload (if there is room).
+                              It first retries waiting offsite copies (ingest --pending); starts
+                              no guest outside BACKUP_WINDOW_START-END (they are reported
+                              deferred, exit 0); sends one alert per run; pings HEARTBEAT_URL
+                              when it succeeds
+  status                      who holds the global lock and the newest per-run logs (--json: also
+                              the schedule lock and the active background jobs)
   metrics [--no-write]        Prometheus metrics (also written to METRICS_FILE)
   notify-test                 send a test alert through ntfy and/or Proxmox notifications
   doctor [--fix [--fix-parents]] [--perms-only] | doctor --report
                               health check (repo, timer and its schedule, permissions, restic version,
                               notification templates, per-guest age); --fix applies the permission
-                              table (modes, owners, the CACHE_DIR ACL), the timer drop-ins and the
-                              Proxmox notification templates (audited, with --dry-run listed
-                              only); on a janitor also /etc/logrotate.d/pbo (rotation as
-                              JANITOR_USER), --fix-parents also lets
-                              unprivileged CTs pass the directories above CACHE_DIR (u:<uid>:--x),
+                              table (modes, owners, the CACHE_DIR ACL), the timer drop-ins, the
+                              Proxmox notification templates and records the cache snapshots
+                              newer than their guest's newest offsite one for the offsite copy
+                              retry (audited, with --dry-run listed only); on a janitor also
+                              /etc/logrotate.d/pbo (rotation as JANITOR_USER). --fix-parents also
+                              lets unprivileged CTs pass the directories above CACHE_DIR (u:<uid>:--x),
                               --perms-only checks (or fixes) permissions alone. --report: the
                               environment for a bug report (versions, filesystem, backend types,
                               tools; no host name, URL, path or secret)
-  guests                      every guest: policy, newest snapshot, staleness, last restore test
-  job start <command> [args]  run an action in the background (backup, restore, verify, prune,
+  guests                      every guest: policy, newest snapshot, staleness, last restore test,
+                              and NOT COVERED for a guest of this node no backup covers
+  job start <command> [args]
+                              run an action in the background (backup, restore, verify, prune,
                               test-restore, ...); prints the job id at once
   job list [--limit N] | show <id> | log <id> [--from N] [--follow] | cancel <id>
+                              the background jobs: list them, one job's state, its log (--follow
+                              waits for more), cancel a running one
   policy get <vmid>           the guest's pbo policy (skip, stop mode, own retention)
   policy set <vmid> [--skip on|off] [--stop on|off] [--keep d30.w8.m12.y2|default]
                               change it (writes the guest's pbo-* Proxmox tags, others untouched)
@@ -225,9 +239,12 @@ Commands:
                               it as pbo 0.5 did (a clean subshell; it RUNS the file) and names
                               every key bash reads differently. Exit 78 when pbo refuses or
                               ignores a line
-  version                     pbo, restic and contract versions
-  list [--reasons] [vmid]     list offsite archives (size, date; --reasons adds retention bucket)
-  usage                       repo size, dedup ratio, snapshot count
+  version                     pbo and restic versions, the JSON (and config) schema version, role
+                              and node
+  list [--reasons] [vmid]     list the archives of the read tier (offsite when enabled, else the
+                              cache; PBO_REPO picks one) (size, date; --reasons adds retention
+                              bucket)
+  usage                       repo size, dedup ratio, snapshot count (of the same tier as list)
   fetch <vmid> <ts> [--tier cache|offsite]
                               extract+verify one snapshot into CACHE_DIR/fetch-<vmid> (no global
                               lock); the archive stays there until removed (rm -rf that dir)
@@ -236,9 +253,12 @@ Commands:
                               NICs link_down, no autostart, no bind/device mounts, hooks or
                               raw lxc lines. --start boots it. --keep-network restores it
                               exactly as the original was (disaster recovery): refused while
-                              the original still exists anywhere in the cluster. Restore and
-                              fetch read offsite (when enabled) or --tier first, and the other
-                              tier when that one cannot be read or lacks the snapshot
+                              the original still exists anywhere in the cluster. Without --yes
+                              it fetches the snapshot and prints the restore command only (a
+                              preview). --storage: default the first storage that can hold the
+                              guest. Restore, fetch and restore-host read offsite (when enabled)
+                              or --tier first, and the other tier when that one cannot be read
+                              or lacks the snapshot
   restore <vmid> <ts> --to N [--storage S] [--yes] [--start] [--isolate] [--restricted]
                               for scripts: --isolate names the default (a usage error with
                               --keep-network); --restricted refuses a privileged container and
@@ -247,14 +267,16 @@ Commands:
   verify [--scheduled]        verify repo integrity (restic check); --scheduled reads the
                               next 1/VERIFY_ROTATE slice of the data (all of it over N runs),
                               then alerts when a guest has no backup newer than DOCTOR_MAX_AGE
-  prune [--if-owner] [--queue]  apply retention (cache keep-last, offsite GFS); --if-owner: only on
+  prune [--if-owner] [--queue]
+                              apply retention (cache keep-last, offsite GFS); --if-owner: only on
                               the PRUNE_OWNER node (one that is no node of the cluster: 78),
                               --queue: wait for a running backup
   unlock                      remove a stale restic repo lock (after a killed run)
   rotate-key <file>           rotate the repo password (DR key) to the value in <file>
   test-restore <vmid> [--tier cache|offsite] [--restricted]
-                              full restore to a throwaway vmid, boot, destroy (recorded as
-                              evidence); reads one tier only: offsite when enabled, or --tier.
+                              full restore to a throwaway vmid, boot, the TR_CHECK checks,
+                              destroy (recorded as evidence); reads one tier only: offsite when
+                              enabled, or --tier.
                               --restricted: a privileged container fails the test (stage
                               restricted), as restore --restricted refuses it
   test-restore --scheduled [--tier cache|offsite]
@@ -264,7 +286,9 @@ Commands:
   backup-host [--queue]       back up THIS host's config + rebuild metadata (SSH/DR keys excluded);
                               --queue: wait for a running backup (pbo-host-backup.timer)
   restore-host <node> <ts> --to <dir> [--path <p>] [--tier cache|offsite]
-                              extract a host snapshot's files to <dir> (copy back by hand)
+                              extract a host snapshot's files to <dir>, a new or empty directory
+                              outside the system paths (copy back by hand); reads offsite (when
+                              enabled) or --tier first, then the other tier
   catalog refresh [--out <file>] [--alert-stale]
                               write the index the Proxmox storage plugin reads (both tiers,
                               read without locks; an unreadable tier keeps the old index);
@@ -280,8 +304,11 @@ Commands:
   ingest --vmid <vmid> --archive <path>
                               upload an archive a PVE backup job wrote to the pbo spool (the
                               vzdump hook runs this; guest lock only, cache and offsite)
-  ingest --pending            ingest spool archives older than INGEST_PENDING_MIN (10 min) unless
-                              vzdump runs, and copy offsite the ingested snapshots whose copy failed
+  ingest --pending            put back archives an interrupted ingest left, ingest spool archives
+                              older than INGEST_PENDING_MIN (10 min) unless vzdump runs, and copy
+                              offsite every snapshot whose copy failed (backup, batch, backup-host,
+                              ingest); one gone from the cache is reported lost (non-zero exit).
+                              Without an offsite tier the copy records are removed
   integrate status            the Proxmox integration: mode, PVE versions, plugin, storage, hook,
                               spool, catalogue, readiness stamp, PVE jobs to pbo, the
                               storage.cfg/vzdump.conf recipe
@@ -312,7 +339,9 @@ Commands:
                               the storage for browsing and restores only: no spool path, no hook,
                               no backup target (not with integrated: only PVE jobs back up there)
   integrate disable [--yes]   back to standalone: mode first, then the readiness stamp, hook,
-                              storage and timer go (refused while an enabled PVE job writes to pbo)
+                              storage and timer go; a script: line prepare moved into
+                              VZDUMP_CHAIN_HOOK is put back into vzdump.conf (refused while an
+                              enabled PVE job writes to pbo)
   key export --to <file>|- [--force] [--no-ssh-key | --ssh-key <file>]
                               the disaster-recovery export: the repos, the DR key (RESTIC_PASSWORD),
                               the rest-server login, RESTIC_SFTP_COMMAND with the SSH private key it
@@ -323,11 +352,15 @@ Commands:
                               existing file only with --force; never through a symlink or into a
                               directory others can write), or to stdout (-). The list of what it
                               holds, and of what it does not, goes to stderr: store it off this
-                              host, delete it here
+                              host, delete it here. The export is recorded (STATE_DIR/
+                              key-export.json, no secret); doctor warns until the DR key is
+                              exported and again after it changes
   help                        this list (also -h, --help; with --json: {usage})
 
-Exit codes: 0 ok, 64 usage, 65 bad data, 69 unavailable (doctor: problems found), 70 internal error,
-            73 cannot create, 75 busy (lock held or queued), 78 config error.
+Exit codes: 0 ok, 1 something to do (config migrate --check), 64 usage, 65 bad data (restore: no such
+            snapshot or its read failed), 69 unavailable (a repo that does not open; doctor: problems
+            found), 70 internal error, 73 cannot create, 75 busy (lock held or queued), 78 config error,
+            143 stopped by SIGTERM (a unit's time limit or a shutdown).
 EOF
 }
 

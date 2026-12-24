@@ -309,6 +309,11 @@ out="$(PBO_INSTALL_TEST=1 PBO_INSTALL_LIBDIR="$lu/usr/local/lib/pbo" PBO_INSTALL
     && ! ls "$lu"/usr/local/lib/pbo/lib/{list,prune,restore}.sh >/dev/null 2>&1 \
     && ok "install.sh upgrade: an existing lxc-offsite link is left as it is (and still runs pbo); the old engine-layer libraries are removed" \
     || bad "upgrade layout: $(ls -l "$lu/usr/local/sbin" "$lu/usr/local/lib/pbo/lib" 2>&1 | head -20)"
+# the program files alone (a standalone install) include pbo's vzdump hook:
+# pbo's own runs pass it to vzdump when VZDUMP_CHAIN_HOOK is set
+[[ -x "$lu/usr/local/lib/pbo/vzdump-hook" && -f "$lu/usr/local/lib/pbo/vzdump-hook" ]] \
+    && ok "install.sh: the program files include pbo's vzdump hook (standalone too, for VZDUMP_CHAIN_HOOK)" \
+    || bad "no vzdump hook after inst_program_files: $(ls -l "$lu/usr/local/lib/pbo" 2>&1)"
 deb_ok=0
 if command -v dpkg-deb >/dev/null 2>&1; then
     if packaging/build-deb.sh "$RUN/dist" > "$RUN/build-deb.log" 2>&1; then
